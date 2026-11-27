@@ -249,7 +249,7 @@ func sourceImportTrackName(row sourceimport.Row) string {
 
 func printSourceImportResult(app *AppContext, result workflows.RekordboxSourceImportResult) {
 	if app.Opts.JSON {
-		_ = json.NewEncoder(app.IO.Out).Encode(map[string]any{
+		printRekordboxApplyJSON(app, result.BackupPrune, map[string]any{
 			"applied":     result.Applied,
 			"backup_path": result.BackupPath,
 			"plan":        result.Plan,
@@ -264,6 +264,7 @@ func printSourceImportResult(app *AppContext, result workflows.RekordboxSourceIm
 	if result.Analysis != nil {
 		printAnalysis(app, *result.Analysis)
 	}
+	printBackupPrune(app, result.BackupPrune)
 }
 
 // localDateAdded renders a planned created_at in local time, the way

@@ -1087,7 +1087,7 @@ func CreateBackup(ctx context.Context, dbDir, backupRoot string, now time.Time) 
 	if err := os.MkdirAll(backupRoot, 0o755); err != nil {
 		return "", fmt.Errorf("create backup root: %w", err)
 	}
-	dest := filepath.Join(backupRoot, "rekordbox-dir-before-playlist-sync-"+now.Format("20060102-150405"))
+	dest := filepath.Join(backupRoot, backupPrefix+now.Format(backupTimeLayout))
 	if _, err := os.Stat(dest); err == nil {
 		return "", fmt.Errorf("backup destination already exists: %s", dest)
 	} else if !os.IsNotExist(err) {

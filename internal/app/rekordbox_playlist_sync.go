@@ -32,6 +32,7 @@ type RekordboxPlaylistSyncUseCase struct {
 	Now           func() time.Time
 	CheckClosed   func(context.Context, string) error
 	CreateBackup  func(context.Context, string, string, time.Time) (string, error)
+	RemoveBackup  func(string) error
 	EnsureRuntime func(context.Context, pyruntime.Request) (pyruntime.Runtime, error)
 }
 
@@ -65,6 +66,7 @@ type RekordboxPlaylistSyncApplyResult struct {
 	BackupPath         string
 	Response           bridge.ApplyResponse
 	BatchResponse      bridge.ApplyBatchResponse
+	BackupPrune        *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
 }
 
 func (u RekordboxPlaylistSyncUseCase) Plan(ctx context.Context, req RekordboxPlaylistSyncPlanRequest) (RekordboxPlaylistSyncPlanResult, error) {
@@ -318,6 +320,7 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	if err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
 	}
+	result := RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath}
 	if plan.Version == playlistsync.PlanVersionFolder {
 		ops := make([]bridge.ApplyRequest, 0, len(plan.Operations))
 		for _, op := range plan.Operations {
@@ -343,12 +346,20 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 		if len(resp.Responses) != len(plan.Operations) {
 			return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("post-apply verification failed: final playlist count does not match plan")
 		}
+		// The bridge also rewrites playlists whose membership and order are unchanged.
+		changed := resp.CreatedFolder
 		for idx, op := range plan.Operations {
-			if !playlistsync.SameStrings(resp.Responses[idx].FinalContentIDs, op.FinalContentIDs) {
+			applied := resp.Responses[idx]
+			if !playlistsync.SameStrings(applied.FinalContentIDs, op.FinalContentIDs) {
 				return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("post-apply verification failed: final playlist order does not match plan for %q", op.RekordboxPlaylist.Name)
 			}
+			changed = changed || applied.CreatedPlaylist || !playlistsync.SameStrings(op.Preconditions.ExpectedCurrentContentIDs, op.FinalContentIDs)
 		}
-		return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, BatchResponse: resp}, nil
+		if changed {
+			result.BackupPrune = playlistsync.PruneBackups(effectiveBackupDir, plan.RekordboxDBDir, backupPath, u.RemoveBackup)
+		}
+		result.BatchResponse = resp
+		return result, nil
 	}
 
 	resp, err := client.Apply(ctx, bridge.ApplyRequest{
@@ -365,7 +376,11 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	if !playlistsync.SameStrings(resp.FinalContentIDs, plan.FinalContentIDs) {
 		return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("post-apply verification failed: final playlist order does not match plan")
 	}
-	return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, Response: resp}, nil
+	if resp.CreatedPlaylist || !playlistsync.SameStrings(plan.Preconditions.ExpectedCurrentContentIDs, plan.FinalContentIDs) {
+		result.BackupPrune = playlistsync.PruneBackups(effectiveBackupDir, plan.RekordboxDBDir, backupPath, u.RemoveBackup)
+	}
+	result.Response = resp
+	return result, nil
 }
 
 func configForSyncConfig(base config.Config, rb syncconfig.Config) config.Config {

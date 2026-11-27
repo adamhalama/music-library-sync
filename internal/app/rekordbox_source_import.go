@@ -39,6 +39,7 @@ type RekordboxSourceImportUseCase struct {
 	Location             *time.Location
 	CheckClosed          func(context.Context, string) error
 	CreateBackup         func(context.Context, string, string, time.Time) (string, error)
+	RemoveBackup         func(string) error
 	EnsureRuntime        func(context.Context, pyruntime.Request) (pyruntime.Runtime, error)
 	Analyse              func(context.Context, RekordboxAnalysisRequest) (RekordboxAnalysisResult, error)
 }
@@ -68,6 +69,7 @@ type RekordboxSourceImportResult struct {
 	BackupPath  string
 	Analysis    *RekordboxAnalysisResult
 	AppliedRows []bridge.SourceImportAppliedRow
+	BackupPrune *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
 }
 
 // Plan builds the import plan without writing anything. Rekordbox and RBxport
@@ -158,6 +160,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			}
 		}
 	}
+	result.BackupPrune = playlistsync.PruneBackups(plan.BackupDir, plan.DBDir, backupPath, u.RemoveBackup)
 	return result, nil
 }
 

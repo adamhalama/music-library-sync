@@ -80,6 +80,7 @@ type tuiRekordboxModel struct {
 	err                error
 	resolveErr         bool
 	backupPath         string
+	backupPrune        *playlistsync.BackupPruneResult
 	applyResp          bridge.ApplyResponse
 	applyBatchResp     bridge.ApplyBatchResponse
 	lastDryRun         bool
@@ -237,6 +238,7 @@ func (m tuiRekordboxModel) Update(msg tea.Msg) (tuiRekordboxModel, tea.Cmd) {
 		}
 		m.err = nil
 		m.backupPath = typed.Result.BackupPath
+		m.backupPrune = typed.Result.BackupPrune
 		m.applyResp = typed.Result.Response
 		m.applyBatchResp = typed.Result.BatchResponse
 		m.lastDryRun = typed.Result.DryRun
@@ -412,6 +414,7 @@ func (m tuiRekordboxModel) startPlan() (tuiRekordboxModel, tea.Cmd) {
 	m.phase = tuiRekordboxPhasePlanning
 	m.err = nil
 	m.backupPath = ""
+	m.backupPrune = nil
 	m.applyResp = bridge.ApplyResponse{}
 	m.applyBatchResp = bridge.ApplyBatchResponse{}
 	m.lastDryRun = false

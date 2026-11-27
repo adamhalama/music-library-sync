@@ -381,11 +381,11 @@ func newRekordboxPlaylistSyncApplyCommand(app *AppContext) *cobra.Command {
 				return nil
 			}
 			if plan.Version == playlistsync.PlanVersionFolder {
-				printPlaylistSyncApplyBatchResult(app, plan, result.BatchResponse, result.BackupPath)
+				printPlaylistSyncApplyBatchResult(app, plan, result.BatchResponse, result.BackupPath, result.BackupPrune)
 				return nil
 			}
 
-			printPlaylistSyncApplyResult(app, plan, result.Response, result.BackupPath)
+			printPlaylistSyncApplyResult(app, plan, result.Response, result.BackupPath, result.BackupPrune)
 			return nil
 		},
 	}
@@ -620,14 +620,13 @@ func printPlaylistSyncApplyDryRun(app *AppContext, plan playlistsync.Plan, effec
 	fmt.Fprintf(app.IO.Out, "Dry run: validated plan for %s; backup would be written under %s; no backup or DB changes written.\n", plan.RekordboxPlaylist.Name, effectiveBackupDir)
 }
 
-func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyResponse, backupPath string) {
+func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyResponse, backupPath string, prune *playlistsync.BackupPruneResult) {
 	if app.Opts.JSON {
-		payload := map[string]any{
+		printRekordboxApplyJSON(app, prune, map[string]any{
 			"applied":     true,
 			"backup_path": backupPath,
 			"result":      resp,
-		}
-		_ = json.NewEncoder(app.IO.Out).Encode(payload)
+		})
 		return
 	}
 	fmt.Fprintf(app.IO.Out, "Backup written: %s\n", backupPath)
@@ -636,16 +635,16 @@ func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, resp 
 	if plan.Summary.WillRemove > 0 || plan.Summary.WillAdd > 0 || plan.Summary.WillMove > 0 {
 		fmt.Fprintf(app.IO.Out, "Applied changes: add=%d move=%d remove=%d keep=%d\n", plan.Summary.WillAdd, plan.Summary.WillMove, plan.Summary.WillRemove, plan.Summary.WillKeep)
 	}
+	printBackupPrune(app, prune)
 }
 
-func printPlaylistSyncApplyBatchResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyBatchResponse, backupPath string) {
+func printPlaylistSyncApplyBatchResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyBatchResponse, backupPath string, prune *playlistsync.BackupPruneResult) {
 	if app.Opts.JSON {
-		payload := map[string]any{
+		printRekordboxApplyJSON(app, prune, map[string]any{
 			"applied":     true,
 			"backup_path": backupPath,
 			"result":      resp,
-		}
-		_ = json.NewEncoder(app.IO.Out).Encode(payload)
+		})
 		return
 	}
 	fmt.Fprintf(app.IO.Out, "Backup written: %s\n", backupPath)
@@ -655,4 +654,5 @@ func printPlaylistSyncApplyBatchResult(app *AppContext, plan playlistsync.Plan, 
 	if plan.Summary.WillRemove > 0 || plan.Summary.WillAdd > 0 || plan.Summary.WillMove > 0 {
 		fmt.Fprintf(app.IO.Out, "Applied changes: add=%d move=%d remove=%d keep=%d\n", plan.Summary.WillAdd, plan.Summary.WillMove, plan.Summary.WillRemove, plan.Summary.WillKeep)
 	}
+	printBackupPrune(app, prune)
 }
