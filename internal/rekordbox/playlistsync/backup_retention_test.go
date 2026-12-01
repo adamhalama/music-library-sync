@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,9 @@ func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
 	writeRetentionFile(t, outside, strings.Repeat("x", 1024))
 	link := filepath.Join(backups[0], "external-link")
 	makeRetentionLink(t, outside, link)
+	makeRetentionLink(t, filepath.Join(backups[0], "missing"), filepath.Join(db, "dangling"))
+	makeRetentionDir(t, filepath.Join(db, "nested"))
+	makeRetentionLink(t, backups[0], filepath.Join(db, "nested", "link"))
 	for i, path := range backups {
 		mtime := time.Unix(int64(len(backups)-i), 0)
 		if err := os.Chtimes(path, mtime, mtime); err != nil {
@@ -448,6 +452,81 @@ func TestBackupPruneStopsIfLiveDirectoryMovesUnderRoot(t *testing.T) {
 	}
 }
 
+func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
+	for _, name := range []string{"master.db", "share", "backup-root", "backup-parent"} {
+		t.Run(name, func(t *testing.T) {
+			root, db, backups := retentionFixture(t, 6)
+			var target string
+			switch name {
+			case "master.db":
+				target = filepath.Join(backups[0], name)
+				writeRetentionFile(t, target, "live data")
+			case "share":
+				target = filepath.Join(backups[0], name)
+				makeRetentionDir(t, target)
+			case "backup-root":
+				target = root
+			case "backup-parent":
+				target = filepath.Dir(root)
+			}
+			plan := PlanBackupRetention(root, db, backups[5])
+			if plan.Warning != "" || !slices.Equal(plan.Delete, backups[:1]) {
+				t.Fatalf("expected old backup to be eligible before symlinking: %+v", plan)
+			}
+			link := filepath.Join(db, name)
+			makeRetentionLink(t, target, link)
+
+			for phase, result := range map[string]*BackupPruneResult{
+				"selection": PruneBackups(t.Context(), root, db, backups[5], nil),
+				"recheck":   plan.prune(t.Context(), db, nil),
+			} {
+				if len(result.Deleted) != 0 || len(result.Warnings) != 1 ||
+					!strings.Contains(result.Warnings[0], "overlaps the target of live Rekordbox symlink") ||
+					!strings.Contains(result.Warnings[0], name) {
+					t.Errorf("%s: unexpected prune: %+v", phase, result)
+				}
+			}
+			for _, path := range backups {
+				assertRetentionPath(t, path, true)
+			}
+			assertRetentionPath(t, target, true)
+		})
+	}
+}
+
+func TestBackupSizeRejectsMountPointsAndUnknownDevices(t *testing.T) {
+	root, _, backups := retentionFixture(t, 1)
+	candidate := backups[0]
+	nested := filepath.Join(candidate, "nested")
+	makeRetentionDir(t, nested)
+	writeRetentionFile(t, filepath.Join(nested, "file"), "data")
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, entry string
+		deviceKnown bool
+	}{
+		{"mounted_candidate", filepath.Base(candidate), true},
+		{"mounted_directory", "nested", true},
+		{"mounted_file", "file", true},
+		{"unknown_device", "nested", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deviceID := func(info fs.FileInfo) (uint64, bool) {
+				if info.Name() == tc.entry {
+					return 2, tc.deviceKnown
+				}
+				return 1, true
+			}
+			if size, err := backupSize(candidate, rootInfo, deviceID); size != nil || err != errBackupMountPoint {
+				t.Fatalf("expected mount-point refusal, got size %v, error %v", size, err)
+			}
+		})
+	}
+}
+
 func TestBackupPruneReportsUnknownSizeWhenWalkFails(t *testing.T) {
 	root, db, backups := retentionFixture(t, 7)
 	locked := filepath.Join(backups[1], "unreadable")
@@ -456,8 +535,26 @@ func TestBackupPruneReportsUnknownSizeWhenWalkFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
-	if backupSize(backups[1]) != nil {
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := backupSize(backups[1], rootInfo, backupDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size != nil {
 		t.Skip("current user can read directories without permission bits")
+	}
+	makeRetentionDir(t, filepath.Join(backups[1], "z-mount"))
+	deviceID := func(info fs.FileInfo) (uint64, bool) {
+		if info.Name() == "z-mount" {
+			return 2, true
+		}
+		return 1, true
+	}
+	if _, err := backupSize(backups[1], rootInfo, deviceID); err != errBackupMountPoint {
+		t.Fatalf("expected mount-point refusal after the read error, got %v", err)
 	}
 	result := PruneBackups(t.Context(), root, db, backups[6], func(root *os.Root, name string) error {
 		if name == filepath.Base(backups[1]) {

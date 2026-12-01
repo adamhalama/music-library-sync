@@ -52,3 +52,4 @@ We are building this together. When you learn something non-obvious, add it here
 - Source import with `--analyse` reuses its pre-import backup for analysis. Check for symlinked `master.db` and `share` before taking that backup so it contains the files needed for recovery.
 - Rekordbox backup retention orders by the timestamp in the folder name. If the just-created backup falls outside the newest five, keep every backup because the clock may have moved backward.
 - Rekordbox backup deletion uses Go 1.25's `os.Root.RemoveAll` with direct child names. Recheck the live library path before each deletion, since a missing path can mean the library moved into a folder selected for cleanup.
+- Backup sizing also checks filesystem device IDs before deletion. A directory read error makes the size unknown, so keep scanning its siblings for device changes.

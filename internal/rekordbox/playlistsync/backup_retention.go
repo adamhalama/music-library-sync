@@ -2,6 +2,7 @@ package playlistsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -20,6 +21,7 @@ const (
 )
 
 var backupNamePattern = regexp.MustCompile("^" + backupPrefix + `[0-9]{8}-[0-9]{6}$`)
+var errBackupMountPoint = errors.New("contains a mount point")
 
 type IgnoredBackup struct {
 	Path   string
@@ -183,9 +185,30 @@ func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("inspect live Rekordbox directory: %w", err)
 	}
-	// Compare identities too, for case-insensitive filesystems and path aliases.
-	if pathsOverlap(resolvedRoot, resolvedDB) || hasAncestor(resolvedDB, info) || hasAncestor(resolvedRoot, dbInfo) {
+	if resolvedPathsOverlap(resolvedRoot, info, resolvedDB, dbInfo) {
 		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
+	}
+	children, err := os.ReadDir(resolvedDB)
+	if err != nil {
+		return "", nil, fmt.Errorf("read live Rekordbox directory: %w", err)
+	}
+	for _, child := range children {
+		path := filepath.Join(resolvedDB, child.Name())
+		childInfo, err := os.Lstat(path)
+		if err != nil {
+			return "", nil, fmt.Errorf("inspect live Rekordbox entry: %w", err)
+		}
+		if childInfo.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		targetInfo, err := os.Stat(target)
+		if err == nil && resolvedPathsOverlap(resolvedRoot, info, target, targetInfo) {
+			return "", nil, fmt.Errorf("backup root %q overlaps the target of live Rekordbox symlink %q", root, path)
+		}
 	}
 	return root, info, nil
 }
@@ -193,6 +216,11 @@ func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
 func pathsOverlap(a, b string) bool {
 	sep := string(filepath.Separator)
 	return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, sep)+sep) || strings.HasPrefix(b, strings.TrimSuffix(a, sep)+sep)
+}
+
+func resolvedPathsOverlap(a string, aInfo fs.FileInfo, b string, bInfo fs.FileInfo) bool {
+	// Compare identities too, for case-insensitive filesystems and path aliases.
+	return pathsOverlap(a, b) || hasAncestor(b, aInfo) || hasAncestor(a, bInfo)
 }
 
 func hasAncestor(path string, ancestor fs.FileInfo) bool {
@@ -209,6 +237,7 @@ func hasAncestor(path string, ancestor fs.FileInfo) bool {
 }
 
 // PruneBackups applies the read-only selection. A nil remove uses (*os.Root).RemoveAll.
+// A same-named entry swapped in after the final identity check could be removed within the pinned backup root.
 func PruneBackups(ctx context.Context, backupRoot, dbDir, newBackup string, remove func(*os.Root, string) error) *BackupPruneResult {
 	plan := PlanBackupRetention(backupRoot, dbDir, newBackup)
 	return plan.prune(ctx, dbDir, remove)
@@ -260,7 +289,11 @@ func (plan BackupRetentionPlan) prune(ctx context.Context, dbDir string, remove 
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
 			continue
 		}
-		size := backupSize(path)
+		size, err := backupSize(path, plan.rootInfo, backupDeviceID)
+		if err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
+			continue
+		}
 		if err := plan.recheckBackupRoot(dbDir); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
 			break
@@ -313,24 +346,46 @@ func checkBackupDirectory(lstat func(string) (fs.FileInfo, error), path string, 
 	return nil
 }
 
-func backupSize(path string) *int64 {
+func backupSize(path string, rootInfo fs.FileInfo, deviceID func(fs.FileInfo) (uint64, bool)) (*int64, error) {
+	// Check the candidate itself against its parent before walking its contents.
+	device, ok := deviceID(rootInfo)
+	if !ok {
+		return nil, errBackupMountPoint
+	}
 	var size int64
+	sizeKnown := true
 	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if entry == nil {
+				return errBackupMountPoint
+			}
+			// A directory read failure makes the size unknown. Keep checking siblings.
+			sizeKnown = false
+			return nil
 		}
 		info, err := entry.Info()
-		if err != nil || info.IsDir() {
-			return err
+		if err != nil {
+			return errBackupMountPoint
+		}
+		entryDevice, ok := deviceID(info)
+		if !ok || entryDevice != device {
+			return errBackupMountPoint
+		}
+		if info.IsDir() || !sizeKnown {
+			return nil
 		}
 		if info.Size() > math.MaxInt64-size {
-			return fmt.Errorf("backup size exceeds int64")
+			sizeKnown = false
+			return nil
 		}
 		size += info.Size()
 		return nil
 	})
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return &size
+	if !sizeKnown {
+		return nil, nil
+	}
+	return &size, nil
 }
