@@ -39,7 +39,7 @@ type RekordboxSourceImportUseCase struct {
 	Location             *time.Location
 	CheckClosed          func(context.Context, string) error
 	CreateBackup         func(context.Context, string, string, time.Time) (string, error)
-	RemoveBackup         func(string) error
+	RemoveBackup         func(*os.Root, string) error
 	EnsureRuntime        func(context.Context, pyruntime.Request) (pyruntime.Runtime, error)
 	Analyse              func(context.Context, RekordboxAnalysisRequest) (RekordboxAnalysisResult, error)
 }
@@ -160,7 +160,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			}
 		}
 	}
-	result.BackupPrune = playlistsync.PruneBackups(plan.BackupDir, plan.DBDir, backupPath, u.RemoveBackup)
+	result.BackupPrune = playlistsync.PruneBackups(ctx, plan.BackupDir, plan.DBDir, backupPath, u.RemoveBackup)
 	return result, nil
 }
 

@@ -14,14 +14,20 @@ import (
 	"github.com/jaa/update-downloads/internal/rekordbox/bridge"
 	"github.com/jaa/update-downloads/internal/rekordbox/music"
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
+	"github.com/jaa/update-downloads/internal/rekordbox/syncconfig"
 )
 
 func TestRekordboxPlaylistSyncBackupRetention(t *testing.T) {
 	for _, mode := range []string{"playlist", "folder"} {
 		t.Run(mode, func(t *testing.T) {
-			for _, outcome := range []string{"success", "backup_error", "write_error", "verification_error", "closed_check_error", "dry_run", "plan_only", "no_changes"} {
+			outcomes := []string{"success", "backup_error", "write_error", "verification_error", "closed_check_error", "dry_run", "plan_only", "no_changes", "canceled_after_write"}
+			if mode == "folder" {
+				outcomes = append(outcomes, "response_count_mismatch")
+			}
+			for _, outcome := range outcomes {
 				t.Run(outcome, func(t *testing.T) {
-					ctx := context.Background()
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
 					root, db, backups := appRetentionFixture(t)
 					u, rb, req := playlistRetentionFixture(t, root, db, mode == "folder")
 					var wantErr string
@@ -40,19 +46,26 @@ func TestRekordboxPlaylistSyncBackupRetention(t *testing.T) {
 						if mode == "folder" {
 							rb.batchResp.Responses[0] = rb.applyResp
 						}
+					case "response_count_mismatch":
+						wantErr = "post-apply verification failed: final playlist count does not match plan"
+						rb.batchResp.Responses = nil
 					case "closed_check_error":
 						wantErr = "library is open"
 						u.CheckClosed = func(context.Context, string) error { return errors.New(wantErr) }
 					case "dry_run":
 						req.DryRun = true
 					case "plan_only":
-						if _, err := u.Plan(ctx, RekordboxPlaylistSyncPlanRequest{
-							Config: req.Config,
+						result, err := u.Plan(ctx, RekordboxPlaylistSyncPlanRequest{
+							Config: req.Config, SyncConfig: req.SyncConfig,
 							Options: playlistsync.Options{
 								RekordboxDBDir: db, BackupDir: root, MusicPlaylist: "Favourites", RekordboxPlaylist: "fav_imports",
 							},
-						}); err != nil {
+						})
+						if err != nil {
 							t.Fatal(err)
+						}
+						if result.Plan.Version != req.Plan.Version || (mode == "folder" && len(result.Plan.Operations) != 1) {
+							t.Fatalf("unexpected plan version or operations: %+v", result.Plan)
 						}
 						assertAppBackups(t, backups, false, false)
 						return
@@ -65,17 +78,24 @@ func TestRekordboxPlaylistSyncBackupRetention(t *testing.T) {
 						if err := playlistsync.SignPlan(&req.Plan); err != nil {
 							t.Fatal(err)
 						}
+					case "canceled_after_write":
+						rb.afterWrite = cancel
 					}
 					rb.beforeWrite = func() { assertAppBackups(t, backups, true, false) }
 					result, err := u.Apply(ctx, req)
 					assertAppRetentionError(t, err, wantErr)
-					wrote := outcome == "success" || outcome == "verification_error" || outcome == "write_error" || outcome == "no_changes"
-					assertAppBackups(t, backups, wrote, outcome == "success")
+					wrote := outcome == "success" || outcome == "verification_error" || outcome == "response_count_mismatch" ||
+						outcome == "write_error" || outcome == "no_changes" || outcome == "canceled_after_write"
+					pruned := outcome == "success" || outcome == "no_changes"
+					assertAppBackups(t, backups, wrote, pruned)
 					if (rb.applyCalls+rb.batchCalls > 0) != wrote {
 						t.Fatalf("unexpected write calls: playlist=%d batch=%d", rb.applyCalls, rb.batchCalls)
 					}
-					if outcome == "success" && result.BackupPath != backups[6] {
+					if wrote && wantErr == "" && result.BackupPath != backups[6] {
 						t.Fatalf("unexpected backup path %q", result.BackupPath)
+					}
+					if outcome == "canceled_after_write" {
+						assertAppPruneCanceled(t, result.BackupPrune)
 					}
 				})
 			}
@@ -84,9 +104,10 @@ func TestRekordboxPlaylistSyncBackupRetention(t *testing.T) {
 }
 
 func TestRekordboxSourceImportBackupRetention(t *testing.T) {
-	for _, outcome := range []string{"success", "backup_error", "write_error", "verification_error", "closed_check_error", "dry_run", "plan_only", "no_changes"} {
+	for _, outcome := range []string{"success", "backup_error", "write_error", "verification_error", "closed_check_error", "dry_run", "plan_only", "no_changes", "canceled_after_write"} {
 		t.Run(outcome, func(t *testing.T) {
-			ctx := context.Background()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			root, db, backups := appRetentionFixture(t)
 			u, rb, req := sourceRetentionFixture(t, root, db)
 			plan, err := u.Plan(ctx, req)
@@ -116,14 +137,19 @@ func TestRekordboxSourceImportBackupRetention(t *testing.T) {
 				return
 			case "no_changes":
 				plan.Rows = nil
+			case "canceled_after_write":
+				rb.afterWrite = cancel
 			}
 			rb.beforeWrite = func() { assertAppBackups(t, backups, true, false) }
 			result, err := u.Apply(ctx, req, plan)
 			assertAppRetentionError(t, err, wantErr)
-			wrote := outcome == "success" || outcome == "verification_error" || outcome == "write_error"
+			wrote := outcome == "success" || outcome == "verification_error" || outcome == "write_error" || outcome == "canceled_after_write"
 			assertAppBackups(t, backups, wrote, outcome == "success")
-			if result.Applied != (outcome == "success") {
+			if result.Applied != (outcome == "success" || outcome == "canceled_after_write") {
 				t.Fatalf("unexpected applied state: %t", result.Applied)
+			}
+			if outcome == "canceled_after_write" {
+				assertAppPruneCanceled(t, result.BackupPrune)
 			}
 		})
 	}
@@ -132,6 +158,7 @@ func TestRekordboxSourceImportBackupRetention(t *testing.T) {
 type retentionPlaylistBridge struct {
 	fakeRekordboxBridge
 	beforeWrite func()
+	afterWrite  func()
 	writeErr    error
 }
 
@@ -140,6 +167,9 @@ func (f *retentionPlaylistBridge) Apply(ctx context.Context, req bridge.ApplyReq
 		f.beforeWrite()
 	}
 	resp, _ := f.fakeRekordboxBridge.Apply(ctx, req)
+	if f.afterWrite != nil {
+		f.afterWrite()
+	}
 	return resp, f.writeErr
 }
 
@@ -148,6 +178,9 @@ func (f *retentionPlaylistBridge) ApplyBatch(ctx context.Context, req bridge.App
 		f.beforeWrite()
 	}
 	resp, _ := f.fakeRekordboxBridge.ApplyBatch(ctx, req)
+	if f.afterWrite != nil {
+		f.afterWrite()
+	}
 	return resp, f.writeErr
 }
 
@@ -162,7 +195,11 @@ func playlistRetentionFixture(t *testing.T, root, db string, folder bool) (Rekor
 		},
 		applyResp: bridge.ApplyResponse{FinalContentIDs: plan.FinalContentIDs},
 	}}
-	// The same fake supplies the single-playlist plan-only check for both fixtures.
+	reader := fakeRekordboxMusicReader{
+		playlist: music.Playlist{Name: "Favourites"},
+		tracks:   []music.Track{{Index: 1, Title: "Track", Path: "/Music/Track.mp3"}},
+	}
+	var syncCfg *syncconfig.Config
 	if folder {
 		plan.Version = playlistsync.PlanVersionFolder
 		plan.RekordboxFolder = playlistsync.PlanRekordboxFolder{ID: "folder", Name: "Folder"}
@@ -175,7 +212,20 @@ func playlistRetentionFixture(t *testing.T, root, db string, folder bool) (Rekor
 		rb.inspect.Playlists[0].ParentID = "folder"
 		rb.inspect.Playlists = append(rb.inspect.Playlists, bridge.Playlist{ID: "folder", Name: "Folder", Attribute: 1})
 		rb.batchResp = bridge.ApplyBatchResponse{Responses: []bridge.ApplyResponse{rb.applyResp}}
+		reader.playlist.ParentName = "Music Folder"
+		reader.playlists = append(reader.playlists, music.Playlist{Name: "Music Folder", Folder: true})
+		syncCfg = &syncconfig.Config{
+			Version:  syncconfig.Version,
+			Defaults: syncconfig.Defaults{DBDir: db, BackupDir: root},
+			Sync: syncconfig.Sync{Folders: []syncconfig.FolderMapping{{
+				ID:              "folder",
+				MusicFolder:     "Music Folder",
+				RekordboxFolder: plan.RekordboxFolder.Name,
+				PlaylistNameMap: map[string]string{reader.playlist.Name: plan.RekordboxPlaylist.Name},
+			}}},
+		}
 	}
+	reader.playlists = append(reader.playlists, reader.playlist)
 	if err := playlistsync.SignPlan(&plan); err != nil {
 		t.Fatal(err)
 	}
@@ -185,18 +235,15 @@ func playlistRetentionFixture(t *testing.T, root, db string, folder bool) (Rekor
 		Bridge:      rb,
 		CheckClosed: func(context.Context, string) error { return nil },
 		Now:         appRetentionTime,
-		MusicReader: fakeRekordboxMusicReader{
-			playlists: []music.Playlist{{Name: "Favourites"}},
-			playlist:  music.Playlist{Name: "Favourites"},
-			tracks:    []music.Track{{Index: 1, Title: "Track", Path: "/Music/Track.mp3"}},
-		},
+		MusicReader: reader,
 	}
-	return u, rb, RekordboxPlaylistSyncApplyRequest{Config: cfg, Plan: plan, BackupDir: root}
+	return u, rb, RekordboxPlaylistSyncApplyRequest{Config: cfg, SyncConfig: syncCfg, Plan: plan, BackupDir: root}
 }
 
 type retentionImportBridge struct {
 	*fakeSourceImportBridge
 	beforeWrite func()
+	afterWrite  func()
 	writeErr    error
 }
 
@@ -207,7 +254,11 @@ func (f *retentionImportBridge) SourceImportApply(ctx context.Context, req bridg
 	if f.writeErr != nil {
 		return bridge.SourceImportApplyResponse{}, f.writeErr
 	}
-	return f.fakeSourceImportBridge.SourceImportApply(ctx, req)
+	resp, err := f.fakeSourceImportBridge.SourceImportApply(ctx, req)
+	if f.afterWrite != nil {
+		f.afterWrite()
+	}
+	return resp, err
 }
 
 func sourceRetentionFixture(t *testing.T, root, db string) (RekordboxSourceImportUseCase, *retentionImportBridge, RekordboxSourceImportRequest) {
@@ -265,5 +316,12 @@ func assertAppRetentionError(t *testing.T, err error, want string) {
 	t.Helper()
 	if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 		t.Fatalf("unexpected apply error: %v, want %q", err, want)
+	}
+}
+
+func assertAppPruneCanceled(t *testing.T, prune *playlistsync.BackupPruneResult) {
+	t.Helper()
+	if prune == nil || len(prune.Deleted) != 0 || len(prune.Warnings) != 1 || !strings.Contains(prune.Warnings[0], context.Canceled.Error()) {
+		t.Fatalf("expected backup cleanup cancellation warning with no deletions: %+v", prune)
 	}
 }

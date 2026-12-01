@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,14 +16,14 @@ func TestRekordboxVerifiedWritesSucceedDespiteBackupRemoveError(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			root, db, backups := appRetentionFixture(t)
-			remove := func(path string) error {
-				if path == backups[1] {
+			remove := func(root *os.Root, name string) error {
+				if name == filepath.Base(backups[1]) {
 					return errors.New("remove denied")
 				}
-				if path != backups[0] {
-					t.Fatalf("unexpected deletion target: %q", path)
+				if name != filepath.Base(backups[0]) {
+					t.Fatalf("unexpected deletion target: %q", name)
 				}
-				return os.RemoveAll(path)
+				return root.RemoveAll(name)
 			}
 			var prune *playlistsync.BackupPruneResult
 			if mode == "import" {

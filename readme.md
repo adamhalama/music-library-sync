@@ -38,7 +38,7 @@ Environment:
 - `UDL_SPOTIFY_CLIENT_ID` + `UDL_SPOTIFY_CLIENT_SECRET` remain supported as overrides for Spotify+deemix conversion (fallback: `~/.spotdl/config.json`), but the public TUI manages user-owned Spotify app credentials in macOS Keychain by default
 
 Build tooling:
-- Go 1.22+
+- Go 1.25+
 
 ## Install
 

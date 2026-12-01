@@ -1,6 +1,7 @@
 package playlistsync
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"math"
@@ -91,7 +92,7 @@ func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPla
 		}
 		plan.Ignored = append(plan.Ignored, IgnoredBackup{Path: path, Reason: reason})
 	}
-	if err := checkBackupDirectory(newBackup, plan.entries[current]); err != nil {
+	if err := checkBackupDirectory(os.Lstat, newBackup, plan.entries[current]); err != nil {
 		plan.Warning = fmt.Sprintf("Backup cleanup skipped: new backup %q is not a real automatic backup directory under %q", newBackup, root)
 		return plan
 	}
@@ -171,22 +172,20 @@ func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
 		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
 	resolvedDB, err := filepath.EvalSymlinks(dbDir)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil {
 		return "", nil, fmt.Errorf("resolve live Rekordbox directory: %w", err)
 	}
-	if err == nil {
-		resolvedDB, err = filepath.Abs(resolvedDB)
-		if err != nil {
-			return "", nil, err
-		}
-		dbInfo, err := os.Stat(resolvedDB)
-		if err != nil {
-			return "", nil, fmt.Errorf("inspect live Rekordbox directory: %w", err)
-		}
-		// Compare identities too, for case-insensitive filesystems and path aliases.
-		if pathsOverlap(resolvedRoot, resolvedDB) || hasAncestor(resolvedDB, info) || hasAncestor(resolvedRoot, dbInfo) {
-			return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
-		}
+	resolvedDB, err = filepath.Abs(resolvedDB)
+	if err != nil {
+		return "", nil, err
+	}
+	dbInfo, err := os.Stat(resolvedDB)
+	if err != nil {
+		return "", nil, fmt.Errorf("inspect live Rekordbox directory: %w", err)
+	}
+	// Compare identities too, for case-insensitive filesystems and path aliases.
+	if pathsOverlap(resolvedRoot, resolvedDB) || hasAncestor(resolvedDB, info) || hasAncestor(resolvedRoot, dbInfo) {
+		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
 	return root, info, nil
 }
@@ -209,24 +208,55 @@ func hasAncestor(path string, ancestor fs.FileInfo) bool {
 	}
 }
 
-// PruneBackups applies the read-only selection. A nil remove uses os.RemoveAll.
-func PruneBackups(backupRoot, dbDir, newBackup string, remove func(string) error) *BackupPruneResult {
+// PruneBackups applies the read-only selection. A nil remove uses (*os.Root).RemoveAll.
+func PruneBackups(ctx context.Context, backupRoot, dbDir, newBackup string, remove func(*os.Root, string) error) *BackupPruneResult {
 	plan := PlanBackupRetention(backupRoot, dbDir, newBackup)
+	return plan.prune(ctx, dbDir, remove)
+}
+
+func (plan BackupRetentionPlan) prune(ctx context.Context, dbDir string, remove func(*os.Root, string) error) *BackupPruneResult {
 	var total int64
 	result := &BackupPruneResult{Kept: len(plan.Keep), BytesFreed: &total}
 	if plan.Warning != "" {
 		result.Warnings = append(result.Warnings, plan.Warning)
 		return result
 	}
+	if err := ctx.Err(); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+		return result
+	}
+	if len(plan.Delete) == 0 {
+		return result
+	}
+	root, err := os.OpenRoot(plan.root)
+	if err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: open backup root: %v", err))
+		return result
+	}
+	defer root.Close()
+	info, err := root.Stat(".")
+	if err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: inspect opened backup root: %v", err))
+		return result
+	}
+	if !os.SameFile(info, plan.rootInfo) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: backup root %q is no longer the expected directory", plan.root))
+		return result
+	}
 	if remove == nil {
-		remove = os.RemoveAll
+		remove = (*os.Root).RemoveAll
 	}
 	for _, path := range plan.Delete {
+		if err := ctx.Err(); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+			break
+		}
 		if err := plan.checkKeptBackup(); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
 			break
 		}
-		if err := checkBackupDirectory(path, plan.entries[path]); err != nil {
+		name := filepath.Base(path)
+		if err := checkBackupDirectory(root.Lstat, name, plan.entries[path]); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
 			continue
 		}
@@ -235,11 +265,16 @@ func PruneBackups(backupRoot, dbDir, newBackup string, remove func(string) error
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
 			break
 		}
-		if err := checkBackupDirectory(path, plan.entries[path]); err != nil {
+		if err := checkBackupDirectory(root.Lstat, name, plan.entries[path]); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
 			continue
 		}
-		if err := remove(path); err != nil {
+		// Measuring a backup can take time, so check again just before removing it.
+		if err := ctx.Err(); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+			break
+		}
+		if err := remove(root, name); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Could not remove old backup %q: %v", path, err))
 			continue
 		}
@@ -261,14 +296,14 @@ func (plan BackupRetentionPlan) recheckBackupRoot(dbDir string) error {
 }
 
 func (plan BackupRetentionPlan) checkKeptBackup() error {
-	if err := checkBackupDirectory(plan.root, plan.rootInfo); err != nil {
+	if err := checkBackupDirectory(os.Lstat, plan.root, plan.rootInfo); err != nil {
 		return err
 	}
-	return checkBackupDirectory(plan.newBackup, plan.entries[plan.newBackup])
+	return checkBackupDirectory(os.Lstat, plan.newBackup, plan.entries[plan.newBackup])
 }
 
-func checkBackupDirectory(path string, previous fs.FileInfo) error {
-	info, err := os.Lstat(path)
+func checkBackupDirectory(lstat func(string) (fs.FileInfo, error), path string, previous fs.FileInfo) error {
+	info, err := lstat(path)
 	if err != nil {
 		return err
 	}
