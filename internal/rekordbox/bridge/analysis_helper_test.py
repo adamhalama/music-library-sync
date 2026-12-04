@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from analysis_helper import inspect_connection, publish_track, write_metadata, analysis_file
+from analysis_helper import AnalysisRecoveryError, inspect_connection, publish_batch, publish_track, write_metadata, analysis_file
 
 
 class AnalysisTests(unittest.TestCase):
@@ -127,6 +127,55 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual((target / f"ANLZ0000.{ext}").read_bytes(),b"PMAIold")
         self.assertEqual(self.db.execute("SELECT int_1 FROM agentRegistry").fetchone()[0],5)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM djmdKey").fetchone()[0],0)
+
+    def test_failed_restore_raises_recovery_error(self):
+        relative = "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT"
+        target = analysis_file(self.root / "share", relative).parent
+        target.mkdir(parents=True)
+        for ext in ("DAT", "EXT", "2EX"):
+            (target / f"ANLZ0000.{ext}").write_bytes(b"PMAIold")
+        self.db.execute("UPDATE djmdContent SET AnalysisDataPath=? WHERE ID='1'", (relative,))
+        self.db.commit()
+        self.content.update(analysis_data_path=relative, anlz_exists=True)
+        replace = os.replace
+        calls = []
+        def fail_publish_then_restore(source, dest):
+            calls.append(source)
+            # Fail the second new-file publish, then every restore of an old file.
+            if len(calls) == 2 or str(source).endswith(".previous"):
+                raise OSError("disk full")
+            replace(source, dest)
+        with patch("analysis_helper.os.replace", side_effect=fail_publish_then_restore):
+            with self.assertRaisesRegex(AnalysisRecoveryError, "restore the full library backup"):
+                publish_track(self.db, self.root, self.item, self.db.commit, self.db.rollback, reanalyse=True)
+
+    def test_batch_stops_after_failed_recovery(self):
+        items = [dict(content=dict(id=str(i))) for i in range(1, 5)]
+        published, rollbacks = [], []
+        def publish(item):
+            published.append(item["content"]["id"])
+            if item["content"]["id"] == "1":
+                raise ValueError("track changed since analysis planning")
+            if item["content"]["id"] == "2":
+                raise AnalysisRecoveryError("disk full; recovery failed")
+            return dict(id=item["content"]["id"])
+        out = publish_batch(items, publish, lambda: rollbacks.append(True))
+        self.assertEqual(published, ["1", "2"])
+        self.assertEqual(len(rollbacks), 1)
+        self.assertEqual(out["aborted"], "disk full; recovery failed")
+        self.assertEqual([r["id"] for r in out["rows"]], ["1", "2", "3", "4"])
+        self.assertTrue(all(r.get("error") for r in out["rows"]))
+        self.assertTrue(out["rows"][3]["error"].startswith("not attempted"))
+
+    def test_batch_continues_after_ordinary_failure(self):
+        items = [dict(content=dict(id="1")), dict(content=dict(id="2"))]
+        def publish(item):
+            if item["content"]["id"] == "1":
+                raise ValueError("analysis is locked")
+            return dict(id="2", analysis_data_path="/x")
+        out = publish_batch(items, publish, lambda: None)
+        self.assertNotIn("aborted", out)
+        self.assertEqual(out["rows"][1], dict(id="2", analysis_data_path="/x"))
 
     def test_interrupt_after_replace_restores_files_and_database(self):
         relative = "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT"

@@ -249,6 +249,9 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 			}
 		}
 	}
+	if applied.Aborted != "" {
+		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
+	}
 	return planned, nil
 }
 

@@ -107,6 +107,29 @@ func TestAnalysisFailureIsolation(t *testing.T) {
 	}
 }
 
+func TestAnalysisFailedRecoveryStopsWithBackupHint(t *testing.T) {
+	b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}, {ID: "2", Path: "/tmp/b.mp3"}}}, response: bridge.AnalysisApplyResponse{
+		Rows:    []bridge.AnalysisAppliedRow{{ID: "1", Error: "disk full; recovery failed"}, {ID: "2", Error: "not attempted: an earlier track left the library inconsistent"}},
+		Aborted: "disk full; recovery failed",
+	}}
+	u, r := analysisReq(t, b)
+	r.ContentIDs = []string{"1", "2"}
+	u.RunAnalyser = func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error) {
+		return bridge.AnalysisResult{BPM: 128, Mode: "rbxport", AnalyserVersion: "r", DurationSeconds: 1, Files: []string{"ANLZ0000.DAT", "ANLZ0000.EXT", "ANLZ0000.2EX"}}, nil
+	}
+	p, e := u.Plan(context.Background(), r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p, e = u.Apply(context.Background(), r, p)
+	if e == nil || !strings.Contains(e.Error(), "restore the full library backup") {
+		t.Fatalf("expected a stop with a backup hint, got %v", e)
+	}
+	if p.Tracks[0].Status != "failed" || p.Tracks[1].Status != "failed" {
+		t.Fatalf("%+v", p.Tracks)
+	}
+}
+
 func TestAnalysisGuardAndDryRunPreventWrites(t *testing.T) {
 	b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}}}}
 	u, r := analysisReq(t, b)

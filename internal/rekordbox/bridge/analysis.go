@@ -58,6 +58,8 @@ type AnalysisAppliedRow struct {
 
 type AnalysisApplyResponse struct {
 	Rows []AnalysisAppliedRow `json:"rows"`
+	// Aborted is set when a track's recovery failed and the batch stopped.
+	Aborted string `json:"aborted,omitempty"`
 }
 
 func (c Client) AnalysisInspect(ctx context.Context, req AnalysisInspectRequest) (AnalysisInspectResponse, error) {

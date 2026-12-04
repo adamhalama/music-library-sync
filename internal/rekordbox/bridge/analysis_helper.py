@@ -177,6 +177,10 @@ def write_metadata(conn, planned, result, relative):
     counter(conn, usn, stamp)
 
 
+class AnalysisRecoveryError(RuntimeError):
+    """Publishing failed and the track's previous state could not be restored."""
+
+
 def publish_track(conn, db_dir, item, commit, rollback, *, reanalyse=False):
     planned = item["content"]
     relative = planned["analysis_data_path"]
@@ -239,7 +243,7 @@ def publish_track(conn, db_dir, item, commit, rollback, *, reanalyse=False):
                 recovery_errors.append(f"restore {name}: {exc}")
         if recovery_errors:
             keep_staged = True
-            raise RuntimeError(f"{cause}; recovery failed ({'; '.join(recovery_errors)}); originals retained at {staged}; restore the full library backup before continuing") from cause
+            raise AnalysisRecoveryError(f"{cause}; recovery failed ({'; '.join(recovery_errors)}); originals retained at {staged}; restore the full library backup before continuing") from cause
         raise
     finally:
         try:
@@ -259,21 +263,35 @@ def publish_track(conn, db_dir, item, commit, rollback, *, reanalyse=False):
 def analysis_apply(req):
     from pyrekordbox import Rekordbox6Database
     db_dir = Path(req["db_dir"]).expanduser().resolve()
-    rows = []
     # One transaction per track isolates failures and keeps the registry counter
     # with its row. Use raw SQL through pyrekordbox's SQLCipher connection; no ORM
     # objects are mutated. Commit the session directly (equivalent to autoinc=False)
     # so pyrekordbox neither assigns another USN nor rewrites playlist XML.
     db = Rekordbox6Database(path=db_dir / "master.db", db_dir=db_dir)
     try:
-        for item in req.get("rows") or []:
-            try:
-                connection = db.session.connection().connection.driver_connection
-                connection.execute("BEGIN IMMEDIATE")
-                rows.append(publish_track(connection, db_dir, item, db.session.commit, db.rollback, reanalyse=req.get("reanalyse", False)))
-            except Exception as exc:
-                db.rollback()
-                rows.append(dict(id=item["content"]["id"], error=str(exc)))
-        return dict(rows=rows)
+        def publish(item):
+            connection = db.session.connection().connection.driver_connection
+            connection.execute("BEGIN IMMEDIATE")
+            return publish_track(connection, db_dir, item, db.session.commit, db.rollback, reanalyse=req.get("reanalyse", False))
+        return publish_batch(req.get("rows") or [], publish, db.rollback)
     finally:
         db.close()
+
+
+def publish_batch(items, publish, rollback):
+    """Publish tracks one by one. An ordinary failure affects only its track;
+    a failed recovery leaves the library inconsistent, so the batch stops and
+    the remaining tracks are not attempted."""
+    rows = []
+    for index, item in enumerate(items):
+        try:
+            rows.append(publish(item))
+        except AnalysisRecoveryError as exc:
+            rows.append(dict(id=item["content"]["id"], error=str(exc)))
+            for rest in items[index + 1:]:
+                rows.append(dict(id=rest["content"]["id"], error="not attempted: an earlier track left the library inconsistent"))
+            return dict(rows=rows, aborted=str(exc))
+        except Exception as exc:
+            rollback()
+            rows.append(dict(id=item["content"]["id"], error=str(exc)))
+    return dict(rows=rows)
