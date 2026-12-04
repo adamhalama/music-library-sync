@@ -165,7 +165,16 @@ Global flags:
 - Effective apply backup precedence is CLI `--backup-dir`, then the checksummed plan value, then standalone config/default. The default resolves from `~/Music/rb-library-export`.
 - Never run apply while Rekordbox is open. Use global `--dry-run` to validate a complete plan and report the effective backup location without writing a backup or database changes.
 - `udl rekordbox import-source <source-id> [--genre <name>] [--step-seconds N] [--backup-dir <path>] [--force] [--new-only[=false]]` imports downloaded files from a Spotify or SoundCloud `scdl` source into Rekordbox. Spotify uses playlist order. SoundCloud oldest first reverses likes, tracks, reposts, and other user streams that enumerate newest first, while sets and playlists keep their position order. Files come from the source state file. By default, existing rows keep their Date Added and new imports follow every existing source row and the current time. `--new-only` selects this mode for one run. `--new-only=false` allows Date Added changes to put existing and new tracks in source order. Sources with `sync.append_only: true` always use new-only mode. `--genre` replaces file tags only when given. `--dry-run` prints the mode and its reason, status counts, first/last imports, genres, and existing/local-not-remote counts. A real run needs Rekordbox and RBxport closed and writes a full backup first.
+- `udl rekordbox analyse`: analyse selected collection tracks; see the analysis section below.
 - Rekordbox sorts Date Added by `created_at`; RBxport sorts by the day only (`StockDate`) and breaks ties by database row order, so tracks imported on the same day in another order keep that order in RBxport.
+
+### Rekordbox analysis
+
+Build the separate `udl-rbl-analyse` helper with `make analyser`, then pass `--analyser tools/rbl-analyse/target/release/udl-rbl-analyse` (or put it on `PATH`). Select tracks with repeatable `--content-id <id>` or `--path-prefix <dir>`, `--playlist <name-or-id>`, or `--all`. The default `--mode rbxport` follows tempo changes; `--mode rekordbox` uses one constant tempo. Both use RBxport's analyser. `import-source --analyse [--analysis-mode rbxport|rekordbox]` also analyses newly imported tracks.
+
+Existing valid analysis is skipped unless `--reanalyse` is supplied. `--dry-run` plans without writing; `--force` skips interactive confirmation. Key notation is detected from `djmdKey.ScaleName`; override it with `--key-notation classic|alphanumeric`. A real run refuses active Rekordbox/RBxport processes, writes a full backup first, then publishes `ANLZ0000.DAT/.EXT/.2EX` and updates metadata. `--allow-running-on-copy` bypasses the process check only for an independent copy outside both the default and configured live libraries; shared database files, analysis folders, and WAL/SHM sidecars are refused.
+
+### Free download promotion
 
 `promote-freedl` flags:
 - `--free-dl-dir <path>` (required)
@@ -428,4 +437,4 @@ Dual-run transition is supported:
 
 ## License
 
-MIT — see `LICENCE`.
+The repository is MIT (see `LICENCE`) except `tools/rbl-analyse/`, which is a separate program licensed GPL-2.0-or-later (see its own `LICENSE`). It is built from RBxport's crates, run by `udl` only as a separate process, and is not included in the `udl` release archive.
