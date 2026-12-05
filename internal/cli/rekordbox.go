@@ -11,7 +11,6 @@ import (
 	workflows "github.com/jaa/update-downloads/internal/app"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/exitcode"
-	"github.com/jaa/update-downloads/internal/rekordbox/bridge"
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
 	"github.com/jaa/update-downloads/internal/rekordbox/pyruntime"
 	"github.com/jaa/update-downloads/internal/rekordbox/syncconfig"
@@ -381,12 +380,20 @@ func newRekordboxPlaylistSyncApplyCommand(app *AppContext) *cobra.Command {
 				printPlaylistSyncApplyDryRun(app, plan, result.EffectiveBackupDir)
 				return nil
 			}
+			if app.Opts.JSON {
+				var response any = result.Response
+				if plan.Version == playlistsync.PlanVersionFolder {
+					response = result.BatchResponse
+				}
+				printRekordboxWriteJSON(app, map[string]any{"applied": true, "backup_path": result.BackupPath, "result": response}, result.BackupPrune)
+				return nil
+			}
 			if plan.Version == playlistsync.PlanVersionFolder {
-				printPlaylistSyncApplyBatchResult(app, plan, result.BatchResponse, result.BackupPath)
+				printPlaylistSyncApplyBatchResult(app, plan, result)
 				return nil
 			}
 
-			printPlaylistSyncApplyResult(app, plan, result.Response, result.BackupPath)
+			printPlaylistSyncApplyResult(app, plan, result)
 			return nil
 		},
 	}
@@ -621,17 +628,9 @@ func printPlaylistSyncApplyDryRun(app *AppContext, plan playlistsync.Plan, effec
 	fmt.Fprintf(app.IO.Out, "Dry run: validated plan for %s; backup would be written under %s; no backup or DB changes written.\n", plan.RekordboxPlaylist.Name, effectiveBackupDir)
 }
 
-func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyResponse, backupPath string) {
-	if app.Opts.JSON {
-		payload := map[string]any{
-			"applied":     true,
-			"backup_path": backupPath,
-			"result":      resp,
-		}
-		_ = json.NewEncoder(app.IO.Out).Encode(payload)
-		return
-	}
-	fmt.Fprintf(app.IO.Out, "Backup written: %s\n", backupPath)
+func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, result workflows.RekordboxPlaylistSyncApplyResult) {
+	resp := result.Response
+	printRekordboxBackup(app, result.BackupPath, result.BackupPrune)
 	fmt.Fprintf(app.IO.Out, "Rekordbox playlist updated: %s (ID %s)\n", resp.PlaylistName, resp.PlaylistID)
 	fmt.Fprintf(app.IO.Out, "Final target count: %d\n", resp.FinalTrackCount)
 	if plan.Summary.WillRemove > 0 || plan.Summary.WillAdd > 0 || plan.Summary.WillMove > 0 {
@@ -639,17 +638,9 @@ func printPlaylistSyncApplyResult(app *AppContext, plan playlistsync.Plan, resp 
 	}
 }
 
-func printPlaylistSyncApplyBatchResult(app *AppContext, plan playlistsync.Plan, resp bridge.ApplyBatchResponse, backupPath string) {
-	if app.Opts.JSON {
-		payload := map[string]any{
-			"applied":     true,
-			"backup_path": backupPath,
-			"result":      resp,
-		}
-		_ = json.NewEncoder(app.IO.Out).Encode(payload)
-		return
-	}
-	fmt.Fprintf(app.IO.Out, "Backup written: %s\n", backupPath)
+func printPlaylistSyncApplyBatchResult(app *AppContext, plan playlistsync.Plan, result workflows.RekordboxPlaylistSyncApplyResult) {
+	resp := result.BatchResponse
+	printRekordboxBackup(app, result.BackupPath, result.BackupPrune)
 	fmt.Fprintf(app.IO.Out, "Rekordbox folder updated: %s (ID %s)\n", resp.FolderName, resp.FolderID)
 	fmt.Fprintf(app.IO.Out, "Final playlists: %d\n", resp.FinalPlaylistCount)
 	fmt.Fprintf(app.IO.Out, "Final tracks: %d\n", resp.FinalTrackCount)

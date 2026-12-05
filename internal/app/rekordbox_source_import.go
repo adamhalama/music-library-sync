@@ -66,6 +66,7 @@ type RekordboxSourceImportResult struct {
 	DryRun      bool
 	Applied     bool
 	BackupPath  string
+	BackupPrune *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
 	Analysis    *RekordboxAnalysisResult
 	AppliedRows []bridge.SourceImportAppliedRow
 }
@@ -156,8 +157,15 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			if err != nil {
 				return result, fmt.Errorf("import committed; analysis failed: %w", err)
 			}
+			for _, track := range analysed.Tracks {
+				if track.Status == "failed" {
+					return result, nil
+				}
+			}
 		}
 	}
+	prune := playlistsync.PruneBackups(plan.BackupDir, plan.DBDir, backupPath)
+	result.BackupPrune = &prune
 	return result, nil
 }
 

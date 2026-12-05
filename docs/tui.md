@@ -258,7 +258,8 @@ The feature config can be selected with `--playlists-config` or `UDL_PLAYLISTS_C
 - `d` toggles dry-run from review/done states.
 - `enter` advances only when the plan passes apply validation.
 - A real apply revalidates the unchanged plan and current Rekordbox state, writes a full backup, and then replaces membership.
-- The default backup root is `~/Music/rb-library-export`. CLI apply precedence is `--backup-dir`, plan value, then config/default.
+- The default backup root is `~/Music/udl-rekordbox-backups`. CLI apply precedence is `--backup-dir`, plan value, then config/default.
+- After a verified apply, udl keeps the five newest automatic backups in the selected backup root.
 - The SHA-256 plan checksum detects plan modification; it does not authenticate who created the plan.
 
 Folder mappings and reusable destinations live in the separate `rekordbox.yaml` feature config selected by `--rekordbox-config` or `UDL_REKORDBOX_CONFIG`. The TUI can create, edit, and delete folder mappings atomically without rewriting `udl.yaml`.

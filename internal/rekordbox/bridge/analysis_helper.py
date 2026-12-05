@@ -294,11 +294,11 @@ def publish_batch(items, publish, rollback):
         try:
             rows.append(publish(item))
         except AnalysisRecoveryError as exc:
-            rows.append(dict(id=item["content"]["id"], error=str(exc)))
+            rows.append(dict(id=item["content"]["id"], error=str(exc) or type(exc).__name__))
             for rest in items[index + 1:]:
                 rows.append(dict(id=rest["content"]["id"], error="not attempted: an earlier track left the library inconsistent"))
-            return dict(rows=rows, aborted=str(exc))
+            return dict(rows=rows, aborted=str(exc) or type(exc).__name__)
         except Exception as exc:
             rollback()
-            rows.append(dict(id=item["content"]["id"], error=str(exc)))
+            rows.append(dict(id=item["content"]["id"], error=str(exc) or type(exc).__name__))
     return dict(rows=rows)

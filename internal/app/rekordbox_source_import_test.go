@@ -23,6 +23,7 @@ type fakeSourceImportBridge struct {
 	inspected []bridge.SourceImportInspectRequest
 	applied   []bridge.SourceImportApplyRequest
 	tamperAt  int
+	applyErr  error
 }
 
 func (f *fakeSourceImportBridge) SourceImportInspect(_ context.Context, req bridge.SourceImportInspectRequest) (bridge.SourceImportInspectResponse, error) {
@@ -44,7 +45,7 @@ func (f *fakeSourceImportBridge) SourceImportApply(_ context.Context, req bridge
 		}
 		resp.Rows = append(resp.Rows, bridge.SourceImportAppliedRow{Key: row.Key, ContentID: id, Path: row.Path, CreatedAt: created, StockDate: row.StockDate})
 	}
-	return resp, nil
+	return resp, f.applyErr
 }
 
 type stubTags struct{}

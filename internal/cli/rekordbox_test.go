@@ -10,6 +10,33 @@ import (
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
 )
 
+func TestRekordboxBackupRetentionOutput(t *testing.T) {
+	var out, errOut bytes.Buffer
+	app := &AppContext{IO: IOStreams{Out: &out, ErrOut: &errOut}}
+	size := int64(1024)
+	prune := &playlistsync.BackupPruneResult{
+		Kept:     6,
+		Deleted:  []playlistsync.DeletedBackup{{Path: "old", BytesFreed: &size}, {Path: "older"}},
+		Warnings: []string{"could not remove oldest"},
+	}
+	printRekordboxBackup(app, "new", prune)
+	if want := "Backup written: new\nOld backup removed: old (1.0 KiB)\nOld backup removed: older (size unknown)\n"; out.String() != want {
+		t.Fatalf("got stdout %q, want %q", out.String(), want)
+	}
+	if want := "WARN: could not remove oldest\n"; errOut.String() != want {
+		t.Fatalf("got stderr %q, want %q", errOut.String(), want)
+	}
+	out.Reset()
+	printRekordboxWriteJSON(app, map[string]any{"backup_path": "new"}, prune)
+	if !strings.Contains(out.String(), `"backup_prune":`) || !strings.Contains(out.String(), `"bytes_freed":1024`) {
+		t.Fatalf("missing JSON retention details: %s", out.String())
+	}
+	m := tuiRekordboxModel{backupPath: "new", backupPrune: &playlistsync.BackupPruneResult{Kept: 5}}
+	if got := strings.Join(m.doneLines(), "\n"); !strings.Contains(got, "Backup written: new\nOld backups: none to remove (5 kept)") {
+		t.Fatalf("missing TUI retention summary: %s", got)
+	}
+}
+
 func TestRekordboxPlaylistSyncCommandRegistered(t *testing.T) {
 	app := &AppContext{
 		Build: BuildInfo{Version: "test"},

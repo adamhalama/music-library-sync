@@ -84,7 +84,7 @@ func printAnalysis(app *AppContext, r workflows.RekordboxAnalysisResult) {
 		return
 	}
 	if r.BackupPath != "" {
-		fmt.Fprintf(app.IO.Out, "Backup written: %s\n", r.BackupPath)
+		printRekordboxBackup(app, r.BackupPath, r.BackupPrune)
 	}
 	counts := map[string]int{}
 	for _, t := range r.Tracks {

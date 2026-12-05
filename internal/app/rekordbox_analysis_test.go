@@ -18,6 +18,7 @@ type analysisBridgeFake struct {
 	inspect  bridge.AnalysisInspectResponse
 	applied  bridge.AnalysisApplyRequest
 	response bridge.AnalysisApplyResponse
+	applyErr error
 }
 
 func (f *analysisBridgeFake) AnalysisInspect(context.Context, bridge.AnalysisInspectRequest) (bridge.AnalysisInspectResponse, error) {
@@ -25,7 +26,7 @@ func (f *analysisBridgeFake) AnalysisInspect(context.Context, bridge.AnalysisIns
 }
 func (f *analysisBridgeFake) AnalysisApply(_ context.Context, r bridge.AnalysisApplyRequest) (bridge.AnalysisApplyResponse, error) {
 	f.applied = r
-	return f.response, nil
+	return f.response, f.applyErr
 }
 func analysisReq(t *testing.T, b *analysisBridgeFake) (RekordboxAnalysisUseCase, RekordboxAnalysisRequest) {
 	t.Helper()

@@ -14,15 +14,13 @@ import (
 )
 
 func TestResolveOptionsExpandsPortableDefaultBackupDir(t *testing.T) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("UserHomeDir: %v", err)
-	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	resolved, err := ResolveOptions(config.DefaultConfig(), Options{})
 	if err != nil {
 		t.Fatalf("ResolveOptions: %v", err)
 	}
-	if want := filepath.Join(home, "Music", "rb-library-export"); resolved.BackupDir != want {
+	if want := filepath.Join(home, "Music", "udl-rekordbox-backups"); resolved.BackupDir != want {
 		t.Fatalf("expected portable backup dir %q, got %q", want, resolved.BackupDir)
 	}
 }

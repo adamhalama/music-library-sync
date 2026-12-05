@@ -249,16 +249,16 @@ func sourceImportTrackName(row sourceimport.Row) string {
 
 func printSourceImportResult(app *AppContext, result workflows.RekordboxSourceImportResult) {
 	if app.Opts.JSON {
-		_ = json.NewEncoder(app.IO.Out).Encode(map[string]any{
+		printRekordboxWriteJSON(app, map[string]any{
 			"applied":     result.Applied,
 			"backup_path": result.BackupPath,
 			"plan":        result.Plan,
 			"rows":        result.AppliedRows,
 			"analysis":    result.Analysis,
-		})
+		}, result.BackupPrune)
 		return
 	}
-	fmt.Fprintf(app.IO.Out, "Backup written: %s\n", result.BackupPath)
+	printRekordboxBackup(app, result.BackupPath, result.BackupPrune)
 	fmt.Fprintf(app.IO.Out, "Imported %d tracks and updated Date Added on %d; verified %d rows.\n",
 		result.Plan.Summary.Import, result.Plan.Summary.DateChanges, len(result.AppliedRows))
 	if result.Analysis != nil {

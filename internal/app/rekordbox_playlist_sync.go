@@ -63,6 +63,7 @@ type RekordboxPlaylistSyncApplyResult struct {
 	DryRun             bool
 	EffectiveBackupDir string
 	BackupPath         string
+	BackupPrune        *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
 	Response           bridge.ApplyResponse
 	BatchResponse      bridge.ApplyBatchResponse
 }
@@ -283,6 +284,13 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	if err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
 	}
+	effectiveBackupDir := resolved.BackupDir
+	if strings.TrimSpace(req.BackupDir) == "" && strings.TrimSpace(plan.BackupDir) != "" {
+		effectiveBackupDir, err = config.ExpandPath(plan.BackupDir)
+		if err != nil {
+			return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("resolve plan backup dir: %w", err)
+		}
+	}
 	resolved, err = u.ensureRuntime(ctx, resolved, pyruntime.Request{
 		Config:         cfg,
 		PythonBin:      req.PythonBin,
@@ -291,13 +299,6 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	})
 	if err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
-	}
-	effectiveBackupDir := resolved.BackupDir
-	if strings.TrimSpace(req.BackupDir) == "" && strings.TrimSpace(plan.BackupDir) != "" {
-		effectiveBackupDir, err = config.ExpandPath(plan.BackupDir)
-		if err != nil {
-			return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("resolve plan backup dir: %w", err)
-		}
 	}
 	if err := u.checkClosed(ctx, plan.RekordboxDBDir); err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
@@ -348,7 +349,8 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 				return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("post-apply verification failed: final playlist order does not match plan for %q", op.RekordboxPlaylist.Name)
 			}
 		}
-		return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, BatchResponse: resp}, nil
+		prune := playlistsync.PruneBackups(effectiveBackupDir, plan.RekordboxDBDir, backupPath)
+		return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, BackupPrune: &prune, BatchResponse: resp}, nil
 	}
 
 	resp, err := client.Apply(ctx, bridge.ApplyRequest{
@@ -365,7 +367,8 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	if !playlistsync.SameStrings(resp.FinalContentIDs, plan.FinalContentIDs) {
 		return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("post-apply verification failed: final playlist order does not match plan")
 	}
-	return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, Response: resp}, nil
+	prune := playlistsync.PruneBackups(effectiveBackupDir, plan.RekordboxDBDir, backupPath)
+	return RekordboxPlaylistSyncApplyResult{EffectiveBackupDir: effectiveBackupDir, BackupPath: backupPath, BackupPrune: &prune, Response: resp}, nil
 }
 
 func configForSyncConfig(base config.Config, rb syncconfig.Config) config.Config {

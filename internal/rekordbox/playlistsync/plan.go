@@ -29,7 +29,7 @@ const (
 	DefaultRekordboxPlaylist = "fav_imports"
 	DefaultRekordboxDBDir    = "~/Library/Pioneer/rekordbox"
 	DefaultPythonBin         = "python3"
-	DefaultBackupDir         = "~/Music/rb-library-export"
+	DefaultBackupDir         = "~/Music/udl-rekordbox-backups"
 	DefaultMode              = "mirror"
 	PlanVersion              = "1"
 	PlanVersionFolder        = "2"
@@ -998,8 +998,9 @@ func ValidateLibraryCopy(dbDir string) error {
 }
 
 type liveRekordboxLibrary struct {
-	dir      string
-	database string
+	configuredDir string // Preserve the path before resolving symlinks for backup cleanup.
+	dir           string
+	database      string
 }
 
 // liveRekordboxLibraries returns the default library and the locations recorded
@@ -1077,11 +1078,12 @@ func liveRekordboxLibraries() ([]liveRekordboxLibrary, error) {
 	libraries := make([]liveRekordboxLibrary, 0, len(databases))
 	seen := map[liveRekordboxLibrary]struct{}{}
 	for _, database := range databases {
-		dir := filepath.Dir(database)
+		configuredDir := filepath.Dir(database)
+		dir := configuredDir
 		if real, e := filepath.EvalSymlinks(dir); e == nil {
 			dir = real
 		}
-		library := liveRekordboxLibrary{dir: dir, database: filepath.Join(dir, filepath.Base(database))}
+		library := liveRekordboxLibrary{configuredDir: configuredDir, dir: dir, database: filepath.Join(dir, filepath.Base(database))}
 		if _, ok := seen[library]; ok {
 			continue
 		}
@@ -1101,7 +1103,7 @@ func CreateBackup(ctx context.Context, dbDir, backupRoot string, now time.Time) 
 	if err := os.MkdirAll(backupRoot, 0o755); err != nil {
 		return "", fmt.Errorf("create backup root: %w", err)
 	}
-	dest := filepath.Join(backupRoot, "rekordbox-dir-before-playlist-sync-"+now.Format("20060102-150405"))
+	dest := filepath.Join(backupRoot, backupPrefix+now.Format(backupLayout))
 	if _, err := os.Stat(dest); err == nil {
 		return "", fmt.Errorf("backup destination already exists: %s", dest)
 	} else if !os.IsNotExist(err) {

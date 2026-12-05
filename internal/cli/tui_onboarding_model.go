@@ -465,8 +465,11 @@ func (m *tuiOnboardingModel) revalidate() {
 func (m tuiOnboardingModel) saveAndCheckCmd() tea.Cmd {
 	cfg := m.buildConfig()
 	targetPath := m.startup.ConfigPath
-	targetDir, _ := config.ExpandPath(cfg.Sources[0].TargetDir)
 	return func() tea.Msg {
+		targetDir, err := config.ExpandPath(cfg.Sources[0].TargetDir)
+		if err != nil {
+			return tuiOnboardingDoneMsg{Err: err}
+		}
 		switch m.sourceType {
 		case config.SourceTypeSoundCloud:
 			if strings.TrimSpace(m.soundCloudClientID) != "" {

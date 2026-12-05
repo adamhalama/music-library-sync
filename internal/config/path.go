@@ -47,10 +47,16 @@ func ExpandPath(raw string) (string, error) {
 	}
 
 	expanded := os.ExpandEnv(strings.TrimSpace(raw))
+	if expanded == "" {
+		return "", fmt.Errorf("path %q expands to an empty string", raw)
+	}
 	if expanded == "~" || strings.HasPrefix(expanded, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		if expanded == "~" {
+			return filepath.Clean(home), nil
 		}
 		expanded = filepath.Join(home, strings.TrimPrefix(expanded, "~/"))
 	}

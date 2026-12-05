@@ -43,7 +43,7 @@ sync:
 
 func TestDefaultConfigUsesPortableBackupDir(t *testing.T) {
 	cfg := defaultConfig(config.DefaultConfig())
-	if cfg.Defaults.BackupDir != "~/Music/rb-library-export" {
+	if cfg.Defaults.BackupDir != "~/Music/udl-rekordbox-backups" {
 		t.Fatalf("expected portable backup default, got %q", cfg.Defaults.BackupDir)
 	}
 }
