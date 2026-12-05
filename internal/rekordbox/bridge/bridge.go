@@ -19,6 +19,9 @@ var helperScript string
 //go:embed analysis_helper.py
 var analysisScript string
 
+//go:embed snapshot_helper.py
+var snapshotScript string
+
 type Client struct {
 	PythonBin  string
 	PythonPath string
@@ -215,6 +218,12 @@ func (c Client) run(ctx context.Context, payload map[string]any, out any) error 
 
 	if err := os.WriteFile(filepath.Join(dir, "analysis_helper.py"), []byte(analysisScript), 0o600); err != nil {
 		return fmt.Errorf("write analysis bridge: %w", err)
+	}
+
+	if payload["op"] == "snapshot" {
+		if err := os.WriteFile(filepath.Join(dir, "snapshot_helper.py"), []byte(snapshotScript), 0o600); err != nil {
+			return fmt.Errorf("write snapshot bridge: %w", err)
+		}
 	}
 
 	body, err := json.Marshal(payload)

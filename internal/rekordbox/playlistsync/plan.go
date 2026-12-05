@@ -921,14 +921,8 @@ func CheckRekordboxClosedForCopy(ctx context.Context, dbDir string, allowCopy bo
 		if err := ValidateLibraryCopy(dbDir); err != nil {
 			return err
 		}
-	} else {
-		processes, err := rekordboxProcesses(ctx)
-		if err != nil {
-			return err
-		}
-		if len(processes) > 0 {
-			return fmt.Errorf("Rekordbox or RBxport is running; close it before writing the Rekordbox library (%s)", strings.Join(processes, ", "))
-		}
+	} else if err := checkLibraryWriterProcesses(ctx, "writing"); err != nil {
+		return err
 	}
 	for _, name := range []string{"master.db-wal", "master.db-shm"} {
 		path := filepath.Join(dbDir, name)
@@ -937,6 +931,26 @@ func CheckRekordboxClosedForCopy(ctx context.Context, dbDir string, allowCopy bo
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("inspect Rekordbox database sidecar %s: %w", path, err)
 		}
+	}
+	return nil
+}
+
+// CheckRekordboxSnapshotAllowed permits closed libraries with residual WAL
+// files. The read-only bridge copies the database and WAL before opening them.
+func CheckRekordboxSnapshotAllowed(ctx context.Context, dbDir string, allowCopy bool) error {
+	if allowCopy {
+		return CheckRekordboxClosedForCopy(ctx, dbDir, true)
+	}
+	return checkLibraryWriterProcesses(ctx, "reading")
+}
+
+func checkLibraryWriterProcesses(ctx context.Context, action string) error {
+	processes, err := rekordboxProcesses(ctx)
+	if err != nil {
+		return err
+	}
+	if len(processes) > 0 {
+		return fmt.Errorf("Rekordbox or RBxport is running; close it before %s the Rekordbox library (%s)", action, strings.Join(processes, ", "))
 	}
 	return nil
 }
