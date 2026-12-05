@@ -106,3 +106,22 @@ func TestReplaceFileSafelyRejectsDirectoryTarget(t *testing.T) {
 		t.Fatalf("expected no backup to be created, stat err: %v", statErr)
 	}
 }
+
+func TestReplaceFileSafelyPreservesExistingBackup(t *testing.T) {
+	dir := t.TempDir()
+	target, replacement := filepath.Join(dir, "song.m4a"), filepath.Join(dir, "new.m4a")
+	for file, content := range map[string]string{target: "original", replacement: "new", target + ".udl.bak": "existing backup"} {
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ReplaceFileSafely(replacement, target); err == nil {
+		t.Fatal("expected replacement to refuse a pre-existing backup")
+	}
+	for file, expected := range map[string]string{target: "original", replacement: "new", target + ".udl.bak": "existing backup"} {
+		data, err := os.ReadFile(file)
+		if err != nil || string(data) != expected {
+			t.Fatalf("%s = %q, %v", file, data, err)
+		}
+	}
+}

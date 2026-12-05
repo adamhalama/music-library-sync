@@ -127,6 +127,10 @@ func validate(cfg Config, scope validateScope) error {
 				}
 			}
 
+			if err := ValidateDownloaderArgs(source); err != nil {
+				problems = append(problems, err.Error())
+			}
+
 			if source.Type == SourceTypeSpotify && strings.TrimSpace(source.StateFile) == "" {
 				problems = append(problems, fmt.Sprintf("source %q state_file is required for spotify", source.ID))
 			}

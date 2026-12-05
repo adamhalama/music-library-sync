@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -123,26 +124,42 @@ func enumerateSoundCloudTracks(ctx context.Context, source config.Source) ([]sou
 
 func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Source, limit int) ([]soundCloudRemoteTrack, error) {
 	listURL := effectiveSoundCloudListURL(source)
+	requireComplete := requireCompleteSoundCloudList(ctx)
+	template := "%(id)s\t%(title)s\t%(webpage_url)s"
+	if requireComplete {
+		// JSON keeps tabs and newlines in titles from shifting the verification
+		// fields. The tab form remains the compatibility format for ordinary
+		// enumeration callers.
+		template = "%(.{id,title,webpage_url,ie_key})j"
+	}
 	args := []string{
+		"--ignore-config",
+		"--no-plugin-dirs",
 		"--flat-playlist",
 		"--print",
-		"%(id)s\t%(title)s\t%(webpage_url)s",
-	}
-	if source.Sync.AppendOnly {
-		args = append(args, "--ignore-config")
+		template,
 	}
 	if limit > 0 {
 		args = append(args, "--playlist-end", strconv.Itoa(limit))
 	}
 	args = append(args, listURL)
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", listURL, strings.TrimSpace(string(exitErr.Stderr)))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", listURL, strings.TrimSpace(stderr.String()))
 		}
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
+	}
+	if requireComplete {
+		tracks, complete := parseSoundCloudVerificationRows(output)
+		if stderr.Len() != 0 || !complete {
+			return tracks, fmt.Errorf("%w (yt-dlp returned warnings or invalid track rows)", errIncompleteSoundCloudList)
+		}
+		return tracks, verifySoundCloudMembership(ctx, listURL, tracks)
 	}
 	return parseSoundCloudTrackList(output), nil
 }
@@ -154,12 +171,11 @@ func StreamSoundCloudTracks(ctx context.Context, source config.Source, limit int
 func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source config.Source, limit int, onTrack func(SoundCloudRemoteTrack) error) ([]soundCloudRemoteTrack, error) {
 	listURL := effectiveSoundCloudListURL(source)
 	args := []string{
+		"--ignore-config",
+		"--no-plugin-dirs",
 		"--flat-playlist",
 		"--print",
 		"%(id)s\t%(title)s\t%(webpage_url)s",
-	}
-	if source.Sync.AppendOnly {
-		args = append(args, "--ignore-config")
 	}
 	if limit > 0 {
 		args = append(args, "--playlist-end", strconv.Itoa(limit))
@@ -205,6 +221,41 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
 	}
 	return tracks, nil
+}
+
+type completeSoundCloudListKey struct{}
+
+func requireCompleteSoundCloudList(ctx context.Context) bool {
+	return ctx.Value(completeSoundCloudListKey{}) == true
+}
+
+var errIncompleteSoundCloudList = errors.New("could not verify the full track list")
+
+func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, bool) {
+	scanner := bufio.NewScanner(bytes.NewReader(payload))
+	var tracks []soundCloudRemoteTrack
+	seen := idSet{}
+	complete := true
+	for scanner.Scan() {
+		var row struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			URL   string `json:"webpage_url"`
+			IEKey string `json:"ie_key"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil || row.ID == "" || row.ID == "NA" {
+			complete = false
+			continue
+		}
+		tracks = append(tracks, soundCloudRemoteTrack{ID: row.ID, Title: row.Title, URL: row.URL})
+		_, duplicate := seen[row.ID]
+		id, err := strconv.ParseUint(row.ID, 10, 64)
+		if duplicate || err != nil || id == 0 || row.IEKey != "Soundcloud" {
+			complete = false
+		}
+		seen[row.ID] = struct{}{}
+	}
+	return tracks, complete && scanner.Err() == nil
 }
 
 func parseSoundCloudTrackList(payload []byte) []soundCloudRemoteTrack {
@@ -263,7 +314,7 @@ func parseSoundCloudSyncState(path string) (soundCloudSyncState, error) {
 			continue
 		}
 
-		entry := soundCloudSyncEntry{RawLine: raw}
+		entry := soundCloudSyncEntry{RawLine: scanner.Text()}
 		parts := strings.Fields(raw)
 		if len(parts) >= 3 && parts[0] == "soundcloud" {
 			rest := strings.TrimSpace(raw[len(parts[0]):])
@@ -537,7 +588,7 @@ func scanLocalMediaTitleIndex(targetDir string) map[string]int {
 
 func isMediaExt(ext string) bool {
 	switch ext {
-	case ".m4a", ".mp3", ".flac", ".opus", ".ogg", ".wav", ".aac", ".aif", ".aiff":
+	case ".m4a", ".mp3", ".flac", ".opus", ".ogg", ".oga", ".vorbis", ".wav", ".aac", ".aif", ".aiff", ".alac", ".ape", ".wma", ".wv", ".mka", ".au", ".ac3":
 		return true
 	default:
 		return false

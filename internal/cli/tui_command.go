@@ -19,10 +19,16 @@ func newTUICommand(app *AppContext) *cobra.Command {
 					runErr = fmt.Errorf("tui panic recovered: %v", recovered)
 				}
 			}()
-			model := newTUIRootModel(app, debugMessages)
+			tuiApp := *app
+			tuiApp.tuiSongPromptUnavailable = songPromptInput(app) == nil
+			model := newTUIRootModel(&tuiApp, debugMessages)
 			program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithInput(app.IO.In), tea.WithOutput(app.IO.Out))
-			if _, err := program.Run(); err != nil {
+			final, err := program.Run()
+			if err != nil {
 				return err
+			}
+			if state, ok := final.(tuiRootModel); ok {
+				return state.songWorkflowExit()
 			}
 			return nil
 		},

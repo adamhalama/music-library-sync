@@ -168,12 +168,13 @@ const (
 )
 
 type tuiPromptRequestMsg struct {
-	Kind       tuiPromptKind
-	SourceID   string
-	Prompt     string
-	DefaultYes bool
-	MaskInput  bool
-	Reply      chan tuiPromptResult
+	Kind        tuiPromptKind
+	SourceID    string
+	Prompt      string
+	DefaultYes  bool
+	MaskInput   bool
+	SongChanges bool
+	Reply       chan tuiPromptResult
 }
 
 type tuiPromptResult struct {
@@ -184,13 +185,15 @@ type tuiPromptResult struct {
 }
 
 type tuiInteractionPromptState struct {
-	kind       tuiPromptKind
-	sourceID   string
-	prompt     string
-	defaultYes bool
-	maskInput  bool
-	input      string
-	reply      chan tuiPromptResult
+	kind        tuiPromptKind
+	sourceID    string
+	prompt      string
+	defaultYes  bool
+	maskInput   bool
+	songChanges bool
+	offset      int
+	input       string
+	reply       chan tuiPromptResult
 }
 
 type tuiStatusFilter string

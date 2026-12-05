@@ -47,6 +47,9 @@ func (a *Adapter) Validate(source config.Source) error {
 }
 
 func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (engine.ExecSpec, error) {
+	if err := config.ValidateDownloaderArgs(source); err != nil {
+		return engine.ExecSpec{}, err
+	}
 	targetDir, err := config.ExpandPath(source.TargetDir)
 	if err != nil {
 		return engine.ExecSpec{}, err

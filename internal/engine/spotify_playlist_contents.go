@@ -34,8 +34,8 @@ type spotifyPlaylistItem struct {
 }
 
 type spotifyPlaylistContentsPage struct {
-	Length   int `json:"length"`
-	Contents struct {
+	Length   *int `json:"length"`
+	Contents *struct {
 		Pos   int `json:"pos"`
 		Items []struct {
 			URI        string `json:"uri"`
@@ -84,10 +84,19 @@ func fetchSpotifyPlaylistContents(ctx context.Context, playlistID string, token 
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, fmt.Errorf("decode spotify playlist contents response: %w", err)
 		}
+		if page.Length == nil || *page.Length < 0 {
+			return nil, fmt.Errorf("spotify playlist contents did not report a valid length")
+		}
 		if total < 0 {
-			total = page.Length
-		} else if page.Length != total {
-			return nil, fmt.Errorf("spotify playlist changed while reading: length %d, then %d", total, page.Length)
+			total = *page.Length
+		} else if *page.Length != total {
+			return nil, fmt.Errorf("spotify playlist changed while reading: length %d, then %d", total, *page.Length)
+		}
+		if page.Contents == nil {
+			return nil, fmt.Errorf("spotify playlist response did not contain a contents page")
+		}
+		if page.Contents.Items == nil {
+			return nil, fmt.Errorf("spotify playlist contents did not contain an items array")
 		}
 		if page.Contents.Pos != len(items) {
 			return nil, fmt.Errorf("spotify playlist contents started at %d, expected %d", page.Contents.Pos, len(items))

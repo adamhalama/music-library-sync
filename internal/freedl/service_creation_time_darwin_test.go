@@ -43,11 +43,17 @@ func TestPromotionOutputsPreserveOriginalCreationTime(t *testing.T) {
 	t.Cleanup(func() {
 		runPromotionFFmpeg = originalRun
 	})
+	original, statErr := os.Lstat(libraryPath)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+
 	if err := applyReplacement(
 		context.Background(),
 		PromotionPlan{},
 		PromotionRow{LibraryPath: libraryPath},
 		creation,
+		original,
 	); err != nil {
 		t.Fatalf("apply replacement: %v", err)
 	}
