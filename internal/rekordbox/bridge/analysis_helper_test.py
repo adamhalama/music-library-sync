@@ -177,6 +177,14 @@ class AnalysisTests(unittest.TestCase):
         self.assertNotIn("aborted", out)
         self.assertEqual(out["rows"][1], dict(id="2", analysis_data_path="/x"))
 
+    def test_batch_reports_empty_exception_messages(self):
+        items = [dict(content=dict(id="1"))]
+        def publish(item):
+            raise ValueError()
+
+        out = publish_batch(items, publish, lambda: None)
+        self.assertEqual(out["rows"][0]["error"], "ValueError")
+
     def test_interrupt_after_replace_restores_files_and_database(self):
         relative = "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT"
         target = analysis_file(self.root / "share", relative).parent
