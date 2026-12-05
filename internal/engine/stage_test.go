@@ -399,7 +399,7 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	events := &captureEventEmitter{}
 	syncer := NewSyncer(nil, noOpRunner{}, events)
 	finished := []string{"song.temp.mp3", ".udl-cover.mp3", "song.tmp", "song.lock", "song.download", "album.part-fragment/song.mp3"}
-	skipped := []string{"song.mp3.part", "song.mp3.ytdl", "song.mp3.part-Frag12", "song.mp3.crdownload", ".udl-private/hidden.mp3"}
+	skipped := []string{"song.mp3.part", "song.mp3.ytdl", "song.mp3.part-Frag12", "song.mp3.crdownload", ".udl-private/hidden.mp3", ".udl-private/" + SCDLCompletedFile}
 	var completed, wantState, archive, wantArchive strings.Builder
 	for i, name := range append(append([]string{}, finished...), skipped...) {
 		id := i + 1
@@ -424,7 +424,7 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	if err := stage.finish(syncer, source.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	syncer.cleanupDownloadStage(source.ID, stage.downloadStage)
+	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
 	for _, name := range finished {
 		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
 			t.Error(err)
@@ -433,8 +433,9 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	for _, name := range append(skipped, SCDLCompletedFile, scdlArchiveBaselineFile) {
 		stageTestAbsent(t, filepath.Join(target, filepath.FromSlash(name)))
 		path := filepath.Join(stage.dir, filepath.FromSlash(name))
-		if !stageTestEvent(events.events, output.LevelWarn, fmt.Sprintf("discarding staged file %q", path)) {
-			t.Errorf("missing warning for %s", name)
+		wantWarning := name != SCDLCompletedFile && name != scdlArchiveBaselineFile
+		if got := stageTestEvent(events.events, output.LevelWarn, fmt.Sprintf("discarding staged file %q", path)); got != wantWarning {
+			t.Errorf("discard warning for %s = %t, want %t", name, got, wantWarning)
 		}
 	}
 	if !stageTestEvent(events.events, output.LevelWarn, "invalid completed scdl path "+fmt.Sprintf("%q", external)) {
@@ -582,6 +583,62 @@ func (a stagedSCDLTestAdapter) BuildExecSpec(source config.Source, defaults conf
 	spec, err := a.fakeAdapter.BuildExecSpec(source, defaults, timeout)
 	spec.Args = append(spec.Args, source.StateFile, source.DownloadArchivePath)
 	return spec, err
+}
+
+func TestSuccessfulSCDLStageCleanupDoesNotWarnAboutControlFiles(t *testing.T) {
+	for _, mode := range []struct {
+		name       string
+		appendOnly bool
+	}{
+		{name: "ordinary"},
+		{name: "append-only", appendOnly: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "cleanup")
+			source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, TargetDir: target,
+				URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"},
+				Sync: config.SyncPolicy{AppendOnly: mode.appendOnly}}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}}
+			track := soundCloudRemoteTrack{ID: "20", URL: "https://soundcloud.com/sample/track"}
+			adapter := stagedSCDLTestAdapter{}
+			runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+				state, archive := spec.Args[len(spec.Args)-2], spec.Args[len(spec.Args)-1]
+				dir := spec.Dir
+				if !mode.appendOnly {
+					dir = spec.Args[2]
+				}
+				audio := filepath.Join(dir, "track.m4a")
+				stageTestWrite(t, audio, "audio")
+				stageTestWrite(t, state, "soundcloud 20 "+audio+"\n")
+				stageTestWrite(t, archive, "soundcloud 20\n")
+				if !mode.appendOnly {
+					stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", track.ID, audio))
+				}
+				return ExecResult{}
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(nil, runner, events)
+			ctx := context.Background()
+			var outcome sourceRunOutcome
+			if mode.appendOnly {
+				outcome = syncer.runSoundCloudAppendOnly(ctx, cfg, source, adapter, source,
+					&SoundCloudPreflight{PlannedDownloadCount: 1}, []soundCloudRemoteTrack{track}, DownloadOrderNewestFirst, SyncOptions{})
+			} else {
+				outcome = syncer.runSoundCloudSCDL(ctx, cfg, source, adapter, source, nil, nil,
+					soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{})
+			}
+			if outcome.Succeeded != 1 {
+				t.Fatalf("download failed: %+v, events: %+v", outcome, events.events)
+			}
+			if got := stageTestRead(t, filepath.Join(target, "track.m4a")); got != "audio" {
+				t.Errorf("published audio = %q", got)
+			}
+			if stageTestEvent(events.events, output.LevelWarn, "discarding staged file") {
+				t.Errorf("unexpected discard warning: %+v", events.events)
+			}
+			assertNoDownloadStages(t, target)
+		})
+	}
 }
 
 func TestPlannedSCDLGapRepairCommitsPublishedPath(t *testing.T) {

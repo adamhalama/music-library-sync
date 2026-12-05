@@ -12,6 +12,11 @@ import (
 	"github.com/jaa/update-downloads/internal/output"
 )
 
+const (
+	appendOnlyStageSyncFile    = "sync.scdl"
+	appendOnlyStageArchiveFile = "archive.txt"
+)
+
 func validateSoundCloudAppendOnlyMode(source config.Source, opts SyncOptions) error {
 	if !source.Sync.AppendOnly {
 		return nil
@@ -52,7 +57,7 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	if err != nil {
 		return fail(err)
 	}
-	defer s.cleanupDownloadStage(source.ID, stage)
+	defer s.cleanupDownloadStage(source.ID, stage, appendOnlyStageSyncFile, appendOnlyStageArchiveFile)
 	stageTarget := filepath.Join(stage.dir, "downloads")
 	if err := os.Mkdir(stageTarget, 0o700); err != nil {
 		return fail(err)
@@ -99,8 +104,8 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	}
 	staged := sourceForExec
 	staged.TargetDir = stageTarget
-	staged.StateFile = filepath.Join(stage.dir, "sync.scdl")
-	staged.DownloadArchivePath = filepath.Join(stage.dir, "archive.txt")
+	staged.StateFile = filepath.Join(stage.dir, appendOnlyStageSyncFile)
+	staged.DownloadArchivePath = filepath.Join(stage.dir, appendOnlyStageArchiveFile)
 	knownIDs := make([]string, 0, len(known))
 	for id := range known {
 		knownIDs = append(knownIDs, id)

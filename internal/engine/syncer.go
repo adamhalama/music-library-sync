@@ -690,7 +690,7 @@ func (s *Syncer) runGenericAdapter(
 			_ = cleanupTempStateFiles(stateSwap)
 			return s.sourceSetupFailure(cfg, source.ID, "prepare scdl staging", err)
 		}
-		defer s.cleanupDownloadStage(source.ID, stage.downloadStage)
+		defer s.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
 		if stateSwap.TempSyncPath == "" && stateSwap.TempArchivePath == "" {
 			if err := stage.saveArchiveBaseline(); err != nil {
 				return s.sourceSetupFailure(cfg, source.ID, "prepare scdl recovery", err)
