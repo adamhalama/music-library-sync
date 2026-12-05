@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/freedl"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 func buildFreeDLShellState(m tuiRootModel, layout tuiShellLayout) tuiShellState {
@@ -112,7 +113,7 @@ func (m tuiFreeDLModel) shellShortcuts() []tuiShortcut {
 	case tuiFreeDLPhasePromote:
 		return []tuiShortcut{{Key: "j/k", Label: "move"}, {Key: "space", Label: "toggle"}, {Key: "t", Label: "format"}, {Key: "enter", Label: "confirm"}, {Key: "esc", Label: "back"}}
 	case tuiFreeDLPhaseConfirm:
-		return []tuiShortcut{{Key: "y/enter", Label: "promote"}, {Key: "n/esc", Label: "back"}}
+		return []tuiShortcut{{Key: "y", Label: "promote"}, {Key: "n/enter/esc", Label: "keep files"}}
 	case tuiFreeDLPhaseDone, tuiFreeDLPhaseFailed:
 		return []tuiShortcut{{Key: "r", Label: "replan"}, {Key: "esc", Label: "back"}}
 	default:
@@ -617,24 +618,35 @@ func (m tuiFreeDLModel) promotionRowLines(width int) []string {
 		line := fmt.Sprintf("%s%s %-3d %-31s %-12s %s", cursor, sel, row.Index, truncateForWidth(change, 31), row.Action, row.Title)
 		lines = append(lines, truncateForWidth(line, width-4))
 		if idx == m.promoCursor {
-			lines = append(lines, truncateForWidth("   backup "+shortPath(row.BackupPath), width-4))
+			if row.Reason == freedl.AppendOnlyPromotionReason {
+				lines = append(lines, "   "+row.Reason)
+			} else {
+				lines = append(lines, truncateForWidth("   backup "+shortPath(row.BackupPath), width-4))
+			}
 		}
 	}
 	return lines
 }
 
 func (m tuiFreeDLModel) confirmLines() []string {
-	count := selectedPromotionCount(m.promoPlan)
-	lines := []string{
-		fmt.Sprintf("Promote %d track(s)?", count),
-		"Every selected original will be copied to backup before replacement.",
-	}
+	var items []songchange.Item
 	if m.promoPlan != nil {
-		lines = append(lines, "Backup root: "+m.promoPlan.BackupRoot)
-		lines = append(lines, "Log dir: "+m.promoPlan.LogDir)
+		items = m.promoPlan.SongChanges()
 	}
-	lines = append(lines, "", "y/enter: promote  n/esc: review")
+	lines := []string{fmt.Sprintf("Replace %d song file(s)?", len(items))}
+	lines = append(lines, songChangePage(songchange.Lines(items), m.confirmOffset, m.height)...)
+	lines = append(lines, "", "y: replace  n/enter/esc: keep files (default)")
 	return lines
+}
+
+func songChangePage(lines []string, offset, height int) []string {
+	size := max(1, (height-8)/3)
+	if height == 0 || len(lines) <= size {
+		return lines
+	}
+	start := min(offset, max(0, len(lines)-size))
+	page := append([]string{}, lines[start:start+size]...)
+	return append(page, fmt.Sprintf("Files %d–%d of %d   j/k: scroll", start+1, start+size, len(lines)))
 }
 
 func (m tuiFreeDLModel) doneLines() []string {
@@ -645,7 +657,9 @@ func (m tuiFreeDLModel) doneLines() []string {
 		fmt.Sprintf("Replaced: %d", m.result.Replaced),
 		fmt.Sprintf("Skipped: %d", m.result.Skipped),
 		fmt.Sprintf("Failed: %d", m.result.Failed),
+		fmt.Sprintf("Kept: %d", len(m.result.Kept)),
 	}
+	lines = append(lines, songchange.Lines(m.result.Kept)...)
 	if m.promoPlan != nil {
 		lines = append(lines, "Backups: "+m.promoPlan.BackupRoot)
 		lines = append(lines, "Logs: "+m.promoPlan.LogDir)

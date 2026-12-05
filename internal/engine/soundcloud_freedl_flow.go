@@ -233,6 +233,10 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			failureMessage = fmt.Sprintf("[%s] browser download setup failed for %s: %v", source.ID, track.ID, dirErr)
 			break
 		}
+		if inside, err := browserDownloadInsideTarget(downloadsDir, targetDir); err != nil || inside {
+			failureMessage = fmt.Sprintf("[%s] browser downloads must be outside target_dir (%q)", source.ID, downloadsDir)
+			break
+		}
 		downloadsBefore, snapshotErr := snapshotMediaFiles(downloadsDir)
 		if snapshotErr != nil {
 			failureMessage = fmt.Sprintf("[%s] browser download setup failed for %s: %v", source.ID, track.ID, snapshotErr)
@@ -353,6 +357,11 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 				"strategy":       "browser-handoff",
 				"download_dir":   downloadsDir,
 			}
+			break
+		}
+		inside, pathErr := browserDownloadInsideTarget(detectedPath, targetDir)
+		if pathErr != nil || inside {
+			failureMessage = fmt.Sprintf("[%s] browser download is unavailable or already inside target_dir (%q)", source.ID, detectedPath)
 			break
 		}
 		downloadedPath, moveErr := s.stageBrowserDownload(ctx, source.ID, detectedPath, targetDir, metadata)

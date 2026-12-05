@@ -483,16 +483,16 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	external := filepath.Join(t.TempDir(), "outside.mp3")
 	stageTestWrite(t, external, "outside audio")
 	fmt.Fprintf(&completed, "%q\t%q\n", "99", external)
-	stageTestWrite(t, stage.statePath, "soundcloud 99 "+external+"\n")
-	stageTestWrite(t, stage.archivePath, archive.String()+"soundcloud 99\n")
+	stageTestWrite(t, filepath.Join(stage.dir, scdlPrivateState), "soundcloud 99 "+external+"\n")
+	stageTestWrite(t, filepath.Join(stage.dir, scdlPrivateArchive), archive.String()+"soundcloud 99\n")
 	stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), completed.String())
 	if err := stage.saveArchiveBaseline(); err != nil {
 		t.Fatal(err)
 	}
-	if publishErr, reconcileErr := stage.finish(syncer, source.ID, true); !errors.Is(publishErr, errSCDLCompletedOutsideStage) || !strings.Contains(publishErr.Error(), external) || reconcileErr != nil {
-		t.Fatalf("finish stage: publish = %v, reconcile = %v", publishErr, reconcileErr)
+	if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err != nil {
+		t.Fatal(err)
 	}
-	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
+	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, scdlStageControls...)
 	for _, name := range finished {
 		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
 			t.Error(err)

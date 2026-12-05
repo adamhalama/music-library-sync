@@ -144,8 +144,8 @@ func TestSCDLPlanProviderBuildClassifiesRowsAndDefaultSelection(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 rows, got %d", len(rows))
 	}
-	if gotLimit != 10 {
-		t.Fatalf("expected plan enumeration limit=10, got %d", gotLimit)
+	if gotLimit != 0 {
+		t.Fatalf("expected complete enumeration (limit=0), got %d", gotLimit)
 	}
 	if rows[0].Status != PlanRowAlreadyDownloaded || rows[0].Toggleable || rows[0].SelectedByDefault {
 		t.Fatalf("unexpected first row classification: %+v", rows[0])
@@ -233,30 +233,11 @@ func TestSCDLPlanProviderAppliesSelectionUsesTempSyncAndFiltersSelectedKnownGap(
 	if execPlan.SourceForExec.DisableSyncMode {
 		t.Fatalf("did not expect plan subset execution to disable scdl --sync")
 	}
-	if execPlan.StateSwap.TempSyncPath == "" {
-		t.Fatalf("expected temporary sync file for subset execution, got %+v", execPlan.StateSwap)
+	if execPlan.StateSwap.TempSyncPath != "" || execPlan.StateSwap.TempArchivePath != "" {
+		t.Fatal("the plan should defer staging to execution")
 	}
-	if execPlan.StateSwap.TempArchivePath == "" {
-		t.Fatalf("expected temporary archive file for selected known-gap replay")
-	}
-
-	filteredState, err := os.ReadFile(execPlan.StateSwap.TempSyncPath)
-	if err != nil {
-		t.Fatalf("read filtered state: %v", err)
-	}
-	if strings.TrimSpace(string(filteredState)) != "" {
-		t.Fatalf("expected temporary sync file to exclude original state entries, got %q", string(filteredState))
-	}
-
-	filteredArchive, err := os.ReadFile(execPlan.StateSwap.TempArchivePath)
-	if err != nil {
-		t.Fatalf("read filtered archive: %v", err)
-	}
-	if strings.Contains(string(filteredArchive), "gap-a") {
-		t.Fatalf("expected selected known gap gap-a removed from temp archive, got %q", string(filteredArchive))
-	}
-	if !strings.Contains(string(filteredArchive), "gap-b") {
-		t.Fatalf("expected unselected known gap gap-b to remain in temp archive, got %q", string(filteredArchive))
+	if _, repair := execPlan.StateSwap.archiveGapRepairs["gap-a"]; !repair || len(execPlan.StateSwap.archiveGapRepairs) != 1 {
+		t.Fatalf("expected only the selected replay ID: %v", execPlan.StateSwap.archiveGapRepairs)
 	}
 }
 
@@ -505,21 +486,65 @@ func TestSCDLPlanProviderAppliesSelectionKeepsSyncForNewTracks(t *testing.T) {
 	if execPlan.SourceForExec.DisableSyncMode {
 		t.Fatalf("did not expect plan subset execution to disable scdl --sync for new tracks")
 	}
-	if execPlan.StateSwap.TempSyncPath == "" {
-		t.Fatalf("expected temporary sync file for new-track subset execution, got %+v", execPlan.StateSwap)
+	if execPlan.StateSwap.TempSyncPath != "" || execPlan.StateSwap.TempArchivePath != "" || len(execPlan.StateSwap.archiveGapRepairs) != 0 {
+		t.Fatal("the plan should defer staging to execution and retain the archive for new tracks")
 	}
-	if execPlan.StateSwap.TempArchivePath != "" {
-		t.Fatalf("did not expect temporary archive file when no known gaps are selected, got %+v", execPlan.StateSwap)
-	}
-	if execPlan.SourceForExec.DownloadArchivePath != "" {
-		t.Fatalf("did not expect archive override when no known gaps are selected, got %q", execPlan.SourceForExec.DownloadArchivePath)
-	}
+}
 
-	filteredState, err := os.ReadFile(execPlan.StateSwap.TempSyncPath)
-	if err != nil {
-		t.Fatalf("read filtered state: %v", err)
-	}
-	if strings.TrimSpace(string(filteredState)) != "" {
-		t.Fatalf("expected temporary sync file to start empty for managed subset execution, got %q", string(filteredState))
+func TestLimitedSoundCloudPlanUsesCompleteMembershipForRemovals(t *testing.T) {
+	for _, incomplete := range []bool{false, true} {
+		name := "complete"
+		if incomplete {
+			name = "incomplete"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := config.Source{ID: "likes", TargetDir: dir, Type: config.SourceTypeSoundCloud,
+				URL: "https://soundcloud.com/example/likes", StateFile: "likes.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: dir, ArchiveFile: "archive.txt"}}
+			for file, data := range map[string]string{
+				source.StateFile:     "soundcloud 900 outside-window.mp3\nsoundcloud 901 departed.mp3\n",
+				"outside-window.mp3": "still present",
+				"departed.mp3":       "departed",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			enumerate := enumerateSoundCloudTracksWithLimitFn
+			t.Cleanup(func() { enumerateSoundCloudTracksWithLimitFn = enumerate })
+			enumerateSoundCloudTracksWithLimitFn = func(ctx context.Context, _ config.Source, limit int) ([]soundCloudRemoteTrack, error) {
+				if limit != 0 || !requireCompleteSoundCloudList(ctx) {
+					t.Fatal("departure check used an unverified lookup")
+				}
+				tracks := []soundCloudRemoteTrack{{ID: "101"}, {ID: "102"}, {ID: "900"}}
+				if incomplete {
+					return tracks, errIncompleteSoundCloudList
+				}
+				return tracks, nil
+			}
+			plan, err := NewSCDLPlanProvider().Build(context.Background(), cfg, source, SyncOptions{Plan: true, PlanLimit: 2})
+			if err != nil || len(plan.Rows()) != 2 {
+				t.Fatalf("expected two rows, got %v, %v", plan, err)
+			}
+			execution, err := plan.ApplySelection(testExecutionManifest(t, source.ID, plan.Rows(), nil, DownloadOrderNewestFirst), PlanApplyOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			swap := execution.StateSwap
+			if swap.CanRemoveDeparted == incomplete {
+				t.Fatalf("invalid departure check for %s lookup", name)
+			}
+			if incomplete {
+				return
+			}
+			var outcome sourceRunOutcome
+			if err := NewSyncer(nil, nil, nil).removeDepartedSoundCloud(context.Background(), source, swap, SyncOptions{}, &outcome); err != nil {
+				t.Fatal(err)
+			}
+			if len(outcome.KeptSongs) != 1 || filepath.Base(outcome.KeptSongs[0].Path) != "departed.mp3" {
+				t.Fatalf("expected only the departure to reach confirmation: %+v", outcome.KeptSongs)
+			}
+		})
 	}
 }

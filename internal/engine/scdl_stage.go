@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
@@ -17,12 +19,16 @@ import (
 // SCDLCompletedFile is yt-dlp's private record of files after postprocessing.
 const SCDLCompletedFile = ".udl-scdl-completed"
 
-const scdlArchiveBaselineFile = ".udl-scdl-archive-baseline"
-
-var (
-	errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
-	errSCDLCompletedOutsideStage     = errors.New("completed scdl path is outside the stage")
+const (
+	scdlArchiveBaselineFile = ".udl-scdl-archive-baseline"
+	scdlPrivateState        = ".udl-scdl-state"
+	scdlPrivateArchive      = ".udl-scdl-archive"
+	scdlRetainedStage       = ".udl-scdl-retained"
 )
+
+var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock"}
+
+var errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
 
 type scdlDownloadStage struct {
 	downloadStage
@@ -30,6 +36,7 @@ type scdlDownloadStage struct {
 	archivePath   string
 	beforeState   soundCloudSyncState
 	beforeArchive idSet
+	retain        bool
 }
 
 func openSCDLDownloadStage(source config.Source, defaults config.Defaults) (*scdlDownloadStage, error) {
@@ -173,77 +180,51 @@ func recoverSCDLDownloadStage(dir downloadStage, source config.Source, defaults 
 	return nil
 }
 
-// finish reconciles the downloader's live state and archive without restoring
-// rows that scdl removed for vanished tracks.
-func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, publish bool) (publishErr, reconcileErr error) {
-	if stage == nil {
-		return nil, nil
+// prepare gives scdl no paths to existing media. Its private archive still
+// supports skipping and breaking on existing tracks, including older state-only rows.
+func (stage *scdlDownloadStage) prepare(repairIDs idSet) error {
+	if err := os.WriteFile(filepath.Join(stage.dir, scdlPrivateState), nil, 0o600); err != nil {
+		return err
 	}
-	state, err := parseSoundCloudSyncState(stage.statePath)
-	if err != nil {
-		return nil, err
+	known := idSet{}
+	for id := range stage.beforeArchive {
+		known[id] = struct{}{}
 	}
-	var completed []scdlCompleted
-	publishedIDs := map[string]string{}
-	if publish {
-		completed, publishErr = stage.completedFiles()
-		if publishErr == nil {
-			publishedIDs, publishErr = stage.publishCompleted(s, sourceID, completed)
+	for id, entry := range stage.beforeState.ByID {
+		if stateEntryHasLocalFile(entry.FilePath, stage.target) {
+			known[id] = struct{}{}
 		}
 	}
+	var ids []string
+	for id := range known {
+		if _, repair := repairIDs[id]; !repair {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	var archive strings.Builder
+	for _, id := range ids {
+		fmt.Fprintf(&archive, "soundcloud %s\n", id)
+	}
+	return os.WriteFile(filepath.Join(stage.dir, scdlPrivateArchive), []byte(archive.String()), 0o600)
+}
 
-	var lines []string
-	changed := false
-	recorded := idSet{}
-	for _, entry := range state.Entries {
-		if _, ok := publishedIDs[entry.ID]; ok {
-			changed = true
-			continue
-		}
-		if entry.ID != "" && entry.RawLine != stage.beforeState.ByID[entry.ID].RawLine {
-			changed = true
-			if publish {
-				s.stageWarning(sourceID, fmt.Errorf("skipping state for SoundCloud track %s because %s was not published", entry.ID, entry.FilePath))
-			}
-			continue
-		}
-		lines = append(lines, entry.RawLine)
-		recorded[entry.ID] = struct{}{}
+func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, outcome *sourceRunOutcome) error {
+	completed, err := stage.completedFiles()
+	if err == nil {
+		err = stage.publishCompleted(s, sourceID, completed, outcome)
 	}
-	// scdl may stop at an existing track before it has written any sync rows.
-	// Keep the completed downloads in the order reported by yt-dlp.
-	for _, entry := range completed {
-		if final := publishedIDs[entry.ID]; final != "" {
-			if _, duplicate := recorded[entry.ID]; !duplicate {
-				lines = append(lines, fmt.Sprintf("soundcloud %s %s", entry.ID, final))
-				recorded[entry.ID] = struct{}{}
-				changed = true
-			}
-		}
+	if err == nil {
+		return nil
 	}
-	var stateErr error
-	if changed {
-		stateErr = writeSoundCloudLinesAtomically(stage.statePath, ".udl-sync-stage-*.scdl", lines)
-	}
-	if stateErr != nil {
-		publishedIDs = nil
-	}
-	return publishErr, errors.Join(stateErr, stage.filterArchive(func(id string) bool {
-		return publishedIDs[id] != ""
-	}))
+	stage.retain = true
+	markerErr := os.WriteFile(filepath.Join(stage.dir, scdlRetainedStage), nil, 0o600)
+	return errors.Join(fmt.Errorf("kept SoundCloud staging directory %s: %w", stage.dir, err), markerErr)
 }
 
 type scdlCompleted struct {
 	ID   string
 	Path string
-}
-
-func (stage *scdlDownloadStage) hasCompletionRecords() bool {
-	if stage == nil {
-		return false
-	}
-	completed, err := stage.completedFiles()
-	return err == nil && len(completed) > 0
 }
 
 func (stage *scdlDownloadStage) completedFiles() ([]scdlCompleted, error) {
@@ -278,68 +259,88 @@ func (stage *scdlDownloadStage) completedFiles() ([]scdlCompleted, error) {
 	return completed, scanner.Err()
 }
 
-func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, completed []scdlCompleted) (map[string]string, error) {
+func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, completed []scdlCompleted, outcome *sourceRunOutcome) error {
 	files, err := stage.stagedFiles()
 	if err != nil {
-		return nil, err
-	}
-	resolvedStage, err := fileops.ResolveSymlinks(stage.dir)
-	if err != nil {
-		return nil, err
+		return err
 	}
 	byPath := map[string]string{}
-	outsideIDs := idSet{}
-	var outsideErr error
+	var orderedPaths []string
+	seenIDs := idSet{}
 	for _, entry := range completed {
-		path := entry.Path
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(stage.target, path)
-		}
-		resolvedPath, resolveErr := fileops.ResolveSymlinks(path)
-		if resolveErr != nil {
-			outsideIDs[entry.ID] = struct{}{}
-			outsideErr = errors.Join(outsideErr, fmt.Errorf("resolve completed scdl path %q: %w", entry.Path, resolveErr))
-			continue
-		}
-		rel, err := filepath.Rel(resolvedStage, resolvedPath)
-		if err != nil || !filepath.IsLocal(rel) {
-			outsideIDs[entry.ID] = struct{}{}
-			outsideErr = errors.Join(outsideErr, fmt.Errorf("%w: %q", errSCDLCompletedOutsideStage, entry.Path))
-			continue
-		}
-		if !validStagePath(rel) || hasParentTraversal(entry.Path) {
+		rel, err := filepath.Rel(stage.dir, entry.Path)
+		if err != nil || !validStagePath(rel) || hasParentTraversal(entry.Path) {
 			s.stageWarning(sourceID, fmt.Errorf("invalid completed scdl path %q", entry.Path))
 			continue
 		}
-		if id, seen := byPath[rel]; seen && id != entry.ID {
-			// More than one track resolved to this name within the same invocation.
-			s.stageWarning(sourceID, fmt.Errorf("multiple SoundCloud tracks downloaded as %s", rel))
-			byPath[rel] = ""
-		} else {
-			byPath[rel] = entry.ID
+		if slices.Contains(scdlStageControls, rel) || rel == scdlRetainedStage {
+			return fmt.Errorf("completion record references a SoundCloud staging control file")
 		}
+		if isIncompleteStageFile(rel) || fileops.IsInStagingDir(rel) {
+			continue
+		}
+		if _, err := stage.regularPath(rel); err != nil {
+			return fmt.Errorf("validate completed SoundCloud track %s: %w", entry.ID, err)
+		}
+		if id, seen := byPath[rel]; seen {
+			if id != entry.ID {
+				return fmt.Errorf("multiple SoundCloud tracks downloaded as %s", rel)
+			}
+			continue
+		}
+		if _, seen := seenIDs[entry.ID]; seen {
+			return fmt.Errorf("track %s has multiple staged files", entry.ID)
+		}
+		seenIDs[entry.ID] = struct{}{}
+		byPath[rel] = entry.ID
+		orderedPaths = append(orderedPaths, rel)
 	}
 
-	published := map[string]string{}
+	// Validate the full stage before publishing the first file.
 	for _, rel := range files {
-		id := byPath[rel]
-		if _, outside := outsideIDs[id]; outside {
-			continue
+		if byPath[rel] == "" && !isDownloadSidecar(rel) {
+			return fmt.Errorf("staged file has no completion record: %s", rel)
 		}
-		if id == "" && !isDownloadSidecar(rel) {
-			s.stageWarning(sourceID, fmt.Errorf("skipping staged file without a completion record: %s", rel))
-			continue
-		}
-		path, err := stage.publish(rel, rel)
-		if err != nil {
-			s.stageWarning(sourceID, err)
-			continue
-		}
-		if id != "" {
-			published[id] = path
+		if _, err := stage.regularPath(rel); err != nil {
+			return err
 		}
 	}
-	return published, outsideErr
+	for _, rel := range orderedPaths {
+		id := byPath[rel]
+		path, err := stage.publishNumbered(rel)
+		if err != nil {
+			return err
+		}
+		if name, published := filepath.Base(rel), filepath.Base(path); name != published {
+			outcome.RenamedOnClash = append(outcome.RenamedOnClash, SoundCloudRenamedDownload{
+				OriginalName: name, PublishedName: published, SourceID: sourceID, TrackID: id,
+			})
+		}
+		row := fmt.Sprintf("soundcloud %s %s", id, path)
+		if old, exists := stage.beforeState.ByID[id]; exists {
+			if !stateEntryHasLocalFile(old.FilePath, stage.target) {
+				if err := editSoundCloudStateRows(stage.statePath, map[string]string{old.RawLine: row}); err != nil {
+					return err
+				}
+			}
+		} else if err := appendSoundCloudPreservingLines(stage.statePath, row+"\n"); err != nil {
+			return err
+		}
+		if _, known := stage.beforeArchive[id]; !known {
+			if err := appendSoundCloudPreservingLines(stage.archivePath, fmt.Sprintf("soundcloud %s\n", id)); err != nil {
+				return err
+			}
+			stage.beforeArchive[id] = struct{}{}
+		}
+	}
+	for _, rel := range files {
+		if byPath[rel] == "" {
+			if _, err := stage.publish(rel, rel); err != nil {
+				s.stageWarning(sourceID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (stage *scdlDownloadStage) filterArchive(keep func(string) bool) error {

@@ -19,6 +19,8 @@ const (
 	EventSourceFinished  EventName = "source_finished"
 	EventSourceFailed    EventName = "source_failed"
 	EventSyncFinished    EventName = "sync_finished"
+	EventSongKept        EventName = "song_kept"
+	EventSongRemoved     EventName = "song_removed"
 	EventTrackStarted    EventName = "track_started"
 	EventTrackProgress   EventName = "track_progress"
 	EventTrackDone       EventName = "track_done"

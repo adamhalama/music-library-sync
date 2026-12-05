@@ -19,6 +19,8 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/exitcode"
 	"github.com/jaa/update-downloads/internal/fileops"
+	"github.com/jaa/update-downloads/internal/freedl"
+	"github.com/jaa/update-downloads/internal/songchange"
 	"github.com/spf13/cobra"
 )
 
@@ -193,6 +195,15 @@ func newPromoteFreeDLCommand(app *AppContext) *cobra.Command {
 				}
 			}
 
+			cfg, err := loadConfig(app)
+			if err != nil {
+				return withExitCode(exitcode.InvalidConfig, err)
+			}
+			protected, err := cfg.AppendOnlyTargets()
+			if err != nil {
+				return withExitCode(exitcode.InvalidConfig, err)
+			}
+
 			if err := ensurePromoteDependencies(); err != nil {
 				return withExitCode(exitcode.MissingDependency, err)
 			}
@@ -245,6 +256,16 @@ func newPromoteFreeDLCommand(app *AppContext) *cobra.Command {
 			replaced := 0
 			skipped := len(matchPlan.Ambiguous)
 			failed := 0
+			var kept []songchange.Item
+			var pending []songchange.Item
+			type promotion struct {
+				assignment promoteAssignment
+				outputPath string
+				decision   promoteDecision
+				original   os.FileInfo
+			}
+			var promotions []promotion
+			outputs := map[string]bool{}
 			processed := 0
 			for _, ambiguous := range matchPlan.Ambiguous {
 				fmt.Fprintf(
@@ -309,6 +330,19 @@ func newPromoteFreeDLCommand(app *AppContext) *cobra.Command {
 					continue
 				}
 
+				inAppendOnly, err := protected.Contains(outputPath)
+				if err != nil {
+					failed++
+					fmt.Fprintf(app.IO.ErrOut, "[fail] cannot verify output %s (%v)\n", outputPath, err)
+					continue
+				}
+				if inAppendOnly {
+					item := songchange.Item{Path: outputPath, Reason: freedl.AppendOnlyPromotionReason, Kind: songchange.Replace}
+					kept = append(kept, item)
+					fmt.Fprintf(app.IO.Out, "[kept] %s\n", item.String())
+					continue
+				}
+
 				if previewMode {
 					fmt.Fprintf(
 						app.IO.Out,
@@ -321,39 +355,60 @@ func newPromoteFreeDLCommand(app *AppContext) *cobra.Command {
 					continue
 				}
 
-				if writeDir != "" && !opts.Overwrite {
-					if _, statErr := os.Stat(outputPath); statErr == nil {
-						skipped++
-						if app.Opts.Verbose {
-							fmt.Fprintf(
-								app.IO.Out,
-								"[skip] %s (output exists; use --overwrite)\n",
-								assignment.Library.Rel,
-							)
-						}
-						continue
-					} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-						failed++
-						fmt.Fprintf(
-							app.IO.ErrOut,
-							"[fail] %s <= %s (stat output: %v)\n",
-							assignment.Library.Rel,
-							assignment.FreeDL.Rel,
-							statErr,
-						)
-						continue
-					}
+				outputKey := filepath.Clean(outputPath)
+				if outputs[outputKey] {
+					skipped++
+					fmt.Fprintf(app.IO.Out, "[skip] %s (another track is assigned to this output)\n", outputPath)
+					continue
 				}
+				outputs[outputKey] = true
 
-				if applyErr := applyPromoteReplacement(ctx, opts, assignment, outputPath, decision); applyErr != nil {
+				original, statErr := os.Lstat(outputPath)
+				switch {
+				case statErr == nil && writeDir != "" && !opts.Overwrite:
+					skipped++
+					if app.Opts.Verbose {
+						fmt.Fprintf(app.IO.Out, "[skip] %s (output exists; use --overwrite)\n", outputPath)
+					}
+					continue
+				case statErr == nil && original.Mode().IsRegular():
+					pending = append(pending, songchange.Item{Path: outputPath, Reason: "FreeDL upgrade replaces this file", Kind: songchange.Replace})
+				case errors.Is(statErr, os.ErrNotExist) && writeDir != "":
+					// New outputs are published without overwriting an existing file.
+				default:
 					failed++
-					fmt.Fprintf(
-						app.IO.ErrOut,
-						"[fail] %s <= %s (%v)\n",
-						assignment.Library.Rel,
-						assignment.FreeDL.Rel,
-						applyErr,
-					)
+					fmt.Fprintf(app.IO.ErrOut, "[fail] cannot use output %s (%v)\n", outputPath, statErr)
+					continue
+				}
+				promotions = append(promotions, promotion{assignment, outputPath, decision, original})
+			}
+
+			confirmation, confirmErr := songchange.Confirm("promote-freedl", pending, cliSongConfirmer(app))
+			if confirmErr != nil {
+				fmt.Fprintln(app.IO.ErrOut, confirmErr)
+			}
+			kept = append(kept, confirmation.Kept...)
+			approved := map[string]bool{}
+			for _, item := range confirmation.Approved {
+				approved[item.Path] = true
+			}
+			for _, item := range confirmation.Kept {
+				fmt.Fprintf(app.IO.Out, "[kept] %s\n", item.String())
+			}
+			for _, promotion := range promotions {
+				assignment, outputPath, decision := promotion.assignment, promotion.outputPath, promotion.decision
+				if promotion.original != nil && !approved[outputPath] {
+					continue
+				}
+				if applyErr := applyPromoteReplacement(ctx, opts, assignment, outputPath, decision, promotion.original); applyErr != nil {
+					if errors.Is(applyErr, os.ErrExist) {
+						item := songchange.Item{Path: outputPath, Reason: "output changed after planning", Kind: songchange.Replace}
+						kept = append(kept, item)
+						fmt.Fprintf(app.IO.Out, "[kept] %s\n", item.String())
+					} else {
+						failed++
+						fmt.Fprintf(app.IO.ErrOut, "[fail] %s <= %s (%v)\n", assignment.Library.Rel, assignment.FreeDL.Rel, applyErr)
+					}
 					continue
 				}
 				replaced++
@@ -369,14 +424,14 @@ func newPromoteFreeDLCommand(app *AppContext) *cobra.Command {
 
 			fmt.Fprintf(
 				app.IO.Out,
-				"promote-freedl: summary planned=%d replaced=%d skipped=%d failed=%d\n",
-				planned,
-				replaced,
-				skipped,
-				failed,
+				"promote-freedl: summary planned=%d replaced=%d skipped=%d failed=%d kept=%d\n",
+				planned, replaced, skipped, failed, len(kept),
 			)
-			if failed > 0 {
-				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("promote-freedl completed with %d failure(s)", failed))
+			for _, item := range kept {
+				fmt.Fprintf(app.IO.Out, "  kept %s\n", item.String())
+			}
+			if failed > 0 || len(kept) > 0 {
+				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("promote-freedl completed with %d failure(s), %d kept", failed, len(kept)))
 			}
 			return nil
 		},
@@ -1025,35 +1080,25 @@ func applyPromoteReplacement(
 	assignment promoteAssignment,
 	outputPath string,
 	decision promoteDecision,
+	original os.FileInfo,
 ) error {
-	if strings.TrimSpace(outputPath) == "" {
-		return fmt.Errorf("empty output path")
+	dir := filepath.Dir(outputPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-
-	if strings.TrimSpace(opts.WriteDir) != "" {
-		if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-			return err
-		}
-		return runPromoteFFmpeg(ctx, opts, assignment, outputPath, decision)
-	}
-
-	tempFile, err := os.CreateTemp(filepath.Dir(assignment.Library.Path), ".udl-promote-*"+filepath.Ext(assignment.Library.Path))
+	stage, err := os.MkdirTemp(dir, ".udl-promote-*")
 	if err != nil {
 		return err
 	}
-	tempPath := tempFile.Name()
-	_ = tempFile.Close()
-	_ = os.Remove(tempPath)
-
+	defer os.RemoveAll(stage)
+	tempPath := filepath.Join(stage, filepath.Base(outputPath))
 	if err := runPromoteFFmpeg(ctx, opts, assignment, tempPath, decision); err != nil {
-		_ = os.Remove(tempPath)
 		return err
 	}
-	if err := fileops.ReplaceFileSafely(tempPath, assignment.Library.Path); err != nil {
-		_ = os.Remove(tempPath)
-		return err
+	if original == nil {
+		return os.Link(tempPath, outputPath)
 	}
-	return nil
+	return fileops.ReplaceConfirmedFile(tempPath, outputPath, original)
 }
 
 func runPromoteFFmpegCommand(

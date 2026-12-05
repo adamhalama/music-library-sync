@@ -323,10 +323,7 @@ func selectBrowserDownloadCandidate(
 	expectedTitle := normalizeTrackKey(metadata.Title)
 	expectedArtist := normalizeTrackKey(metadata.Artist)
 	for rel, current := range after {
-		previous, existed := before[rel]
-		if existed &&
-			current.Size == previous.Size &&
-			!current.ModTime.After(previous.ModTime) {
+		if _, existed := before[rel]; existed {
 			continue
 		}
 		stem := strings.TrimSpace(strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel)))
@@ -455,4 +452,26 @@ func (s *Syncer) publishBrowserDownload(sourceID string, stage downloadStage, na
 		s.stageWarning(sourceID, err)
 		candidate = fmt.Sprintf("%s (%d)%s", stem, suffix, ext)
 	}
+}
+func browserDownloadInsideTarget(path, targetDir string) (bool, error) {
+	file, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		parent, parentErr := filepath.EvalSymlinks(filepath.Dir(path))
+		if parentErr != nil {
+			return false, parentErr
+		}
+		file, err = filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if err != nil {
+		return false, err
+	}
+	target, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		return false, err
+	}
+	relative, err := filepath.Rel(target, file)
+	if err != nil {
+		return false, err
+	}
+	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)), nil
 }

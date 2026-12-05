@@ -129,7 +129,13 @@ func (s *Syncer) recoverDownloadStages(defaults config.Defaults, source config.S
 		case source.Adapter.Kind == "scdl" && source.Sync.AppendOnly:
 			rootControlFiles = []string{appendOnlyStageSyncFile, appendOnlyStageArchiveFile}
 		case source.Adapter.Kind == "scdl":
-			rootControlFiles = []string{SCDLCompletedFile, scdlArchiveBaselineFile}
+			rootControlFiles = scdlStageControls
+			if _, err := os.Lstat(filepath.Join(path, scdlRetainedStage)); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("retained SoundCloud staging directory %s: move or delete the retained files before retrying", path)
+			}
 			stage := downloadStage{dir: path, target: target}
 			if err := recoverSCDLDownloadStage(stage, source, defaults); err != nil {
 				recoveryErr := fmt.Errorf("recover state for leftover stage %s: %w", path, err)
@@ -253,6 +259,20 @@ func (stage downloadStage) publish(srcRel, destRel string) (string, error) {
 	return dest, nil
 }
 
+// publishNumbered preserves existing files and reserves each candidate atomically.
+func (stage downloadStage) publishNumbered(rel string) (string, error) {
+	ext := filepath.Ext(rel)
+	stem := strings.TrimSuffix(rel, ext)
+	candidate := rel
+	for suffix := 1; ; suffix++ {
+		path, err := stage.publish(rel, candidate)
+		if !errors.Is(err, os.ErrExist) {
+			return path, err
+		}
+		candidate = fmt.Sprintf("%s (%d)%s", stem, suffix, ext)
+	}
+}
+
 // stagedFiles leaves validation to publish so a symlink produces a warning.
 func (stage downloadStage) stagedFiles() ([]string, error) {
 	var files []string
@@ -268,7 +288,7 @@ func (stage downloadStage) stagedFiles() ([]string, error) {
 			return nil
 		}
 		name := d.Name()
-		if atRoot && (name == SCDLCompletedFile || name == scdlArchiveBaselineFile) || isIncompleteStageFile(name) {
+		if atRoot && slices.Contains(scdlStageControls, name) || isIncompleteStageFile(name) {
 			return nil
 		}
 		rel, err := filepath.Rel(stage.dir, path)

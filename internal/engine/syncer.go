@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/jaa/update-downloads/internal/engine/adapterlog"
 	"github.com/jaa/update-downloads/internal/engine/progress"
 	"github.com/jaa/update-downloads/internal/output"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 var ErrInterrupted = errors.New("sync interrupted")
@@ -97,6 +99,7 @@ type sourceRunOutcome struct {
 	Failed             int
 	Skipped            int
 	DependencyFailures int
+	KeptSongs          []songchange.Item
 	Interrupted        bool
 	Stop               bool
 	DurationFiltered   bool
@@ -120,6 +123,8 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		return result, err
 	}
 
+	opts.appendOnlyTargets, opts.appendOnlyTargetsErr = cfg.AppendOnlyTargets()
+
 	for _, source := range selected {
 		if source.Enabled {
 			result.Total++
@@ -142,7 +147,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			result.Skipped++
 			continue
 		}
-		if err := validateSoundCloudAppendOnlyMode(source, opts); err != nil {
+		if err := errors.Join(config.ValidateDownloaderArgs(source), validateSoundCloudAppendOnlyMode(source, opts)); err != nil {
 			result.Failed++
 			result.Attempted++
 			_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed, SourceID: source.ID, Message: err.Error()})
@@ -253,18 +258,19 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		Timestamp: s.Now(),
 		Level:     output.LevelInfo,
 		Event:     output.EventSyncFinished,
-		Message:   fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped),
+		Message:   fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d kept_songs=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped, len(result.KeptSongs)) + keptSongsSummary(result.KeptSongs),
 		Details: map[string]any{
-			"total":     result.Total,
-			"attempted": result.Attempted,
-			"succeeded": result.Succeeded,
-			"failed":    result.Failed,
-			"skipped":   result.Skipped,
+			"total":      result.Total,
+			"attempted":  result.Attempted,
+			"succeeded":  result.Succeeded,
+			"failed":     result.Failed,
+			"skipped":    result.Skipped,
+			"kept_songs": result.KeptSongs,
 		},
 	}
 	if result.Interrupted {
 		event.Level = output.LevelError
-		event.Message = "sync interrupted"
+		event.Message = "sync interrupted" + keptSongsSummary(result.KeptSongs)
 	}
 	if len(result.SkippedLongTracks) > 0 {
 		event.Message += "\n" + strings.Join(result.LongTrackSummaryLines(), "\n")
@@ -285,9 +291,16 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 	return result, nil
 }
 
+func keptSongsSummary(items []songchange.Item) string {
+	if len(items) == 0 {
+		return ""
+	}
+	return "\nKept song files:\n" + strings.Join(songchange.Lines(items), "\n")
+}
+
 func (s *Syncer) planAndRunSource(ctx context.Context, cfg config.Config, source config.Source, adapter Adapter, opts SyncOptions) sourceRunOutcome {
 	switch source.Adapter.Kind {
-	case "scdl", "scdl-freedl", "deemix":
+	case "scdl", "scdl-freedl", "deemix", "spotdl":
 		statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 		if err != nil {
 			return s.sourceSetupFailure(cfg, source.ID, "resolve lock path", err)
@@ -522,6 +535,7 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	result.DependencyFailures += outcome.DependencyFailures
 	result.SkippedLongTracks = append(result.SkippedLongTracks, outcome.SkippedLongTracks...)
 	result.RenamedOnClash = append(result.RenamedOnClash, outcome.RenamedOnClash...)
+	result.KeptSongs = append(result.KeptSongs, outcome.KeptSongs...)
 	if outcome.Interrupted {
 		result.Interrupted = true
 	}
@@ -636,6 +650,9 @@ func (s *Syncer) runSource(
 	if source.Sync.AppendOnly {
 		return s.runSoundCloudAppendOnly(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedSoundCloudTracks, downloadOrder, opts)
 	}
+	if source.Type == config.SourceTypeSpotify && source.Adapter.Kind == "spotdl" {
+		return s.runSpotDLSync(ctx, cfg, source, adapter, opts)
+	}
 	if source.Type == config.SourceTypeSpotify && source.Adapter.Kind == "deemix" {
 		return s.runSpotifyDeemix(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, spotifyDeemixPlan, opts)
 	}
@@ -670,7 +687,36 @@ func (s *Syncer) runSoundCloudSCDL(
 	downloadOrder DownloadOrder,
 	opts SyncOptions,
 ) sourceRunOutcome {
-	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
+	verificationErr := stateSwap.departuresUnverified
+	if opts.NoPreflight && !opts.DryRun {
+		verificationErr = fmt.Errorf("%w (preflight disabled)", errIncompleteSoundCloudList)
+	} else if !opts.DryRun && !canCheckSoundCloudDepartures(source, opts) {
+		verificationErr = fmt.Errorf("%w (SoundCloud membership evidence is unavailable for this source type)", errIncompleteSoundCloudList)
+	}
+
+	if !opts.DryRun {
+		target, err := resolveDownloadTarget(source.TargetDir)
+		if err != nil {
+			return s.sourceSetupFailure(cfg, source.ID, "resolve target directory", err)
+		}
+		if err := verifySoundCloudAnonymousDownloads(source, target); err != nil {
+			stateSwap.CanRemoveDeparted = false
+			verificationErr = err
+		}
+	}
+	if verificationErr != nil {
+		s.stageWarning(source.ID, fmt.Errorf("%v; no removals offered", verificationErr))
+	}
+	outcome := s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
+	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && ctx.Err() == nil {
+		if err := s.removeDepartedSoundCloud(ctx, source, stateSwap, opts, &outcome); err != nil {
+			outcome.Succeeded--
+			outcome.Failed++
+			outcome.Stop = !cfg.Defaults.ContinueOnError
+			s.reportRemovalError(source.ID, err)
+		}
+	}
+	return outcome
 }
 
 func (s *Syncer) runGenericAdapter(
@@ -709,15 +755,17 @@ func (s *Syncer) runGenericAdapter(
 			_ = cleanupTempStateFiles(stateSwap)
 			return s.sourceSetupFailure(cfg, source.ID, "prepare scdl staging", err)
 		}
-		defer s.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
-		if stateSwap.TempSyncPath == "" && stateSwap.TempArchivePath == "" {
-			if err := stage.saveArchiveBaseline(); err != nil {
-				return s.sourceSetupFailure(cfg, source.ID, "prepare scdl recovery", err)
+		defer func() {
+			if !stage.retain {
+				s.cleanupDownloadStage(source.ID, stage.downloadStage, scdlStageControls...)
 			}
+		}()
+		if err := stage.prepare(stateSwap.archiveGapRepairs); err != nil {
+			return s.sourceSetupFailure(cfg, source.ID, "prepare scdl state", err)
 		}
 		sourceForExec.DownloadStageDir = stage.dir
-		sourceForExec.StateFile = stage.statePath
-		sourceForExec.DownloadArchivePath = stage.archivePath
+		sourceForExec.StateFile = filepath.Join(stage.dir, scdlPrivateState)
+		sourceForExec.DownloadArchivePath = filepath.Join(stage.dir, scdlPrivateArchive)
 	}
 	spec, err := adapter.BuildExecSpec(sourceForExec, cfg.Defaults, timeout)
 	if err != nil {
@@ -844,21 +892,20 @@ func (s *Syncer) runGenericAdapter(
 		return outcome
 	}
 
-	finishStage := func(publish bool) error {
-		publishErr, reconcileErr := stage.finish(s, source.ID, publish)
-		if reconcileErr == nil && errors.Is(publishErr, errSCDLCompletedOutsideStage) {
-			// Keep successfully published tracks in the source state even
-			// when another track escaped the stage.
-			reconcileErr = commitTempStateFiles(stateSwap)
+	finishStage := func() error {
+		if stage == nil {
+			return nil
 		}
-		err := errors.Join(publishErr, reconcileErr)
-		if err != nil && !publish {
-			s.stageWarning(source.ID, fmt.Errorf("finalize scdl staging: %w", err))
+		err := stage.finish(s, source.ID, &outcome)
+		if err != nil {
+			_ = s.Emitter.Emit(output.Event{
+				Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed, SourceID: source.ID,
+				Message: fmt.Sprintf("[%s] finalize scdl staging: %v", source.ID, err),
+			})
 		}
 		return err
 	}
 	interruptDownload := func(execResult ExecResult) sourceRunOutcome {
-		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -992,7 +1039,7 @@ func (s *Syncer) runGenericAdapter(
 			if sourceForExec.AppendOnlyStaging {
 				// The caller publishes completed staged downloads before stopping.
 				outcome.Succeeded = 1
-			} else if err := finishStage(true); err != nil {
+			} else if err := finishStage(); err != nil {
 				_ = cleanupTempStateFiles(stateSwap)
 				outcome.Failed++
 			} else if err := commitTempStateFiles(stateSwap); err != nil {
@@ -1006,8 +1053,7 @@ func (s *Syncer) runGenericAdapter(
 		}
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
-		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered && !stage.hasCompletionRecords() {
-		_ = finishStage(false)
+		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -1094,9 +1140,11 @@ func (s *Syncer) runGenericAdapter(
 
 	if execResult.ExitCode != 0 {
 		if gracefulBreak {
-			if err := finishStage(true); err != nil {
+			if err := finishStage(); err != nil {
 				_ = cleanupTempStateFiles(stateSwap)
-				return s.sourceSetupFailure(cfg, source.ID, "finalize scdl staging", err)
+				outcome.Failed++
+				outcome.Stop = !cfg.Defaults.ContinueOnError
+				return outcome
 			}
 			if err := commitTempStateFiles(stateSwap); err != nil {
 				outcome.Failed++
@@ -1132,7 +1180,6 @@ func (s *Syncer) runGenericAdapter(
 			return outcome
 		}
 
-		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -1156,9 +1203,11 @@ func (s *Syncer) runGenericAdapter(
 		return outcome
 	}
 
-	if err := finishStage(true); err != nil {
+	if err := finishStage(); err != nil {
 		_ = cleanupTempStateFiles(stateSwap)
-		return s.sourceSetupFailure(cfg, source.ID, "finalize scdl staging", err)
+		outcome.Failed++
+		outcome.Stop = !cfg.Defaults.ContinueOnError
+		return outcome
 	}
 
 	if err := commitTempStateFiles(stateSwap); err != nil {
