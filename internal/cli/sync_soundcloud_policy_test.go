@@ -17,7 +17,11 @@ func TestSoundCloudSyncCLIHelper(t *testing.T) {
 	}
 	app := &AppContext{IO: IOStreams{In: strings.NewReader(""), Out: os.Stdout, ErrOut: os.Stderr}}
 	root := newRootCommand(app)
-	root.SetArgs([]string{"--config", os.Getenv("UDL_TEST_SC_CONFIG"), "--no-input", "sync"})
+	args := []string{"--config", os.Getenv("UDL_TEST_SC_CONFIG"), "--no-input", "sync"}
+	if os.Getenv("UDL_TEST_SC_NO_PREFLIGHT") == "1" {
+		args = append(args, "--no-preflight")
+	}
+	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -34,24 +38,34 @@ while [ "$#" -gt 0 ]; do
  case "$1" in
   -l) url=$2; shift;;
   --sync) state=$2; shift;;
-  --path) dir=$2; archive="$(dirname "$dir")/archive.txt"; shift;;
+  --path) dir=$2; shift;;
   --yt-dlp-args) yargs=$2; shift;;
  esac
  shift
 done
+case "$yargs" in
+ *--download-archive\ *) archive=${yargs#*--download-archive }; archive=${archive%% *};;
+esac
 if [ "$UDL_TEST_SC_FAIL" = 1 ]; then
  printf 'failed audio' > "$dir/vanished.m4a"
  printf 'partial' > "$dir/vanished.m4a.part"
  exit 1
 fi
+if [ "$UDL_TEST_SC_FAIL" = partial ]; then
+ printf 'partial audio' > "$dir/incomplete.m4a"
+ printf 'partial' > "$dir/incomplete.m4a.part"
+ printf 'soundcloud 303 %s/incomplete.m4a\n' "$dir" >> "$state"
+ printf 'soundcloud 303\n' >> "$archive"
+ exit 1
+fi
 # Model scdl 3.0.4: remove sync files not visited remotely, truncate the state,
 # and leave previously recorded yt-dlp archive IDs in place.
-if [ -f "$state" ]; then
+if [ "$UDL_TEST_SC_GRACEFUL" != 1 ] && [ -f "$state" ]; then
  while read -r provider id file; do
   if [ "$id" = 101 ]; then rm -f "$file"; fi
  done < "$state"
 fi
-: > "$state"
+if [ "$UDL_TEST_SC_GRACEFUL" != 1 ]; then : > "$state"; fi
 case "$url" in
  */301) ids=301;;
  */302) ids=302;;
@@ -65,9 +79,24 @@ esac
 for id in $ids; do
  echo "$id" >> "$UDL_TEST_SC_LOG"
  file="$dir/$id.m4a"
+ state_file="$file"
+ if [ "$UDL_TEST_SC_NESTED" = 1 ]; then
+  mkdir -p "$dir/Playlist/Artist"
+  file="$dir/Playlist/Artist/$id.m4a"
+  state_file="$dir/Playlist/Artist/$id.aac"
+  printf 'thumbnail' > "$dir/Playlist/Artist/$id.jpg"
+  printf 'partial' > "$file.part"
+ fi
  printf 'new audio %s\n' "$id" > "$file"
- printf 'soundcloud %s %s\n' "$id" "$file" >> "$state"
+ if [ "$UDL_TEST_SC_GRACEFUL" != 1 ]; then
+  printf 'soundcloud %s %s\n' "$id" "$state_file" >> "$state"
+ fi
+ printf '"%s"\t"%s"\n' "$id" "$file" >> "$dir/.udl-scdl-completed"
  printf 'soundcloud %s\n' "$id" >> "$archive"
+ if [ "$UDL_TEST_SC_GRACEFUL" = 1 ]; then
+  echo 'ExistingVideoReached: stopping due to --break-on-existing' >&2
+  exit 1
+ fi
 done
 `
 
@@ -214,7 +243,7 @@ func TestSyncSoundCloudAppendOnlyPreservesExistingBytes(t *testing.T) {
 	if string(policyRead(t, f.log)) != "302\n301\n" {
 		t.Fatal("second run re-downloaded known tracks")
 	}
-	stages, err := filepath.Glob(filepath.Join(f.target, ".udl-append-*"))
+	stages, err := filepath.Glob(filepath.Join(f.target, ".udl-stage-*"))
 	if err != nil || len(stages) != 0 {
 		t.Fatalf("staging files remain: %v %v", stages, err)
 	}
@@ -252,10 +281,13 @@ func TestSyncSoundCloudAppendOnlyFailurePreservesExistingBytes(t *testing.T) {
 	if string(policyRead(t, filepath.Join(f.target, "vanished.m4a"))) != "original vanished audio" {
 		t.Fatal("failure overwrote existing file")
 	}
+	if _, err := os.Stat(filepath.Join(f.target, "vanished.m4a.part")); !os.IsNotExist(err) {
+		t.Fatalf("partial download escaped staging: %v", err)
+	}
 	if !bytes.Equal(policyRead(t, f.state), f.stateBefore) || !bytes.Equal(policyRead(t, f.archive), f.archiveBefore) {
 		t.Fatal("failure changed original state/archive")
 	}
-	stages, err := filepath.Glob(filepath.Join(f.target, ".udl-append-*"))
+	stages, err := filepath.Glob(filepath.Join(f.target, ".udl-stage-*"))
 	if err != nil || len(stages) != 0 {
 		t.Fatalf("failed staging remains: %v %v", stages, err)
 	}
@@ -276,4 +308,114 @@ func TestValidateCLIRejectsUnsafeAppendOnlyExtraArgs(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "sync.append_only cannot safely use adapter.extra_args") || strings.Contains(out.String(), "Config is valid") {
 		t.Fatalf("unsafe config accepted: %v %s %s", err, out, errOut)
 	}
+}
+
+func assertPolicyStageClean(t *testing.T, target string) {
+	t.Helper()
+	stages, err := filepath.Glob(filepath.Join(target, ".udl-stage-*"))
+	if err != nil || len(stages) > 0 {
+		t.Fatalf("unexpected staging directories: %v, %v", stages, err)
+	}
+}
+
+func TestSyncSoundCloudStagedOrdinaryPublish(t *testing.T) {
+	for _, mode := range []string{"preflight", "no preflight", "graceful break"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPolicyFixture(t, false, "")
+			t.Setenv("UDL_TEST_SC_NESTED", "1")
+			switch mode {
+			case "no preflight":
+				t.Setenv("UDL_TEST_SC_NO_PREFLIGHT", "1")
+			case "graceful break":
+				t.Setenv("UDL_TEST_SC_GRACEFUL", "1")
+			}
+			runPolicySync(t)
+			realTarget, err := filepath.EvalSymlinks(f.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := filepath.Join(realTarget, "Playlist", "Artist", "301.m4a")
+			if got := policyRead(t, final); string(got) != "new audio 301\n" {
+				t.Fatalf("unexpected final media: %q", got)
+			}
+			if got := policyRead(t, filepath.Join(filepath.Dir(final), "301.jpg")); string(got) != "thumbnail" {
+				t.Fatalf("missing sidecar: %q", got)
+			}
+			if _, err := os.Stat(final + ".part"); !os.IsNotExist(err) {
+				t.Fatalf("temporary file appeared in target: %v", err)
+			}
+			state := string(policyRead(t, f.state))
+			if !strings.Contains(state, "soundcloud 301 "+final+"\n") || strings.Contains(state, ".udl-stage-") {
+				t.Fatalf("sync state does not record final file: %q", state)
+			}
+			if !bytes.Contains(policyRead(t, f.archive), []byte("soundcloud 301\n")) {
+				t.Fatal("published track absent from archive")
+			}
+			assertPolicyStageClean(t, f.target)
+		})
+	}
+}
+
+func TestSyncSoundCloudStagedOrdinaryFailureDiscardsNewRecords(t *testing.T) {
+	f := newPolicyFixture(t, false, "")
+	t.Setenv("UDL_TEST_SC_FAIL", "partial")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSoundCloudSyncCLIHelper$")
+	if output, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("failed download reported success: %s", output)
+	}
+	for _, name := range []string{"incomplete.m4a", "incomplete.m4a.part"} {
+		if _, err := os.Stat(filepath.Join(f.target, name)); !os.IsNotExist(err) {
+			t.Fatalf("incomplete download escaped staging: %v", err)
+		}
+	}
+	if !bytes.Equal(policyRead(t, f.state), f.stateBefore) || !bytes.Equal(policyRead(t, f.archive), f.archiveBefore) {
+		t.Fatal("failed download was recorded")
+	}
+	assertPolicyStageClean(t, f.target)
+}
+
+func TestSyncSoundCloudStagedClashes(t *testing.T) {
+	for _, appendOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("append-only=%t", appendOnly), func(t *testing.T) {
+			f := newPolicyFixture(t, appendOnly, "")
+			final := filepath.Join(f.target, "301.m4a")
+			if err := os.WriteFile(final, []byte("pre-existing audio"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSoundCloudSyncCLIHelper$")
+			output, err := cmd.CombinedOutput()
+			if (err != nil) != appendOnly || !bytes.Contains(output, []byte("301.m4a")) ||
+				!bytes.Contains(output, []byte("without overwriting")) {
+				t.Fatalf("unexpected clash result: %v\n%s", err, output)
+			}
+			if got := policyRead(t, final); string(got) != "pre-existing audio" {
+				t.Fatalf("collision was overwritten: %q", got)
+			}
+			if bytes.Contains(policyRead(t, f.state), []byte("soundcloud 301 ")) {
+				t.Fatal("clashing track was written to state")
+			}
+			if hasID := bytes.Contains(policyRead(t, f.archive), []byte("soundcloud 301\n")); hasID != appendOnly {
+				t.Fatalf("unexpected archive for clashing track: %s", policyRead(t, f.archive))
+			}
+			assertPolicyStageClean(t, f.target)
+		})
+	}
+}
+
+func TestSyncSoundCloudAppendOnlyRespectsLegacyLock(t *testing.T) {
+	f := newPolicyFixture(t, true, "")
+	legacyLock := f.state + ".append.lock"
+	if err := os.WriteFile(legacyLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSoundCloudSyncCLIHelper$")
+	output, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte(legacyLock)) {
+		t.Fatalf("expected legacy lock failure: %v\n%s", err, output)
+	}
+	policyRead(t, legacyLock)
+	if !bytes.Equal(policyRead(t, f.state), f.stateBefore) || !bytes.Equal(policyRead(t, f.archive), f.archiveBefore) {
+		t.Fatal("locked run changed state or archive")
+	}
+	assertPolicyStageClean(t, f.target)
 }

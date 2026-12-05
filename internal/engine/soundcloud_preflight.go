@@ -17,6 +17,8 @@ import (
 
 	"github.com/jaa/update-downloads/internal/config"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 type soundCloudRemoteTrack struct {
@@ -340,7 +342,10 @@ func extractYTDLPArgs(args []string) (string, bool) {
 }
 
 func extractDownloadArchiveArg(raw string) (string, bool) {
-	tokens := strings.Fields(strings.TrimSpace(raw))
+	tokens, err := config.SplitArgumentWords(raw)
+	if err != nil {
+		return "", false
+	}
 	for i := 0; i < len(tokens); i++ {
 		token := tokens[i]
 		if token == "--download-archive" {
@@ -390,6 +395,9 @@ func stateEntryHasLocalFile(rawPath, targetDir string) bool {
 	}
 	if !filepath.IsAbs(fullPath) {
 		fullPath = filepath.Join(targetDir, fullPath)
+	}
+	if fileops.IsInStagingDir(fullPath) {
+		return false
 	}
 	info, err := os.Stat(fullPath)
 	if err != nil || info.IsDir() {
@@ -504,6 +512,9 @@ func scanLocalMediaTitleIndex(targetDir string) map[string]int {
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if path != root && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() {
 			return nil

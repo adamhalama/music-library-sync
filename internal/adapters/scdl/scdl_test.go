@@ -452,3 +452,24 @@ func writeFakeSCDLVersion(path string, includeYTDLP bool, version string) error 
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+func TestStagedSCDLRejectsOutputRedirection(t *testing.T) {
+	stage := t.TempDir()
+	for _, args := range [][]string{
+		{"--path", "/other"}, {"-o", "2"}, {"--name-format", "../%(title)s"},
+		{"--playlist-name-format", "/other/%(title)s"},
+	} {
+		if _, err := stagedSCDLArgs(args, stage); err == nil {
+			t.Errorf("accepted unsafe scdl args %v", args)
+		}
+	}
+	for _, args := range []string{
+		"-o '/elsewhere/%(title)s'", "--paths=/elsewhere", "--output=absolute",
+		"--exec 'touch /elsewhere'", "--config-locations /elsewhere/args", "--print-to-file '%(id)s' /elsewhere",
+		"--write-thumbnail '--paths=/elsewhere'",
+	} {
+		if _, err := stagedYTDLPArgs(args, stage, "archive.txt", true, nil); err == nil {
+			t.Errorf("accepted unsafe yt-dlp args %q", args)
+		}
+	}
+}

@@ -1,0 +1,580 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
+)
+
+type stageTestRunner func(context.Context, ExecSpec) ExecResult
+
+func (r stageTestRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
+	return r(ctx, spec)
+}
+
+func assertNoDownloadStages(t *testing.T, target string) {
+	t.Helper()
+	stages, err := filepath.Glob(filepath.Join(target, ".udl-stage-*"))
+	if err != nil || len(stages) > 0 {
+		t.Fatalf("staging directories remain: %v, %v", stages, err)
+	}
+}
+
+func stageTestWrite(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stageTestRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func stageTestAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to be absent: %v", path, err)
+	}
+}
+
+func stageTestEvent(events []output.Event, level output.Level, contains string) bool {
+	for _, event := range events {
+		if event.Level == level && strings.Contains(event.Message, contains) {
+			return true
+		}
+	}
+	return false
+}
+
+func stageTestCanonical(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestDeemixDownloadStaging(t *testing.T) {
+	const trackID = "9abc234def"
+	for _, test := range []struct {
+		name     string
+		result   ExecResult
+		clash    bool
+		cancel   bool
+		wholeURL bool
+	}{
+		{name: "complete"},
+		{name: "failure", result: ExecResult{ExitCode: 1}},
+		{name: "reported failure", result: ExecResult{StdoutTail: "Enter your ARL:"}},
+		{name: "interrupt", cancel: true},
+		{name: "clash", clash: true},
+		{name: "whole URL fallback", wholeURL: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			target, stateDir := syncerTestDirs(t, root, "deemix")
+			runtimeDir := filepath.Join(root, "runtime")
+			stageTestWrite(t, filepath.Join(runtimeDir, "config", ".arl"), "test ARL")
+			withSpotifyDeemixPlanStubs(t, nil)
+			source := config.Source{
+				ID: "sample", Type: config.SourceTypeSpotify, TargetDir: target, Enabled: true,
+				URL: spotifyTrackURL(trackID), StateFile: "sample.sync.spotify",
+				DeemixRuntimeDir: runtimeDir, Adapter: config.AdapterSpec{Kind: "deemix"},
+			}
+			if test.wholeURL {
+				source.URL = "https://open.spotify.com/playlist/playlistID"
+				original := enumerateSpotifyViaPageFn
+				t.Cleanup(func() { enumerateSpotifyViaPageFn = original })
+				enumerateSpotifyViaPageFn = func(context.Context, string) ([]spotifyRemoteTrack, error) {
+					return nil, errors.New("page unavailable")
+				}
+			}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
+			rel := filepath.Join("Artist", "Album", "track.flac")
+			final := filepath.Join(target, rel)
+			if test.clash {
+				stageTestWrite(t, final, "existing audio")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+				if spec.Dir != runtimeDir || !strings.HasPrefix(spec.Args[2], filepath.Join(stageTestCanonical(t, target), ".udl-stage-sample-")) {
+					t.Fatalf("incorrect runtime and staging paths: %+v", spec)
+				}
+				stageTestWrite(t, filepath.Join(spec.Args[2], rel), "download bytes")
+				stageTestWrite(t, filepath.Join(spec.Args[2], "Artist", "Album", "track.lrc"), "lyrics")
+				stageTestWrite(t, filepath.Join(spec.Args[2], "Artist", "Album", "track.flac.part"), "temporary")
+				if !test.clash {
+					stageTestAbsent(t, final)
+				}
+				if test.cancel {
+					cancel()
+				}
+				return test.result
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(map[string]Adapter{"deemix": fakeDeemixAdapter{}}, runner, events)
+			result, err := syncer.Sync(ctx, cfg, SyncOptions{NoPreflight: true})
+			statePath := filepath.Join(stateDir, source.StateFile)
+			assertNoDownloadStages(t, target)
+			stageTestAbsent(t, final+".part")
+
+			switch {
+			case test.clash:
+				if result.Failed != 1 || err != nil || stageTestRead(t, final) != "existing audio" || !stageTestEvent(events.events, output.LevelWarn, filepath.Base(final)) {
+					t.Fatalf("unexpected clash result: %+v, %v, %+v", result, err, events.events)
+				}
+				stageTestAbsent(t, statePath)
+			case test.cancel:
+				if !errors.Is(err, ErrInterrupted) || !result.Interrupted {
+					t.Fatalf("expected interrupt: %+v, %v", result, err)
+				}
+				stageTestAbsent(t, final)
+				stageTestAbsent(t, statePath)
+			case test.result.ExitCode != 0 || test.result.StdoutTail != "":
+				if result.Failed != 1 || err != nil {
+					t.Fatalf("expected failure: %+v, %v", result, err)
+				}
+				stageTestAbsent(t, final)
+				stageTestAbsent(t, statePath)
+				stageTestAbsent(t, filepath.Join(filepath.Dir(final), "track.lrc"))
+			default:
+				if result.Succeeded != 1 || err != nil || stageTestRead(t, final) != "download bytes" {
+					t.Fatalf("expected successful publication: %+v, %v", result, err)
+				}
+				if stageTestRead(t, filepath.Join(filepath.Dir(final), "track.lrc")) != "lyrics" {
+					t.Fatal("lyrics were not published")
+				}
+				if test.wholeURL {
+					stageTestAbsent(t, statePath)
+				} else {
+					state, err := parseSpotifySyncState(statePath)
+					if err != nil || state.Entries[trackID].LocalPath != filepath.ToSlash(rel) {
+						t.Fatalf("state did not record final path: %+v, %v", state, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestBrowserDownloadStaging(t *testing.T) {
+	for _, mode := range []string{"complete", "interrupt", "clash during tagging"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			target, stateDir := syncerTestDirs(t, root, "browser")
+			download := filepath.Join(root, "browser", "track.wav")
+			stageTestWrite(t, download, "browser audio")
+			final := filepath.Join(target, filepath.Base(download))
+			originalEnumerate := enumerateSoundCloudTracksFn
+			originalFetch := fetchSoundCloudFreeDownloadMetadataFn
+			originalApply := applySoundCloudTrackMetadataFn
+			originalOpen := openURLInBrowserFn
+			originalDetect := detectBrowserDownloadedFileFn
+			originalDownloads := browserDownloadsDirFn
+			t.Cleanup(func() {
+				enumerateSoundCloudTracksFn = originalEnumerate
+				fetchSoundCloudFreeDownloadMetadataFn = originalFetch
+				applySoundCloudTrackMetadataFn = originalApply
+				openURLInBrowserFn = originalOpen
+				detectBrowserDownloadedFileFn = originalDetect
+				browserDownloadsDirFn = originalDownloads
+			})
+			enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
+				return []soundCloudRemoteTrack{{ID: "17", Title: "Track", URL: "https://soundcloud.com/sample/track"}}, nil
+			}
+			fetchSoundCloudFreeDownloadMetadataFn = func(context.Context, soundCloudRemoteTrack) (soundCloudFreeDownloadMetadata, error) {
+				return soundCloudFreeDownloadMetadata{Title: "Track", PurchaseURL: "https://hypeddit.com/sample"}, nil
+			}
+			openURLInBrowserFn = func(context.Context, string) error { return nil }
+			browserDownloadsDirFn = func() (string, error) { return filepath.Dir(download), nil }
+			detectBrowserDownloadedFileFn = func(context.Context, string, map[string]mediaFileSnapshot, time.Duration, soundCloudFreeDownloadMetadata) (string, error) {
+				return download, nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			applySoundCloudTrackMetadataFn = func(_ context.Context, path string, _ soundCloudFreeDownloadMetadata) error {
+				if !strings.HasPrefix(path, filepath.Join(stageTestCanonical(t, target), ".udl-stage-sample-")) {
+					t.Fatalf("tagging outside staging: %s", path)
+				}
+				stageTestAbsent(t, final)
+				switch mode {
+				case "interrupt":
+					stageTestWrite(t, path, "incomplete tag write")
+					cancel()
+					return ctx.Err()
+				case "clash during tagging":
+					// Another writer creates the final name after staging starts.
+					stageTestWrite(t, final, "other writer's audio")
+				}
+				stageTestWrite(t, path, "tagged audio")
+				return nil
+			}
+			source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+				URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl-freedl"}}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(map[string]Adapter{"scdl-freedl": fakeAdapter{}}, noOpRunner{}, events)
+			result, err := syncer.Sync(ctx, cfg, SyncOptions{})
+			assertNoDownloadStages(t, target)
+			statePath := filepath.Join(stateDir, source.StateFile)
+			archivePath := filepath.Join(stateDir, "sample.archive.txt")
+			if mode == "interrupt" {
+				if !errors.Is(err, ErrInterrupted) || !result.Interrupted {
+					t.Fatalf("expected interrupt: %+v, %v", result, err)
+				}
+				stageTestAbsent(t, final)
+				stageTestAbsent(t, statePath)
+				stageTestAbsent(t, archivePath)
+				if stageTestRead(t, download) != "browser audio" {
+					t.Fatal("browser copy lost")
+				}
+				return
+			}
+			if result.Succeeded != 1 || err != nil {
+				t.Fatalf("expected success: %+v, %v", result, err)
+			}
+			if mode == "clash during tagging" {
+				if stageTestRead(t, final) != "other writer's audio" || !stageTestEvent(events.events, output.LevelWarn, stageTestCanonical(t, final)) {
+					t.Fatal("clash overwrote the competing file or went unreported")
+				}
+				final = filepath.Join(target, "track (1).wav")
+			}
+			if stageTestRead(t, final) != "tagged audio" {
+				t.Fatal("tagged file was not published")
+			}
+			if got := stageTestRead(t, statePath); got != "soundcloud 17 "+filepath.Base(final)+"\n" {
+				t.Fatalf("unexpected sync state %q", got)
+			}
+			if got := stageTestRead(t, archivePath); got != "soundcloud 17\n" {
+				t.Fatalf("unexpected archive %q", got)
+			}
+			stageTestAbsent(t, download)
+		})
+	}
+}
+
+func TestStagedSourceLockAllowsOtherSources(t *testing.T) {
+	for _, tc := range []struct {
+		kind       string
+		appendOnly bool
+	}{
+		{kind: "scdl"},
+		{kind: "scdl", appendOnly: true},
+		{kind: "deemix"},
+		{kind: "scdl-freedl"},
+	} {
+		name := tc.kind
+		if tc.appendOnly {
+			name += "-append-only"
+		}
+		t.Run(name, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "lock")
+			source := config.Source{ID: "busy", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+				URL: "https://soundcloud.com/sample", StateFile: "busy.state", Sync: config.SyncPolicy{AppendOnly: tc.appendOnly},
+				Adapter: config.AdapterSpec{Kind: tc.kind}}
+			if tc.kind == "deemix" {
+				source.Type = config.SourceTypeSpotify
+			}
+			other := source
+			other.ID, other.StateFile = "available", "available.state"
+			other.Type, other.Sync.AppendOnly = config.SourceTypeSoundCloud, false
+			other.Adapter.Kind = "fake"
+			lockPath := filepath.Join(stateDir, source.StateFile) + ".lock"
+			lock, busy, err := trySourceLock(lockPath)
+			if err != nil || busy {
+				t.Fatalf("acquire first lock: %v", err)
+			}
+			defer lock.release()
+
+			original := enumerateSoundCloudTracksFn
+			t.Cleanup(func() { enumerateSoundCloudTracksFn = original })
+			enumerateSoundCloudTracksFn = func(_ context.Context, source config.Source) ([]soundCloudRemoteTrack, error) {
+				if source.ID != other.ID {
+					t.Fatalf("preflight ran for locked source %s", source.ID)
+				}
+				return nil, nil
+			}
+			events := &captureEventEmitter{}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir, ContinueOnError: true}, Sources: []config.Source{source, other}}
+			syncer := NewSyncer(map[string]Adapter{tc.kind: fakeAdapter{}, "fake": fakeAdapter{}}, noOpRunner{}, events)
+			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+			want := "source busy is already syncing in another udl process (lock " + lockPath + ")"
+			if result.Failed != 1 || result.Succeeded != 1 || err != nil || !stageTestEvent(events.events, output.LevelError, want) {
+				t.Fatalf("lock did not isolate source: %+v, %v, %+v", result, err, events.events)
+			}
+		})
+	}
+}
+
+func TestRecoverStagesBeforeZeroDownloadPlan(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "recovery")
+	leftover := filepath.Join(target, ".udl-stage-sample-123")
+	legacy := filepath.Join(target, ".udl-append-456")
+	other := filepath.Join(target, ".udl-stage-sample-other-789")
+	for _, dir := range []string{leftover, legacy, other} {
+		stageTestWrite(t, filepath.Join(dir, "partial.flac"), "partial")
+	}
+	source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+		URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
+	original := enumerateSoundCloudTracksFn
+	t.Cleanup(func() { enumerateSoundCloudTracksFn = original })
+	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
+		stageTestAbsent(t, leftover)
+		return nil, nil
+	}
+	events := &captureEventEmitter{}
+	runner := stageTestRunner(func(context.Context, ExecSpec) ExecResult {
+		t.Fatal("started downloader for zero downloads")
+		return ExecResult{}
+	})
+	syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, events)
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+	if result.Succeeded != 1 || err != nil {
+		t.Fatalf("zero-download sync failed: %+v, %v", result, err)
+	}
+	if !stageTestEvent(events.events, output.LevelWarn, filepath.Join(stageTestCanonical(t, target), filepath.Base(leftover))+" containing 1 file(s)") ||
+		!stageTestEvent(events.events, output.LevelWarn, filepath.Join(stageTestCanonical(t, target), filepath.Base(legacy))+" contains 1 file(s)") {
+		t.Fatalf("missing stage recovery warnings: %+v", events.events)
+	}
+	for _, dir := range []string{legacy, other} {
+		if stageTestRead(t, filepath.Join(dir, "partial.flac")) != "partial" {
+			t.Fatalf("modified another staging directory: %s", dir)
+		}
+	}
+}
+
+func TestLibraryScansSkipStages(t *testing.T) {
+	target := t.TempDir()
+	stage := filepath.Join(target, "album", ".udl-stage-sample-123")
+	for _, rel := range []string{"track.flac", "track.jpg", "track.part"} {
+		stageTestWrite(t, filepath.Join(stage, rel), "staged")
+	}
+	stageTestWrite(t, filepath.Join(target, "album", "published.mp3"), "published")
+	if got := scanLocalMediaTitleIndex(target); len(got) != 1 || got["published"] != 1 {
+		t.Fatalf("SoundCloud index: %v", got)
+	}
+	if got := scanLocalMediaTitlePathIndex(target); len(got) != 1 || len(got["published"]) != 1 {
+		t.Fatalf("Spotify index: %v", got)
+	}
+	if got, err := snapshotMediaFiles(target); err != nil || len(got) != 1 {
+		t.Fatalf("media snapshot: %v, %v", got, err)
+	}
+	if got, err := snapshotArtifacts(target, []string{".jpg", ".part"}); err != nil || len(got) != 0 {
+		t.Fatalf("artifact snapshot: %v, %v", got, err)
+	}
+	if got, err := snapshotBrowserInProgressFiles(target); err != nil || len(got) != 0 {
+		t.Fatalf("browser snapshot: %v, %v", got, err)
+	}
+}
+
+func TestDownloadStageRejectsSymlinksTraversalAndTemporaryFiles(t *testing.T) {
+	target := t.TempDir()
+	stage, err := openDownloadStage(target, "sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	stageTestWrite(t, filepath.Join(external, "track.flac"), "external")
+	if err := os.Symlink(external, filepath.Join(stage.dir, "nested")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"nested/track.flac", "nested/../track.flac", "../track.flac", "track.temp.mp3", "track.part", "track.lock"} {
+		if _, err := stage.publish(filepath.FromSlash(rel), "track.flac"); err == nil {
+			t.Errorf("published unsafe path %s", rel)
+		}
+	}
+	stageTestWrite(t, filepath.Join(stage.dir, "real.flac"), "audio")
+	if err := os.Symlink(external, filepath.Join(target, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.publish("real.flac", filepath.Join("alias", "new.flac")); err == nil {
+		t.Fatal("published outside target via symlink")
+	}
+	stageTestAbsent(t, filepath.Join(external, "new.flac"))
+	stageTestAbsent(t, filepath.Join(target, "track.flac"))
+
+	info, err := os.Stat(filepath.Join(stage.dir, "real.flac"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := stage.publish("real.flac", filepath.Join("artist", "album", "real.flac"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishedInfo, err := os.Stat(published)
+	if err != nil || !os.SameFile(info, publishedInfo) {
+		t.Fatalf("publish did not link the staged file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage.dir, "real.flac")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stage retained the private link: %v", err)
+	}
+}
+
+func TestDownloadSourceLockSurvivesParentCloseWhileSubprocessRuns(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "sample.state.lock")
+	lock, busy, err := trySourceLock(lockPath)
+	if err != nil || busy {
+		t.Fatalf("acquire source lock: %v", err)
+	}
+	if lock.inherited == nil {
+		lock.release()
+		t.Skip("platform has no inheritable flock")
+	}
+	defer lock.release()
+	cmd := exec.Command("/bin/sh", "-c", "read -r line")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inheritSourceLock(context.WithValue(context.Background(), sourceLockContextKey{}, lock.inherited), cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lock.release()
+	second, busy, acquireErr := trySourceLock(lockPath)
+	if _, err := fmt.Fprintln(stdin, "exit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !busy || acquireErr == nil {
+		if second.release != nil {
+			second.release()
+		}
+		t.Fatal("source lock released while subprocess was running")
+	}
+	last, busy, err := trySourceLock(lockPath)
+	if err != nil || busy {
+		t.Fatalf("lock remained held after subprocess exit: %v", err)
+	}
+	last.release()
+}
+
+func TestRecoverOrdinarySCDLStageDiscardsPendingRecords(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "recovery")
+	source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+		URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	defaults := config.Defaults{StateDir: stateDir}
+	statePath := filepath.Join(stateDir, source.StateFile)
+	archivePath := filepath.Join(stateDir, "sample.archive.txt")
+	existing := filepath.Join(target, "present.m4a")
+	stageTestWrite(t, existing, "existing audio")
+	beforeState := "soundcloud 10 " + existing + "\n"
+	beforeArchive := "soundcloud 10\n"
+	stageTestWrite(t, statePath, beforeState)
+	stageTestWrite(t, archivePath, beforeArchive)
+
+	stage, err := openSCDLDownloadStage(source, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.saveArchiveBaseline(); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(stage.dir, "pending.m4a")
+	stageTestWrite(t, pending, "staged audio")
+	stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", pending))
+	stageTestWrite(t, statePath, beforeState+"soundcloud 20 "+pending+"\n")
+	stageTestWrite(t, archivePath, beforeArchive+"soundcloud 20\nsoundcloud 30\n")
+
+	syncer := NewSyncer(nil, noOpRunner{}, nil)
+	if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+		t.Fatal(err)
+	}
+	assertNoDownloadStages(t, target)
+	if got := stageTestRead(t, statePath); got != beforeState {
+		t.Fatalf("unexpected recovered state %q", got)
+	}
+	if got := stageTestRead(t, archivePath); got != beforeArchive+"soundcloud 30\n" {
+		t.Fatalf("unexpected recovered archive %q", got)
+	}
+	stageTestAbsent(t, filepath.Join(target, "pending.m4a"))
+}
+
+type stagedSCDLTestAdapter struct{ fakeAdapter }
+
+func (a stagedSCDLTestAdapter) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (ExecSpec, error) {
+	spec, err := a.fakeAdapter.BuildExecSpec(source, defaults, timeout)
+	spec.Args = append(spec.Args, source.StateFile, source.DownloadArchivePath)
+	return spec, err
+}
+
+func TestPlannedSCDLGapRepairCommitsPublishedPath(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "plan")
+	source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+		URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
+	state := filepath.Join(stateDir, source.StateFile)
+	archive := filepath.Join(stateDir, "sample.archive.txt")
+	stageTestWrite(t, state, "soundcloud 10 existing.m4a\nsoundcloud 20 missing.m4a\n")
+	stageTestWrite(t, filepath.Join(target, "existing.m4a"), "existing audio")
+	stageTestWrite(t, archive, "soundcloud 10\nsoundcloud 20\n")
+	origEnumerate := enumerateSoundCloudTracksWithLimitFn
+	t.Cleanup(func() { enumerateSoundCloudTracksWithLimitFn = origEnumerate })
+	enumerateSoundCloudTracksWithLimitFn = func(context.Context, config.Source, int) ([]soundCloudRemoteTrack, error) {
+		return []soundCloudRemoteTrack{{ID: "20", Title: "Missing"}}, nil
+	}
+	runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+		privateState, privateArchive := spec.Args[3], spec.Args[4]
+		if privateState == state || privateArchive == archive || strings.Contains(stageTestRead(t, privateArchive), "soundcloud 20") {
+			t.Fatalf("gap repair used unfiltered state or archive: %+v", spec)
+		}
+		dir := spec.Args[2]
+		audio := filepath.Join(dir, "replacement.m4a")
+		stageTestWrite(t, audio, "repaired audio")
+		stageTestWrite(t, privateState, "soundcloud 20 "+audio+"\n")
+		stageTestWrite(t, privateArchive, "soundcloud 20\n")
+		stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", audio))
+		for _, observer := range spec.StdoutObservers {
+			observer("[download] Destination: " + audio)
+			observer("[download] 100% of 2.00MiB in 00:02")
+		}
+		return ExecResult{}
+	})
+	syncer := NewSyncer(map[string]Adapter{"scdl": stagedSCDLTestAdapter{}}, runner, nil)
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{
+		Plan: true, PlanLimit: 10,
+		SelectPlanRows: func(sourceID string, rows []PlanRow) (PlanSelectionResult, error) {
+			return PlanSelectionResult{
+				Manifest: testExecutionManifest(t, sourceID, rows, []int{1}, DownloadOrderNewestFirst),
+			}, nil
+		},
+	})
+	if err != nil || result.Succeeded != 1 {
+		t.Fatalf("gap repair failed: %+v, %v", result, err)
+	}
+	final := filepath.Join(stageTestCanonical(t, target), "replacement.m4a")
+	if got := stageTestRead(t, state); got != "soundcloud 10 existing.m4a\nsoundcloud 20 "+final+"\n" {
+		t.Fatalf("unexpected merged state %q", got)
+	}
+	if got := stageTestRead(t, archive); got != "soundcloud 10\nsoundcloud 20\n" {
+		t.Fatalf("unexpected merged archive %q", got)
+	}
+	if stageTestRead(t, final) != "repaired audio" || stageTestRead(t, filepath.Join(target, "existing.m4a")) != "existing audio" {
+		t.Fatal("gap repair did not preserve the existing media and publish the replacement")
+	}
+	assertNoDownloadStages(t, target)
+}
