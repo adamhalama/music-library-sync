@@ -46,6 +46,7 @@ func newRekordboxCommand(app *AppContext) *cobra.Command {
 	cmd.AddCommand(newRekordboxPlaylistSyncCommand(app))
 	cmd.AddCommand(newRekordboxImportSourceCommand(app))
 	cmd.AddCommand(newRekordboxAnalyseCommand(app))
+	cmd.AddCommand(newRekordboxSnapshotCommand(app), newRekordboxChangesCommand(app))
 	return cmd
 }
 
