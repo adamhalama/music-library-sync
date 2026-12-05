@@ -162,7 +162,8 @@ Global flags:
 - Planning flags include Music/Rekordbox name or ID selectors, `--mapping`, `--mode mirror`, `--out`, runtime overrides, and `--create-playlist`.
 - Apply is fail-closed: missing, ambiguous, and duplicated tracks are listed with artist, title, and path, and no partial mirror is written.
 - Plan SHA-256 values are integrity checks, not cryptographic signatures.
-- Effective apply backup precedence is CLI `--backup-dir`, then the checksummed plan value, then standalone config/default. The default resolves from `~/Music/rb-library-export`.
+- Effective apply backup precedence is CLI `--backup-dir`, then the checksummed plan value, then standalone config/default. The default resolves from `~/Music/udl-rekordbox-backups`.
+- After a verified Rekordbox write, udl keeps the five newest automatic backups in the selected backup root, ordered by the timestamp in each folder name.
 - Never run apply while Rekordbox is open. Use global `--dry-run` to validate a complete plan and report the effective backup location without writing a backup or database changes.
 - `udl rekordbox import-source <source-id> [--genre <name>] [--step-seconds N] [--backup-dir <path>] [--force] [--new-only[=false]]` imports downloaded files from a Spotify or SoundCloud `scdl` source into Rekordbox. Spotify uses playlist order. SoundCloud oldest first reverses likes, tracks, reposts, and other user streams that enumerate newest first, while sets and playlists keep their position order. Files come from the source state file. By default, existing rows keep their Date Added and new imports follow every existing source row and the current time. `--new-only` selects this mode for one run. `--new-only=false` allows Date Added changes to put existing and new tracks in source order. Sources with `sync.append_only: true` always use new-only mode. `--genre` replaces file tags only when given. `--dry-run` prints the mode and its reason, status counts, first/last imports, genres, and existing/local-not-remote counts. A real run needs Rekordbox and RBxport closed and writes a full backup first.
 - `udl rekordbox analyse`: analyse selected collection tracks; see the analysis section below.
@@ -250,7 +251,7 @@ Supported config env overrides:
 
 Standalone playlist definitions live in `playlists.yaml` (user), `./udl.playlists.yaml` (project), or the explicit `--playlists-config` path. They map a stable UDL playlist ID to an Apple Music playlist name or persistent ID and may define default FreeDL and Rekordbox destinations.
 
-Rekordbox mappings live in `rekordbox.yaml` (user), `./udl.rekordbox.yaml` (project), or the explicit `--rekordbox-config` path. New configurations default to `~/Library/Pioneer/rekordbox` and `~/Music/rb-library-export`; `~` is resolved for the current user at runtime. Existing files and explicit paths are preserved.
+Rekordbox mappings live in `rekordbox.yaml` (user), `./udl.rekordbox.yaml` (project), or the explicit `--rekordbox-config` path. New configurations default to `~/Library/Pioneer/rekordbox` and `~/Music/udl-rekordbox-backups`; `~` is resolved for the current user at runtime. Existing files and explicit paths are preserved.
 
 Example:
 

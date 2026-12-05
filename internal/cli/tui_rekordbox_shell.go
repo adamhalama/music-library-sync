@@ -587,21 +587,24 @@ func (m tuiRekordboxModel) doneLines() []string {
 	if m.lastDryRun {
 		return []string{"Dry run validated successfully.", "No backup or DB changes were written.", "r: regenerate plan"}
 	}
+	var lines []string
 	if m.plan != nil && m.plan.Version == playlistsync.PlanVersionFolder {
-		return []string{
+		lines = []string{
 			"Rekordbox folder updated: " + firstNonEmpty(m.applyBatchResp.FolderName, m.plan.RekordboxFolder.Name),
 			fmt.Sprintf("Final playlists: %d", m.applyBatchResp.FinalPlaylistCount),
 			fmt.Sprintf("Final tracks: %d", m.applyBatchResp.FinalTrackCount),
-			"Backup written: " + m.backupPath,
-			"r: regenerate plan",
+		}
+	} else {
+		lines = []string{
+			"Rekordbox playlist updated: " + firstNonEmpty(m.applyResp.PlaylistName, m.resolved.RekordboxPlaylist),
+			fmt.Sprintf("Final target count: %d", m.applyResp.FinalTrackCount),
 		}
 	}
-	return []string{
-		"Rekordbox playlist updated: " + firstNonEmpty(m.applyResp.PlaylistName, m.resolved.RekordboxPlaylist),
-		fmt.Sprintf("Final target count: %d", m.applyResp.FinalTrackCount),
-		"Backup written: " + m.backupPath,
-		"r: regenerate plan",
+	lines = append(lines, "Backup written: "+m.backupPath)
+	if m.backupPrune != nil {
+		lines = append(lines, backupPruneSummary(*m.backupPrune))
 	}
+	return append(lines, "r: regenerate plan")
 }
 
 func (m tuiRekordboxModel) failedLines() []string {

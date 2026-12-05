@@ -366,7 +366,7 @@ func defaultConfig(base config.Config) Config {
 		Version: Version,
 		Defaults: Defaults{
 			DBDir:           "~/Library/Pioneer/rekordbox",
-			BackupDir:       "~/Music/rb-library-export",
+			BackupDir:       "~/Music/udl-rekordbox-backups",
 			Mode:            "mirror",
 			CreateFolders:   true,
 			CreatePlaylists: true,

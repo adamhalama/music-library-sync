@@ -35,6 +35,7 @@ type fakeRekordboxBridge struct {
 	applyCalls   int
 	batchCalls   int
 	onApply      func()
+	applyErr     error
 }
 
 func (f *fakeRekordboxBridge) Inspect(ctx context.Context, dbDir string) (bridge.InspectResponse, error) {
@@ -47,12 +48,12 @@ func (f *fakeRekordboxBridge) Apply(ctx context.Context, req bridge.ApplyRequest
 	if f.onApply != nil {
 		f.onApply()
 	}
-	return f.applyResp, nil
+	return f.applyResp, f.applyErr
 }
 
 func (f *fakeRekordboxBridge) ApplyBatch(ctx context.Context, req bridge.ApplyBatchRequest) (bridge.ApplyBatchResponse, error) {
 	f.batchCalls++
-	return f.batchResp, nil
+	return f.batchResp, f.applyErr
 }
 
 func TestRekordboxPlaylistSyncUseCasePlanBuildsChecksummedPlan(t *testing.T) {
@@ -75,7 +76,10 @@ func TestRekordboxPlaylistSyncUseCasePlanBuildsChecksummedPlan(t *testing.T) {
 		CheckClosed: func(context.Context, string) error { return nil },
 	}
 
-	result, err := useCase.Plan(context.Background(), RekordboxPlaylistSyncPlanRequest{Config: cfg})
+	backups := prepareRetention(t, filepath.Join(tmp, "library"), filepath.Join(tmp, "backups"))
+	result, err := useCase.Plan(context.Background(), RekordboxPlaylistSyncPlanRequest{
+		Config: cfg, Options: playlistsync.Options{RekordboxDBDir: backups.live, BackupDir: backups.root},
+	})
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -91,6 +95,7 @@ func TestRekordboxPlaylistSyncUseCasePlanBuildsChecksummedPlan(t *testing.T) {
 	if rb.inspectCalls != 1 {
 		t.Fatalf("expected one inspect call, got %d", rb.inspectCalls)
 	}
+	backups.check(t, 0, false)
 }
 
 func TestRekordboxPlaylistSyncUseCasePlansFromStandaloneSnapshot(t *testing.T) {

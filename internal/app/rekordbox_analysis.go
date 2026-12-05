@@ -41,10 +41,11 @@ type AnalysisTrackResult struct {
 }
 
 type RekordboxAnalysisResult struct {
-	DBDir       string                `json:"db_dir"`
-	BackupPath  string                `json:"backup_path,omitempty"`
-	KeyNotation string                `json:"key_notation"`
-	Tracks      []AnalysisTrackResult `json:"tracks"`
+	DBDir       string                          `json:"db_dir"`
+	BackupPath  string                          `json:"backup_path,omitempty"`
+	BackupPrune *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
+	KeyNotation string                          `json:"key_notation"`
+	Tracks      []AnalysisTrackResult           `json:"tracks"`
 }
 
 func (u RekordboxAnalysisUseCase) normalized(req RekordboxAnalysisRequest) (RekordboxAnalysisRequest, error) {
@@ -235,7 +236,12 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 			planned.Tracks[i].Reason = "bridge did not confirm analysis write"
 		}
 	}
-	for _, item := range applied.Rows {
+	// The bridge returns one result per input row, in request order.
+	verified := len(applied.Rows) == len(apply.Rows)
+	for idx, item := range applied.Rows {
+		if verified && (item.ID != apply.Rows[idx].Content.ID || item.Error != "") {
+			verified = false
+		}
 		for i := range planned.Tracks {
 			if planned.Tracks[i].Content.ID != item.ID || planned.Tracks[i].Analysis == nil {
 				continue
@@ -251,6 +257,10 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	}
 	if applied.Aborted != "" {
 		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
+	}
+	if req.backupTaken == "" && verified {
+		prune := playlistsync.PruneBackups(req.BackupDir, req.DBDir, planned.BackupPath)
+		planned.BackupPrune = &prune
 	}
 	return planned, nil
 }
