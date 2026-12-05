@@ -319,10 +319,7 @@ func selectBrowserDownloadCandidate(
 	expectedTitle := normalizeTrackKey(metadata.Title)
 	expectedArtist := normalizeTrackKey(metadata.Artist)
 	for rel, current := range after {
-		previous, existed := before[rel]
-		if existed &&
-			current.Size == previous.Size &&
-			!current.ModTime.After(previous.ModTime) {
+		if _, existed := before[rel]; existed {
 			continue
 		}
 		stem := strings.TrimSpace(strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel)))
@@ -367,49 +364,78 @@ func moveDownloadedMediaToTarget(sourcePath string, targetDir string) (string, e
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		return "", err
 	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("browser download is not a regular file: %s", src)
+	}
 	base := filepath.Base(src)
-	dest := filepath.Join(destRoot, base)
-	dest = nextAvailablePath(dest)
-	if err := os.Rename(src, dest); err == nil {
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 0; ; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		dest := filepath.Join(destRoot, name)
+		linkErr := os.Link(src, dest)
+		if errors.Is(linkErr, os.ErrExist) {
+			continue
+		}
+		if linkErr != nil {
+			if copyErr := copyDownloadExclusively(src, dest); errors.Is(copyErr, os.ErrExist) {
+				continue
+			} else if copyErr != nil {
+				return "", copyErr
+			}
+		}
+		if err := os.Remove(src); err != nil {
+			return "", err
+		}
 		return dest, nil
 	}
-
-	in, err := os.Open(src)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		_ = in.Close()
-	}()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dest)
-		return "", err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(dest)
-		return "", err
-	}
-	if err := os.Remove(src); err != nil {
-		return "", err
-	}
-	return dest, nil
 }
 
-func nextAvailablePath(path string) string {
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return path
+func copyDownloadExclusively(source, destination string) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
 	}
-	ext := filepath.Ext(path)
-	stem := strings.TrimSuffix(path, ext)
-	for i := 1; ; i++ {
-		candidate := fmt.Sprintf("%s (%d)%s", stem, i, ext)
-		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate
+	defer in.Close()
+	out, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(destination)
+		return err
+	}
+	return nil
+}
+
+func browserDownloadInsideTarget(path, targetDir string) (bool, error) {
+	file, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		parent, parentErr := filepath.EvalSymlinks(filepath.Dir(path))
+		if parentErr != nil {
+			return false, parentErr
 		}
+		file, err = filepath.Join(parent, filepath.Base(path)), nil
 	}
+	if err != nil {
+		return false, err
+	}
+	target, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		return false, err
+	}
+	relative, err := filepath.Rel(target, file)
+	if err != nil {
+		return false, err
+	}
+	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)), nil
 }

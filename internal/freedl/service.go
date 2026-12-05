@@ -21,6 +21,7 @@ import (
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/fileops"
 	"github.com/jaa/update-downloads/internal/playlists"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 const (
@@ -89,6 +90,8 @@ type CapturePlan struct {
 	PlaylistChecksum string    `json:"playlist_checksum,omitempty"`
 }
 
+const AppendOnlyPromotionReason = "append-only source, not replaced"
+
 type PromotionAction string
 
 const (
@@ -130,6 +133,7 @@ type PromotionResult struct {
 	Replaced int                  `json:"replaced"`
 	Skipped  int                  `json:"skipped"`
 	Failed   int                  `json:"failed"`
+	Kept     []songchange.Item    `json:"kept,omitempty"`
 }
 
 type PromotionRowResult struct {
@@ -198,7 +202,11 @@ func (s Service) BuildCapturePlanForPlaylist(ctx context.Context, main config.Co
 	return CapturePlan{}, fmt.Errorf("capture planning stopped before completion")
 }
 
-func (s Service) BuildPromotionPlan(ctx context.Context, job Job, runID string, targetFormat string) (PromotionPlan, error) {
+func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job Job, runID string, targetFormat string) (PromotionPlan, error) {
+	protected, err := cfg.AppendOnlyTargets()
+	if err != nil {
+		return PromotionPlan{}, err
+	}
 	now := s.now()
 	if strings.TrimSpace(targetFormat) == "" {
 		targetFormat = job.TargetFormat
@@ -243,6 +251,15 @@ func (s Service) BuildPromotionPlan(ctx context.Context, job Job, runID string, 
 			reason = outputErr.Error()
 			selected = false
 		}
+		if selected {
+			inAppendOnly, err := protected.Contains(assignment.library.Path)
+			if err != nil {
+				return PromotionPlan{}, fmt.Errorf("verify promotion target: %w", err)
+			}
+			if inAppendOnly {
+				action, reason, selected = PromotionSkip, AppendOnlyPromotionReason, false
+			}
+		}
 		backupPath := filepath.Join(backupDir, runID, filepath.FromSlash(assignment.library.Rel))
 		rows = append(rows, PromotionRow{
 			Index:           idx + 1,
@@ -285,10 +302,49 @@ func (s Service) BuildPromotionPlan(ctx context.Context, job Job, runID string, 
 	return plan, nil
 }
 
-func (s Service) ApplyPromotionPlan(ctx context.Context, plan PromotionPlan) PromotionResult {
+func (plan PromotionPlan) SongChanges() []songchange.Item {
+	var items []songchange.Item
+	seen := map[string]bool{}
+	for _, row := range plan.Rows {
+		path := filepath.Clean(row.LibraryPath)
+		if !row.Selected || row.Action == PromotionSkip || row.LibraryPath == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		items = append(items, songchange.Item{Path: path, Reason: "FreeDL upgrade replaces this file", Kind: songchange.Replace})
+	}
+	return items
+}
+
+func (s Service) ApplyPromotionPlan(ctx context.Context, plan PromotionPlan, confirm songchange.Confirmer) PromotionResult {
 	result := PromotionResult{RunID: plan.RunID}
+	items := plan.SongChanges()
+	originals := make(map[string]os.FileInfo, len(items))
+	for _, item := range items {
+		if info, err := os.Lstat(item.Path); err == nil && info.Mode().IsRegular() {
+			originals[item.Path] = info
+		}
+	}
+	confirmation, _ := songchange.Confirm("FreeDL", items, confirm)
+	result.Kept = confirmation.Kept
+	approved := make(map[string]bool, len(confirmation.Approved))
+	kept := make(map[string]bool, len(confirmation.Kept))
+	for _, item := range confirmation.Approved {
+		approved[item.Path] = true
+	}
+	for _, item := range confirmation.Kept {
+		kept[item.Path] = true
+	}
+
 	for _, row := range plan.Rows {
 		rowResult := PromotionRowResult{Index: row.Index, LibraryPath: row.LibraryPath, BackupPath: row.BackupPath}
+		if row.Reason == AppendOnlyPromotionReason {
+			rowResult.Status = "kept"
+			rowResult.Error = row.Reason
+			result.Kept = append(result.Kept, songchange.Item{Path: row.LibraryPath, Reason: row.Reason, Kind: songchange.Replace})
+			result.Rows = append(result.Rows, rowResult)
+			continue
+		}
 		if !row.Selected || row.Action == PromotionSkip {
 			rowResult.Status = "skipped"
 			rowResult.Error = row.Reason
@@ -296,6 +352,37 @@ func (s Service) ApplyPromotionPlan(ctx context.Context, plan PromotionPlan) Pro
 			result.Rows = append(result.Rows, rowResult)
 			continue
 		}
+		path := filepath.Clean(row.LibraryPath)
+		if kept[path] {
+			rowResult.Status = "kept"
+			rowResult.Error = "replacement declined"
+			result.Rows = append(result.Rows, rowResult)
+			continue
+		}
+		if !approved[path] {
+			rowResult.Status = "skipped"
+			rowResult.Error = "another track was assigned to this file"
+			result.Skipped++
+			result.Rows = append(result.Rows, rowResult)
+			continue
+		}
+		delete(approved, path)
+		original := originals[path]
+		if original == nil {
+			rowResult.Status = "failed"
+			rowResult.Error = "replacement target is not a regular file"
+			result.Failed++
+			result.Rows = append(result.Rows, rowResult)
+			continue
+		}
+		if ctx.Err() != nil {
+			rowResult.Status = "skipped"
+			rowResult.Error = ctx.Err().Error()
+			result.Skipped++
+			result.Rows = append(result.Rows, rowResult)
+			continue
+		}
+
 		creation, err := readPromotionCreationTime(row.LibraryPath)
 		if err != nil {
 			rowResult.Status = "failed"
@@ -313,7 +400,7 @@ func (s Service) ApplyPromotionPlan(ctx context.Context, plan PromotionPlan) Pro
 			continue
 		}
 		rowResult.SHA256 = sum
-		if err := applyReplacement(ctx, plan, row, creation); err != nil {
+		if err := applyReplacement(ctx, plan, row, creation, original); err != nil {
 			rowResult.Status = "failed"
 			rowResult.Error = "replace failed: " + err.Error()
 			result.Failed++
@@ -834,14 +921,14 @@ func backupOriginal(sourcePath, backupPath string, creation fileops.CreationTime
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func applyReplacement(ctx context.Context, plan PromotionPlan, row PromotionRow, creation fileops.CreationTime) error {
-	tempFile, err := os.CreateTemp(filepath.Dir(row.LibraryPath), ".udl-freedl-promote-*"+filepath.Ext(row.LibraryPath))
+func applyReplacement(ctx context.Context, plan PromotionPlan, row PromotionRow, creation fileops.CreationTime, original os.FileInfo) error {
+	stage, err := os.MkdirTemp(filepath.Dir(row.LibraryPath), ".udl-freedl-promote-*")
 	if err != nil {
 		return err
 	}
-	tempPath := tempFile.Name()
-	_ = tempFile.Close()
-	_ = os.Remove(tempPath)
+	defer os.RemoveAll(stage)
+	tempPath := filepath.Join(stage, filepath.Base(row.LibraryPath))
+
 	if err := runPromotionFFmpeg(ctx, plan, row, tempPath); err != nil {
 		_ = os.Remove(tempPath)
 		return err
@@ -850,7 +937,7 @@ func applyReplacement(ctx context.Context, plan PromotionPlan, row PromotionRow,
 		_ = os.Remove(tempPath)
 		return err
 	}
-	if err := fileops.ReplaceFileSafely(tempPath, row.LibraryPath); err != nil {
+	if err := fileops.ReplaceConfirmedFile(tempPath, row.LibraryPath, original); err != nil {
 		_ = os.Remove(tempPath)
 		return err
 	}

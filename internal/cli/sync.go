@@ -166,18 +166,19 @@ Operational notes:
 
 			interaction := buildCLIInteraction(app, cfg, planLimit, parsedPlanWindow, app.Opts.DryRun)
 			result, runErr := useCase.Run(ctx, cfg, workflows.SyncRequest{
-				SourceIDs:        sourceIDs,
-				DryRun:           app.Opts.DryRun,
-				TimeoutOverride:  timeout,
-				Plan:             plan,
-				PlanLimit:        planLimit,
-				PlanWindow:       parsedPlanWindow,
-				AskOnExisting:    askOnExisting,
-				AskOnExistingSet: cmd.Flags().Changed("ask-on-existing"),
-				ScanGaps:         scanGaps,
-				NoPreflight:      noPreflight,
-				AllowPrompt:      !app.Opts.NoInput && !app.Opts.JSON && isTTY(os.Stdin),
-				TrackStatus:      parsedTrackStatusMode,
+				SourceIDs:          sourceIDs,
+				DryRun:             app.Opts.DryRun,
+				TimeoutOverride:    timeout,
+				Plan:               plan,
+				PlanLimit:          planLimit,
+				PlanWindow:         parsedPlanWindow,
+				AskOnExisting:      askOnExisting,
+				AskOnExistingSet:   cmd.Flags().Changed("ask-on-existing"),
+				ScanGaps:           scanGaps,
+				NoPreflight:        noPreflight,
+				AllowPrompt:        !app.Opts.NoInput && !app.Opts.JSON && isTTY(os.Stdin),
+				TrackStatus:        parsedTrackStatusMode,
+				ConfirmSongChanges: cliSongConfirmer(app),
 			}, interaction)
 			if runErr != nil {
 				var selectionErr *engine.SelectionError
@@ -193,6 +194,9 @@ Operational notes:
 
 			if result.DependencyFailures > 0 {
 				return withExitCode(exitcode.MissingDependency, fmt.Errorf("sync finished with dependency failures (%d)", result.DependencyFailures))
+			}
+			if len(result.KeptSongs) > 0 && result.Failed == 0 {
+				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("sync kept %d song file(s)", len(result.KeptSongs)))
 			}
 			if result.Failed > 0 {
 				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("sync finished with failed sources (%d)", result.Failed))

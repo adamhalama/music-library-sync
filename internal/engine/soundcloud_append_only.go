@@ -50,15 +50,12 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	if err != nil {
 		return fail(err)
 	}
-	stage, err := os.MkdirTemp(target, ".udl-append-*")
+	stageTarget, err := makeSoundCloudStage(target, ".udl-append-*")
 	if err != nil {
 		return fail(err)
 	}
+	stage := filepath.Dir(stageTarget)
 	defer os.RemoveAll(stage)
-	stageTarget := filepath.Join(stage, "downloads")
-	if err := os.Mkdir(stageTarget, 0o700); err != nil {
-		return fail(err)
-	}
 	statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 	if err != nil {
 		return fail(err)
@@ -170,41 +167,23 @@ func (e soundCloudAppendTrackEmitter) Emit(event output.Event) error {
 }
 
 func publishAppendOnlySoundCloudTrack(stage, target, statePath, archivePath string, entry soundCloudSyncEntry) error {
-	path := entry.FilePath
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(stage, path)
-	}
-	// Only a flat, regular staged file is publishable. No symlink traversal or
-	// adapter-supplied paths outside staging are accepted.
-	if filepath.Clean(filepath.Dir(path)) != filepath.Clean(stage) {
-		return fmt.Errorf("downloaded path is outside the staging directory")
-	}
-	info, err := os.Lstat(path)
+	path, relative, err := stagedSoundCloudFile(stage, entry.FilePath)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("downloaded path is not a regular file")
+	if filepath.Dir(relative) != "." {
+		return fmt.Errorf("downloaded path is outside the flat staging directory")
 	}
-	name := filepath.Base(path)
-	if strings.ContainsAny(name, "\r\n") {
-		return fmt.Errorf("downloaded filename contains a newline")
-	}
-	// Link is atomic and fails if any file or symlink occupies the destination.
-	// The stage is on the same filesystem; removing it only unlinks its private name.
-	publishedPath, err := filepath.Abs(filepath.Join(target, name))
+	publishedPath, err := soundCloudPublishPath(target, relative)
 	if err != nil {
 		return err
-	}
-	if strings.ContainsAny(publishedPath, "\r\n") {
-		return fmt.Errorf("published path contains a newline")
 	}
 	// Record the ID first so a later failure cannot cause another download.
 	if err := appendSoundCloudPreservingLines(archivePath, fmt.Sprintf("soundcloud %s\n", entry.ID)); err != nil {
 		return err
 	}
-	if err := os.Link(path, publishedPath); err != nil {
-		return fmt.Errorf("cannot add %s without overwriting: %w", name, err)
+	if err := linkSoundCloudFile(path, publishedPath); err != nil {
+		return err
 	}
 	return appendSoundCloudPreservingLines(statePath, fmt.Sprintf("soundcloud %s %s\n", entry.ID, publishedPath))
 }

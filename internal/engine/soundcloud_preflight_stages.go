@@ -25,10 +25,7 @@ func enumerateSoundCloudStage(ctx context.Context, input soundCloudEnumerateStag
 	} else {
 		tracks, err = enumerateSoundCloudTracksFn(ctx, input.Source)
 	}
-	if err != nil {
-		return soundCloudEnumerateStageResult{}, err
-	}
-	return soundCloudEnumerateStageResult{Tracks: tracks}, nil
+	return soundCloudEnumerateStageResult{Tracks: tracks}, err
 }
 
 type soundCloudStateStageInput struct {

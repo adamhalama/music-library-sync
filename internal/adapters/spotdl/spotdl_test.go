@@ -111,3 +111,48 @@ func TestResolveSpotDLBinaryFallsBackToPATHBinary(t *testing.T) {
 		t.Fatalf("expected fallback binary 'spotdl', got %q", got)
 	}
 }
+
+func TestBuildExecSpecGuardsSpotDLConfigAndNestedOptions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Linux uses this legacy directory when the XDG-style directory is absent.
+	dir := filepath.Join(home, ".spotdl")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	adapter := New()
+	for _, tc := range []struct {
+		name, settings, rejected string
+		extra                    []string
+	}{
+		{name: "stock settings", settings: `{"load_config":true,"overwrite":"skip","sync_without_deleting":false,"ffmpeg":"ffmpeg","ffmpeg_args":null,"yt_dlp_args":null}`},
+		{name: "unsafe nested CLI yt-dlp", settings: `{}`, extra: []string{"--yt-dlp-args=--exec true"}, rejected: "--exec"},
+		{name: "unsafe nested CLI ffmpeg", settings: `{}`, extra: []string{"--ffmpeg-args=-y"}, rejected: "--ffmpeg-args"},
+		{name: "safe nested CLI yt-dlp", settings: `{}`, extra: []string{"--yt-dlp-args=--no-overwrites"}},
+		{name: "config yt-dlp", settings: `{"load_config":true,"yt_dlp_args":"--print-to-file title track.mp3"}`, rejected: "yt_dlp_args"},
+		{name: "config ffmpeg", settings: `{"load_config":true,"ffmpeg":"another-executable"}`, rejected: "ffmpeg executable"},
+		{name: "config ffmpeg args", settings: `{"load_config":true,"ffmpeg_args":"-y another-output.mp3"}`, rejected: "ffmpeg_args"},
+		{name: "config disabled", settings: `{"load_config":false,"ffmpeg_args":"-y"}`},
+		{name: "managed flags override config", settings: `{"load_config":true,"overwrite":"force","sync_without_deleting":false}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			source := config.Source{ID: "spotify", Type: config.SourceTypeSpotify, TargetDir: home, StateFile: "sync.spotdl",
+				Adapter: config.AdapterSpec{Kind: "spotdl", ExtraArgs: append([]string{"--headless", "--print-errors"}, tc.extra...)}}
+			spec, err := adapter.BuildExecSpec(source, config.Defaults{StateDir: home}, time.Second)
+			if tc.rejected != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.rejected) {
+					t.Fatalf("expected refusal for %q, got %v", tc.rejected, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(strings.Join(spec.Args, " "), "--headless --print-errors") ||
+				!strings.HasSuffix(strings.Join(spec.Args, " "), "--sync-without-deleting --overwrite skip") {
+				t.Fatalf("safe settings did not build a protected command: %v, %v", spec.Args, err)
+			}
+		})
+	}
+}

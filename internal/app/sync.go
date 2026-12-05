@@ -8,6 +8,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/output"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 type SyncRequest struct {
@@ -24,6 +25,7 @@ type SyncRequest struct {
 	NoPreflight        bool
 	AllowPrompt        bool
 	TrackStatus        engine.TrackStatusMode
+	ConfirmSongChanges songchange.Confirmer
 }
 
 type SyncUseCase struct {
@@ -36,6 +38,7 @@ func (u SyncUseCase) Run(ctx context.Context, cfg config.Config, req SyncRequest
 	if interaction == nil {
 		interaction = NoopInteraction{}
 	}
+
 	syncer := engine.NewSyncer(u.Registry, u.Runner, u.Emitter)
 	return syncer.Sync(ctx, cfg, engine.SyncOptions{
 		SourceIDs:          req.SourceIDs,
@@ -50,6 +53,7 @@ func (u SyncUseCase) Run(ctx context.Context, cfg config.Config, req SyncRequest
 		ScanGaps:           req.ScanGaps,
 		NoPreflight:        req.NoPreflight,
 		AllowPrompt:        req.AllowPrompt,
+		ConfirmSongChanges: req.ConfirmSongChanges,
 		SelectPlanRows: func(sourceID string, rows []engine.PlanRow) (engine.PlanSelectionResult, error) {
 			return interaction.SelectRows(sourceID, rows)
 		},

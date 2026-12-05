@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,16 +91,27 @@ func TestSelectBrowserDownloadCandidatePrefersMetadataMatch(t *testing.T) {
 	}
 }
 
-func TestNextAvailablePathAddsSuffixWhenExists(t *testing.T) {
-	tmp := t.TempDir()
-	original := filepath.Join(tmp, "track.wav")
-	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
-		t.Fatalf("write original: %v", err)
+func TestBrowserDownloadMovePreservesExistingSong(t *testing.T) {
+	target := t.TempDir()
+	original := filepath.Join(target, "track.wav")
+	source := filepath.Join(t.TempDir(), "track.wav")
+	for path, content := range map[string]string{original: "original", source: "downloaded"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	got := nextAvailablePath(original)
-	want := filepath.Join(tmp, "track (1).wav")
-	if got != want {
-		t.Fatalf("expected %q, got %q", want, got)
+	got, err := moveDownloadedMediaToTarget(source, target)
+	if err != nil || got != filepath.Join(target, "track (1).wav") {
+		t.Fatalf("publish: %q, %v", got, err)
+	}
+	for path, want := range map[string]string{original: "original", got: "downloaded"} {
+		content, err := os.ReadFile(path)
+		if err != nil || string(content) != want {
+			t.Fatalf("%s = %q, %v", path, content, err)
+		}
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("source still present: %v", err)
 	}
 }
 
@@ -290,5 +302,23 @@ func TestAppendSoundCloudFreeDLStuckRecordWritesJSONL(t *testing.T) {
 	}
 	if decoded.TrackID != "111" || decoded.Stage != "browser-launch" {
 		t.Fatalf("unexpected decoded record: %+v", decoded)
+	}
+}
+
+func TestBrowserDownloadCopyRefusesExistingDestination(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "download.mp3")
+	destination := filepath.Join(dir, "existing.mp3")
+	for path, content := range map[string]string{source: "download", destination: "original"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyDownloadExclusively(source, destination); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copy over original returned %v", err)
+	}
+	content, err := os.ReadFile(destination)
+	if err != nil || string(content) != "original" {
+		t.Fatalf("original destination = %q, %v", content, err)
 	}
 }

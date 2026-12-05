@@ -10,8 +10,6 @@
 - `Check System`
 - `Advanced Config`
 
-The TUI is additive. Existing CLI commands (`udl sync`, `udl doctor`, etc.) remain unchanged.
-
 The current TUI uses a shared shell:
 - home screen with outcome-focused navigation
 - shared titlebar, badges, command summary, shortcuts, body panel, and footer
@@ -269,3 +267,35 @@ Folder mappings and reusable destinations live in the separate `rekordbox.yaml` 
 - `sync` output style controls (`progress`, `preflight-summary`, `track-status`) are not currently configurable from TUI.
 - Workflow sidebar/top-nav switching is not active yet; use `esc` to return to the landing screen first.
 - The config editor rewrites canonical YAML; it does not preserve hand-written comments or original layout.
+
+## Song file confirmations
+
+Sync asks before removing a local song whose track left its SoundCloud source
+or Spotify playlist. The prompt shows each file path and the reason for
+removal. SoundCloud verifies the full listing against SoundCloud's own playlist
+track IDs or the source's track count, even when the plan shows only the first
+few tracks. If Sync cannot verify complete membership, it warns and offers no
+removals. This includes sources using scdl with SoundCloud sign-in configured.
+Spotify checks departures against complete playlist membership and
+keeps entries it cannot verify. Regular SoundCloud downloads use a per-source
+staging directory under the configured state directory, outside all source
+target folders. A retained staging directory blocks that source before
+preflight. Move or delete the retained files and remove the staging directory
+before retrying that source. If a filename already exists,
+Sync keeps it and adds the new download under a numbered filename. Append-only
+sources only add tracks.
+
+Apply Promotion asks before replacing files and lists the selected library
+paths. Promotion skips files inside append-only source folders, including
+when accessed through a symlink. Press `y` to approve the listed changes, or
+`Enter` to keep the files.
+Declined sync removals stay in state so the next run can ask again. The TUI
+shows kept files in the result. It exits with code 5 when a successful run kept
+files, or with the failure status if a sync or promotion failed.
+
+The same confirmation applies to `udl sync` and `udl promote-freedl --apply`
+at an interactive terminal. In a CLI run without a terminal on stdin, or with
+`--no-input` or `--json`, udl keeps the files, reports them in the summary, and returns
+exit code 5 if the rest of the run succeeded. With `--write-dir --overwrite`,
+promotion still asks before replacing existing outputs. A new output can be
+published without a prompt. There is no option to approve the prompt in advance.

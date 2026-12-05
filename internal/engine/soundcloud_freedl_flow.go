@@ -239,6 +239,10 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			failureMessage = fmt.Sprintf("[%s] browser download setup failed for %s: %v", source.ID, track.ID, dirErr)
 			break
 		}
+		if inside, err := browserDownloadInsideTarget(downloadsDir, targetDir); err != nil || inside {
+			failureMessage = fmt.Sprintf("[%s] browser downloads must be outside target_dir (%q)", source.ID, downloadsDir)
+			break
+		}
 		downloadsBefore, snapshotErr := snapshotMediaFiles(downloadsDir)
 		if snapshotErr != nil {
 			failureMessage = fmt.Sprintf("[%s] browser download setup failed for %s: %v", source.ID, track.ID, snapshotErr)
@@ -379,6 +383,15 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			}
 			break
 		}
+		inside, pathErr := browserDownloadInsideTarget(detectedPath, targetDir)
+		if pathErr != nil || inside {
+			failureMessage = fmt.Sprintf("[%s] browser download is unavailable or already inside target_dir (%q)", source.ID, detectedPath)
+			break
+		}
+		if tagErr := applySoundCloudTrackMetadataFn(ctx, detectedPath, metadata); tagErr != nil {
+			_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelWarn, Event: output.EventSourcePreflight,
+				SourceID: source.ID, Message: fmt.Sprintf("[%s] metadata tagging warning for %s: %v", source.ID, track.ID, tagErr)})
+		}
 		downloadedPath, moveErr := moveDownloadedMediaToTargetFn(detectedPath, targetDir)
 		if moveErr != nil {
 			stuckRecord := soundCloudFreeDLStuckRecord{
@@ -405,16 +418,6 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 				"source_path":  detectedPath,
 			}
 			break
-		}
-
-		if tagErr := applySoundCloudTrackMetadataFn(ctx, downloadedPath, metadata); tagErr != nil {
-			_ = s.Emitter.Emit(output.Event{
-				Timestamp: s.Now(),
-				Level:     output.LevelWarn,
-				Event:     output.EventSourcePreflight,
-				SourceID:  source.ID,
-				Message:   fmt.Sprintf("[%s] metadata tagging warning for %s: %v", source.ID, track.ID, tagErr),
-			})
 		}
 
 		statePath := normalizeSoundCloudStatePath(targetDir, downloadedPath)

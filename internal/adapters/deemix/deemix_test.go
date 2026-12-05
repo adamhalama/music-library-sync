@@ -141,6 +141,14 @@ func TestPrepareRuntimeConfig(t *testing.T) {
 	defer CleanupRuntimeConfig(runtimeDir)
 
 	arlPath := filepath.Join(runtimeDir, "config", ".arl")
+	settings, err := os.ReadFile(filepath.Join(runtimeDir, "config", "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(settings) != `{"overwriteFile":"n","executeCommand":""}` {
+		t.Fatalf("unexpected deemix settings: %s", settings)
+	}
+
 	arlPayload, err := os.ReadFile(arlPath)
 	if err != nil {
 		t.Fatalf("read .arl: %v", err)

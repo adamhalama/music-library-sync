@@ -1,9 +1,16 @@
 package cli
 
 import (
+	"bufio"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/charmbracelet/x/term"
 	"github.com/jaa/update-downloads/internal/app"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 type cliInteraction struct {
@@ -55,6 +62,30 @@ func buildCLIInteraction(appCtx *AppContext, cfg config.Config, planLimit int, p
 		planLimit:  planLimit,
 		planWindow: planWindow,
 		dryRun:     dryRun,
+	}
+}
+
+func songPromptInput(app *AppContext) *os.File {
+	input, ok := app.IO.In.(*os.File)
+	if app.Opts.NoInput || !ok || !term.IsTerminal(input.Fd()) {
+		return nil
+	}
+	return input
+}
+
+func cliSongConfirmer(app *AppContext) songchange.Confirmer {
+	if app.Opts.JSON {
+		return nil
+	}
+	input := songPromptInput(app)
+	if input == nil {
+		return nil
+	}
+	return func(prompt string, _ bool) (bool, error) {
+		fmt.Fprintf(app.IO.ErrOut, "%s [y/N]: ", prompt)
+		line, err := bufio.NewReader(input).ReadString('\n')
+		response := strings.ToLower(strings.TrimSpace(line))
+		return response == "y" || response == "yes", err
 	}
 }
 
