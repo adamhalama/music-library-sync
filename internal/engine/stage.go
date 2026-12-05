@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/fileops"
@@ -54,9 +55,26 @@ func openDownloadStage(target, sourceID string) (downloadStage, error) {
 }
 
 func (s *Syncer) cleanupDownloadStage(sourceID string, stage downloadStage) {
-	if err := os.RemoveAll(stage.dir); err != nil {
+	if err := s.discardDownloadStage(sourceID, stage.dir); err != nil {
 		s.stageWarning(sourceID, fmt.Errorf("remove staging directory %s: %w", stage.dir, err))
 	}
+}
+
+func (s *Syncer) discardDownloadStage(sourceID, dir string) error {
+	// Published files have already been unlinked from the stage.
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			s.stageWarning(sourceID, fmt.Errorf("discarding staged file %q", path))
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.stageWarning(sourceID, fmt.Errorf("inspect staging directory %s before removal: %w", dir, err))
+	}
+	return os.RemoveAll(dir)
 }
 
 func (s *Syncer) stageWarning(sourceID string, err error) {
@@ -113,24 +131,26 @@ func (s *Syncer) recoverDownloadStages(defaults config.Defaults, source config.S
 			}
 		}
 		s.stageWarning(source.ID, fmt.Errorf("removing leftover staging directory %s containing %d file(s)", path, count))
-		if err := os.RemoveAll(path); err != nil {
+		if err := s.discardDownloadStage(source.ID, path); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func stageControlName(name string) bool {
+func isIncompleteStageFile(name string) bool {
 	name = strings.ToLower(name)
-	if fileops.IsStagingDirName(name) || strings.Contains(name, ".part-frag") {
-		return true
-	}
 	switch filepath.Ext(name) {
-	case ".part", ".ytdl", ".temp", ".tmp", ".lock", ".crdownload", ".download":
+	case ".part", ".ytdl", ".crdownload":
 		return true
 	}
-	// yt-dlp also uses names such as song.temp.mp3.
-	return strings.Contains(name, ".temp.")
+	// yt-dlp names its individual fragments with a numeric suffix.
+	const fragment = ".part-frag"
+	if i := strings.LastIndex(name, fragment); i >= 0 {
+		number := name[i+len(fragment):]
+		return number != "" && strings.Trim(number, "0123456789") == ""
+	}
+	return false
 }
 
 func hasParentTraversal(path string) bool {
@@ -153,11 +173,12 @@ func isDownloadSidecar(path string) bool {
 }
 
 func validStagePath(rel string) bool {
-	if !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\r\n") || filepath.Clean(rel) == "." {
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." || strings.ContainsFunc(rel, unicode.IsControl) {
 		return false
 	}
-	for _, name := range strings.Split(filepath.ToSlash(rel), "/") {
-		if name == ".." || stageControlName(name) {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, name := range parts {
+		if name == "" || name == ".." || i < len(parts)-1 && fileops.IsStagingDirName(name) {
 			return false
 		}
 	}
@@ -230,19 +251,22 @@ func (stage downloadStage) stagedFiles() ([]string, error) {
 		if err != nil || path == stage.dir {
 			return err
 		}
-		if stageControlName(d.Name()) {
-			if d.IsDir() {
+		atRoot := filepath.Dir(path) == stage.dir
+		if d.IsDir() {
+			if atRoot && fileops.IsStagingDirName(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !d.IsDir() {
-			rel, err := filepath.Rel(stage.dir, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, rel)
+		name := d.Name()
+		if atRoot && (name == SCDLCompletedFile || name == scdlArchiveBaselineFile) || isIncompleteStageFile(name) {
+			return nil
 		}
+		rel, err := filepath.Rel(stage.dir, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, rel)
 		return nil
 	})
 	return files, err
