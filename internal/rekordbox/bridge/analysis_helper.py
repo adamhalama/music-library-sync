@@ -1,6 +1,7 @@
 """Rekordbox analysis metadata and file publication; no audio processing here."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime
 import math
 import os
@@ -82,14 +83,14 @@ def inspect_connection(conn, share, req):
     return dict(contents=contents, key_notation="alphanumeric" if alpha > classic else "classic")
 
 
-def analysis_inspect(req):
+@contextmanager
+def read_library_db(db_dir):
     # SQLite mode=ro can still create/write WAL and SHM sidecars. Read a private
     # DB/WAL copy instead so even planning an open library leaves it untouched.
     import sqlcipher3
     from pyrekordbox.db6.database import BLOB
     from pyrekordbox.utils import deobfuscate
-    db_dir = Path(req["db_dir"]).expanduser().resolve()
-    with tempfile.TemporaryDirectory(prefix="udl-rbl-plan-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="udl-rb-read-") as temporary:
         snapshot = Path(temporary) / "master.db"
         def fingerprint(path):
             try:
@@ -119,9 +120,15 @@ def analysis_inspect(req):
         try:
             conn.execute("PRAGMA key='" + deobfuscate(BLOB).replace("'", "''") + "'")
             conn.execute("PRAGMA query_only=ON")
-            return inspect_connection(conn, db_dir / "share", req)
+            yield conn
         finally:
             conn.close()
+
+
+def analysis_inspect(req):
+    db_dir = Path(req["db_dir"]).expanduser().resolve()
+    with read_library_db(db_dir) as conn:
+        return inspect_connection(conn, db_dir / "share", req)
 
 
 def next_usn(conn):

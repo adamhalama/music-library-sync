@@ -209,6 +209,17 @@ func TestAnalysisSqliteFixtures(t *testing.T) {
 	}
 }
 
+func TestSnapshotSqliteFixtures(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command(python, "-B", "-m", "unittest", "discover", "-s", ".", "-p", "snapshot_helper_test.py", "-v")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("snapshot fixtures: %v\n%s", err, out)
+	}
+}
+
 func TestAnalysisApplyInterruptsHelperOnCancel(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("interrupt test requires POSIX signals")

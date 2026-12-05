@@ -166,6 +166,7 @@ Global flags:
 - Never run apply while Rekordbox is open. Use global `--dry-run` to validate a complete plan and report the effective backup location without writing a backup or database changes.
 - `udl rekordbox import-source <source-id> [--genre <name>] [--step-seconds N] [--backup-dir <path>] [--force] [--new-only[=false]]` imports downloaded files from a Spotify or SoundCloud `scdl` source into Rekordbox. Spotify uses playlist order. SoundCloud oldest first reverses likes, tracks, reposts, and other user streams that enumerate newest first, while sets and playlists keep their position order. Files come from the source state file. By default, existing rows keep their Date Added and new imports follow every existing source row and the current time. `--new-only` selects this mode for one run. `--new-only=false` allows Date Added changes to put existing and new tracks in source order. Sources with `sync.append_only: true` always use new-only mode. `--genre` replaces file tags only when given. `--dry-run` prints the mode and its reason, status counts, first/last imports, genres, and existing/local-not-remote counts. A real run needs Rekordbox and RBxport closed and writes a full backup first.
 - `udl rekordbox analyse`: analyse selected collection tracks; see the analysis section below.
+- `udl rekordbox snapshot` and `udl rekordbox changes` inventory the library and report which changes are visible to the local update counter.
 - Rekordbox sorts Date Added by `created_at`; RBxport sorts by the day only (`StockDate`) and breaks ties by database row order, so tracks imported on the same day in another order keep that order in RBxport.
 
 ### Rekordbox analysis
@@ -173,6 +174,25 @@ Global flags:
 Build the separate `udl-rbl-analyse` helper with `make analyser`, then pass `--analyser tools/rbl-analyse/target/release/udl-rbl-analyse` (or put it on `PATH`). Select tracks with repeatable `--content-id <id>` or `--path-prefix <dir>`, `--playlist <name-or-id>`, or `--all`. The default `--mode rbxport` follows tempo changes; `--mode rekordbox` uses one constant tempo. Both use RBxport's analyser. `import-source --analyse [--analysis-mode rbxport|rekordbox]` also analyses newly imported tracks.
 
 Existing valid analysis is skipped unless `--reanalyse` is supplied. `--dry-run` plans without writing; `--force` skips interactive confirmation. Key notation is detected from `djmdKey.ScaleName`; override it with `--key-notation classic|alphanumeric`. A real run refuses active Rekordbox/RBxport processes, writes a full backup first, then publishes `ANLZ0000.DAT/.EXT/.2EX` and updates metadata. `--allow-running-on-copy` bypasses the process check only for an independent copy outside both the default and configured live libraries; shared database files, analysis folders, and WAL/SHM sidecars are refused.
+
+### Rekordbox change reports
+
+```bash
+udl rekordbox snapshot --out before.json
+udl rekordbox snapshot --out after.json
+udl rekordbox changes --since before.json --to after.json
+udl rekordbox changes --since before.json --rekordbox-db-dir /path/to/library --json
+```
+
+With no `--out`, snapshots get a UTC timestamped filename under `defaults.state_dir/rekordbox/snapshots/`. Output paths must be outside the library and must be new files. Without `--to`, `changes` captures the current library in memory. Both capture commands accept `--rekordbox-db-dir` and use the existing Rekordbox Python runtime. Run `udl rekordbox deps ensure` to prepare it.
+
+Close Rekordbox and RBxport before capturing. To capture an independent copy while either is running, use `--allow-running-on-copy`. The copy must be outside the known live libraries, have its own database and analysis files, and have no WAL or SHM sidecars. Capture opens a private copy of `master.db` and any WAL in read-only mode. Comparing two saved snapshots requires neither Python nor access to the library.
+
+Snapshots include the registry's local update count, each table's maximum row counter, and each row's UUID, tombstone state, counter, and SHA-256 hash for tracks, playlists, playlist entries, genres, cues, cue aggregates, My Tags, and their memberships. Row hashes include stored IDs and tombstone state. They exclude `rb_local_usn`, `usn`, `rb_local_synced`, `rb_data_status`, `rb_local_data_status`, `updated_at`, `CueUpdated`, `AnalysisUpdated`, `TrackInfoUpdated`, and `created_at` outside the track table. Track `created_at` contributes to Date Added. Cue aggregate JSON is hashed by value with array order preserved.
+
+Compare snapshots from the same library lineage in time order. A changed row is marked as caught when its counter advanced, is above the earlier snapshot's registry count, and is at most the later snapshot's count. Missing rows and newly tombstoned rows are reported as deletions. A physical deletion or a NULL row counter cannot be caught. A row stamp can establish visibility to a counter scan between the two captures. Multiple edits to a row between captures can share the same report entry.
+
+All regular, non-symlink files named `ANLZ*` under `share/PIONEER/USBANLZ` and `masterPlaylists6.xml` are hashed separately. Their changes have no row counter. A different SQLite schema fingerprint stops the comparison.
 
 ### Free download promotion
 

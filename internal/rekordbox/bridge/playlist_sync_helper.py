@@ -497,6 +497,9 @@ def main() -> int:
             response = source_import_inspect(request["request"])
         elif op == "source_import_apply":
             response = source_import_apply(request["request"])
+        elif op == "snapshot":
+            from snapshot_helper import library_snapshot
+            response = library_snapshot(str(request["db_dir"]), request.get("expected_schema"))
         elif op in ("analysis_inspect", "analysis_apply"):
             from analysis_helper import analysis_inspect, analysis_apply
             response = (analysis_inspect if op == "analysis_inspect" else analysis_apply)(request["request"])
