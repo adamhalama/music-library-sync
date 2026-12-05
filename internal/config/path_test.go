@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestExpandPathExpandsHome(t *testing.T) {
+	home := filepath.Clean(t.TempDir())
+	t.Setenv("HOME", home)
+	t.Setenv("UDL_TEST_TILDE_PATH", "~")
+
+	for _, tc := range []struct{ input, want string }{
+		{"~", home},
+		{"  $UDL_TEST_TILDE_PATH  ", home},
+		{"~/x", filepath.Join(home, "x")},
+	} {
+		got, err := ExpandPath(tc.input)
+		if err != nil || got != tc.want {
+			t.Errorf("ExpandPath(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
+		}
+	}
+}
+
 func TestExpandPathRejectsEmptyExpansion(t *testing.T) {
 	t.Setenv("UDL_TEST_EMPTY_PATH", "")
 	if path, err := ExpandPath("$UDL_TEST_EMPTY_PATH"); err == nil || path != "" {

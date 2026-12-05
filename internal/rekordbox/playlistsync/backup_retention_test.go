@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/config"
 )
 
 func backupDir(t *testing.T, root, stamp string) string {
@@ -170,6 +172,27 @@ func TestPruneBackupsRootGuards(t *testing.T) {
 				t.Fatalf("root %q was not guarded: %+v", tc.root, result)
 			}
 		})
+	}
+}
+
+func TestPruneBackupsRefusesExpandedHome(t *testing.T) {
+	home, live := filepath.Clean(t.TempDir()), t.TempDir()
+	t.Setenv("HOME", home)
+	var newest string
+	for i := 1; i <= 6; i++ {
+		newest = backupDir(t, home, time.Date(2026, 1, i, 0, 0, 0, 0, time.UTC).Format(backupLayout))
+	}
+
+	resolved, err := ResolveOptions(config.DefaultConfig(), Options{BackupDir: "~", RekordboxDBDir: live})
+	if err != nil || resolved.BackupDir != home {
+		t.Fatalf("resolved backup dir = %q, want %q: %v", resolved.BackupDir, home, err)
+	}
+	result := PruneBackups(resolved.BackupDir, live, newest)
+	if len(result.Deleted) != 0 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "unsafe backup root") {
+		t.Fatalf("expected cleanup to refuse the home directory: %+v", result)
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 6 {
+		t.Fatalf("expected all six backups to remain: %v, %v", entries, err)
 	}
 }
 
