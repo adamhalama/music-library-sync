@@ -15,17 +15,22 @@ import (
 )
 
 type analysisBridgeFake struct {
-	inspect  bridge.AnalysisInspectResponse
-	applied  bridge.AnalysisApplyRequest
-	response bridge.AnalysisApplyResponse
+	inspect     bridge.AnalysisInspectResponse
+	applied     bridge.AnalysisApplyRequest
+	response    bridge.AnalysisApplyResponse
+	beforeApply func()
+	applyErr    error
 }
 
 func (f *analysisBridgeFake) AnalysisInspect(context.Context, bridge.AnalysisInspectRequest) (bridge.AnalysisInspectResponse, error) {
 	return f.inspect, nil
 }
 func (f *analysisBridgeFake) AnalysisApply(_ context.Context, r bridge.AnalysisApplyRequest) (bridge.AnalysisApplyResponse, error) {
+	if f.beforeApply != nil {
+		f.beforeApply()
+	}
 	f.applied = r
-	return f.response, nil
+	return f.response, f.applyErr
 }
 func analysisReq(t *testing.T, b *analysisBridgeFake) (RekordboxAnalysisUseCase, RekordboxAnalysisRequest) {
 	t.Helper()

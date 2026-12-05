@@ -34,6 +34,9 @@ func TestRekordboxBackupPruneOutput(t *testing.T) {
 		{"source_import", func(app *AppContext, prune *playlistsync.BackupPruneResult) {
 			printSourceImportResult(app, workflows.RekordboxSourceImportResult{Applied: true, BackupPath: "/backup", BackupPrune: prune})
 		}, []string{"applied", "backup_path", "plan", "rows"}},
+		{"analysis", func(app *AppContext, prune *playlistsync.BackupPruneResult) {
+			printAnalysis(app, workflows.RekordboxAnalysisResult{BackupPath: "/backup", BackupPrune: prune})
+		}, []string{"db_dir", "backup_path", "key_notation", "tracks"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, stderr bytes.Buffer

@@ -155,6 +155,165 @@ func TestRekordboxSourceImportBackupRetention(t *testing.T) {
 	}
 }
 
+func TestRekordboxAnalysisBackupRetention(t *testing.T) {
+	for _, outcome := range []string{"success", "partial_analyser_failure", "dry_run", "nothing_ready", "nothing_to_apply", "bridge_error", "aborted", "bridge_row_error", "unconfirmed_row"} {
+		t.Run(outcome, func(t *testing.T) {
+			root, db, backups := appRetentionFixture(t)
+			ctx := t.Context()
+			b := &analysisBridgeFake{
+				inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{
+					{ID: "1", Path: filepath.Join(db, "first.mp3")},
+					{ID: "2", Path: filepath.Join(db, "second.mp3")},
+				}},
+				response:    bridge.AnalysisApplyResponse{Rows: []bridge.AnalysisAppliedRow{{ID: "1"}, {ID: "2"}}},
+				beforeApply: func() { assertAppBackups(t, backups, true, false) },
+			}
+			u, req := analysisReq(t, b)
+			u.CreateBackup, u.Now = nil, appRetentionTime
+			req.DBDir, req.BackupDir = db, root
+			req.ContentIDs = []string{"1", "2"}
+			analyser, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Analyser = analyser
+			var wantErr string
+			wantBackup, wantRows, wantPruned := true, 2, false
+			switch outcome {
+			case "success":
+				wantPruned = true
+			case "partial_analyser_failure", "nothing_to_apply":
+				wantRows = 1
+				wantPruned = outcome == "partial_analyser_failure"
+				if !wantPruned {
+					wantRows = 0
+				}
+				b.response.Rows = b.response.Rows[:wantRows]
+				run := u.RunAnalyser
+				u.RunAnalyser = func(ctx context.Context, bin, audio, mode, out, existing, notation string) (bridge.AnalysisResult, error) {
+					if wantRows == 0 || filepath.Base(audio) == "second.mp3" {
+						return bridge.AnalysisResult{}, errors.New("decode failed")
+					}
+					return run(ctx, bin, audio, mode, out, existing, notation)
+				}
+			case "dry_run":
+				req.DryRun = true
+				wantBackup, wantRows = false, 0
+			case "nothing_ready":
+				b.inspect.Contents = nil
+				wantBackup, wantRows = false, 0
+			case "bridge_error":
+				wantErr = "bridge unavailable"
+				b.applyErr = errors.New(wantErr)
+			case "aborted":
+				wantErr = "restore the full library backup"
+				b.response.Aborted = "recovery failed"
+			case "bridge_row_error":
+				b.response.Rows[1].Error = "write failed"
+			case "unconfirmed_row":
+				b.response.Rows[1].ID = "other"
+			}
+			plan, err := u.Plan(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := u.Apply(ctx, req, plan)
+			assertAppRetentionError(t, err, wantErr)
+			assertAppBackups(t, backups, wantBackup, wantPruned)
+			if len(b.applied.Rows) != wantRows {
+				t.Fatalf("bridge got %d rows, want %d", len(b.applied.Rows), wantRows)
+			}
+			assertAnalysisPrune(t, result.BackupPrune, wantPruned)
+		})
+	}
+}
+
+func TestRekordboxSourceImportAnalysisBackupRetention(t *testing.T) {
+	for _, outcome := range []string{"success", "bridge_error", "aborted", "bridge_row_error", "unconfirmed_row"} {
+		t.Run(outcome, func(t *testing.T) {
+			root, db, backups := appRetentionFixture(t)
+			ctx := t.Context()
+			u, rb, req := sourceRetentionFixture(t, root, db)
+			b := &analysisBridgeFake{
+				inspect:     bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "new-abroad", Path: filepath.Join(db, "new.mp3")}}},
+				response:    bridge.AnalysisApplyResponse{Rows: []bridge.AnalysisAppliedRow{{ID: "new-abroad"}}},
+				beforeApply: func() { assertAppBackups(t, backups, true, false) },
+			}
+			analysis, _ := analysisReq(t, b)
+			analysis.CreateBackup = func(context.Context, string, string, time.Time) (string, error) {
+				t.Fatal("follow-up analysis created another backup")
+				return "", nil
+			}
+			analysis.BeforeRemoveBackup = func(path string) error {
+				t.Fatalf("follow-up analysis tried to remove %s", path)
+				return nil
+			}
+			var wantErr string
+			switch outcome {
+			case "bridge_error":
+				wantErr = "import committed; analysis failed: bridge unavailable"
+				b.applyErr = errors.New("bridge unavailable")
+			case "aborted":
+				wantErr = "import committed; analysis failed: analysis stopped"
+				b.response.Aborted = "recovery failed"
+			case "bridge_row_error":
+				b.response.Rows[0].Error = "write failed"
+			case "unconfirmed_row":
+				b.response.Rows = nil
+			}
+			req.Analyse = true
+			var err error
+			req.Analyser, err = os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			analysisFinished := false
+			u.Analyse = func(ctx context.Context, req RekordboxAnalysisRequest) (RekordboxAnalysisResult, error) {
+				if len(rb.applied) == 0 || req.backupTaken != backups[6] {
+					t.Fatalf("analysis ran before import or with the wrong backup: %q", req.backupTaken)
+				}
+				plan, err := analysis.Plan(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := analysis.Apply(ctx, req, plan)
+				assertAppBackups(t, backups, true, false)
+				analysisFinished = true
+				return result, err
+			}
+			u.BeforeRemoveBackup = func(path string) error {
+				if !analysisFinished {
+					t.Fatalf("import tried to remove %s before analysis finished", path)
+				}
+				return nil
+			}
+			plan, err := u.Plan(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := u.Apply(ctx, req, plan)
+			assertAppRetentionError(t, err, wantErr)
+			if !result.Applied || result.Analysis == nil || result.Analysis.BackupPrune != nil || len(b.applied.Rows) != 1 {
+				t.Fatalf("expected verified import and follow-up analysis with a shared backup: %+v", result)
+			}
+			wantPruned := outcome == "success"
+			assertAppBackups(t, backups, true, wantPruned)
+			assertAnalysisPrune(t, result.BackupPrune, wantPruned)
+		})
+	}
+}
+
+func assertAnalysisPrune(t *testing.T, prune *playlistsync.BackupPruneResult, wantPruned bool) {
+	t.Helper()
+	if wantPruned {
+		if prune == nil || len(prune.Deleted) != 2 || prune.Kept != 5 || len(prune.Warnings) != 0 {
+			t.Fatalf("expected two backup removals and five kept: %+v", prune)
+		}
+	} else if prune != nil {
+		t.Fatalf("unexpected backup cleanup: %+v", prune)
+	}
+}
+
 type retentionPlaylistBridge struct {
 	fakeRekordboxBridge
 	beforeWrite func()

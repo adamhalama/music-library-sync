@@ -159,6 +159,11 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			if err != nil {
 				return result, fmt.Errorf("import committed; analysis failed: %w", err)
 			}
+			for _, row := range analysed.Tracks {
+				if row.Status == "failed" {
+					return result, nil
+				}
+			}
 		}
 	}
 	result.BackupPrune = playlistsync.PruneBackups(ctx, backupPaths, u.BeforeRemoveBackup)

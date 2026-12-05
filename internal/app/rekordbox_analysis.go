@@ -41,10 +41,11 @@ type AnalysisTrackResult struct {
 }
 
 type RekordboxAnalysisResult struct {
-	DBDir       string                `json:"db_dir"`
-	BackupPath  string                `json:"backup_path,omitempty"`
-	KeyNotation string                `json:"key_notation"`
-	Tracks      []AnalysisTrackResult `json:"tracks"`
+	DBDir       string                          `json:"db_dir"`
+	BackupPath  string                          `json:"backup_path,omitempty"`
+	BackupPrune *playlistsync.BackupPruneResult `json:"backup_prune,omitempty"`
+	KeyNotation string                          `json:"key_notation"`
+	Tracks      []AnalysisTrackResult           `json:"tracks"`
 }
 
 func (u RekordboxAnalysisUseCase) normalized(req RekordboxAnalysisRequest) (RekordboxAnalysisRequest, error) {
@@ -96,11 +97,12 @@ func (u RekordboxAnalysisUseCase) normalized(req RekordboxAnalysisRequest) (Reko
 }
 
 type RekordboxAnalysisUseCase struct {
-	Bridge       RekordboxAnalysisBridge
-	CheckClosed  func(context.Context, string) error
-	CreateBackup func(context.Context, string, string, time.Time) (string, error)
-	RunAnalyser  func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error)
-	Now          func() time.Time
+	Bridge             RekordboxAnalysisBridge
+	CheckClosed        func(context.Context, string) error
+	CreateBackup       func(context.Context, string, string, time.Time) (string, error)
+	BeforeRemoveBackup func(string) error
+	RunAnalyser        func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error)
+	Now                func() time.Time
 }
 
 func (u RekordboxAnalysisUseCase) Plan(ctx context.Context, req RekordboxAnalysisRequest) (RekordboxAnalysisResult, error) {
@@ -176,11 +178,13 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	if err != nil {
 		return planned, err
 	}
+	var backupPaths playlistsync.BackupRetentionPaths
 	if req.backupTaken == "" {
 		backup, err := u.backup(ctx, req.DBDir, req.BackupDir, u.now())
 		if err != nil {
 			return planned, err
 		}
+		backupPaths = playlistsync.CaptureBackupRetentionPaths(req.BackupDir, req.DBDir, backup)
 		planned.BackupPath = backup
 	}
 	tmpRoot, err := os.MkdirTemp("", "udl-rbl-analysis-")
@@ -229,28 +233,37 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	if err != nil {
 		return planned, err
 	}
-	for i := range planned.Tracks {
-		if planned.Tracks[i].Status == "ready" {
-			planned.Tracks[i].Status = "failed"
-			planned.Tracks[i].Reason = "bridge did not confirm analysis write"
+	rowErrors := make(map[string]string, len(applied.Rows))
+	for _, item := range applied.Rows {
+		if rowErrors[item.ID] == "" {
+			rowErrors[item.ID] = item.Error
 		}
 	}
-	for _, item := range applied.Rows {
-		for i := range planned.Tracks {
-			if planned.Tracks[i].Content.ID != item.ID || planned.Tracks[i].Analysis == nil {
-				continue
-			}
-			if item.Error != "" {
-				planned.Tracks[i].Status = "failed"
-				planned.Tracks[i].Reason = item.Error
-			} else {
-				planned.Tracks[i].Status = "analysed"
-				planned.Tracks[i].Reason = ""
-			}
+	// Only rows sent to the bridge are still ready.
+	allConfirmed := true
+	for i := range planned.Tracks {
+		row := &planned.Tracks[i]
+		if row.Status != "ready" {
+			continue
+		}
+		reason, confirmed := rowErrors[row.Content.ID]
+		delete(rowErrors, row.Content.ID)
+		if !confirmed {
+			reason = "bridge did not confirm analysis write"
+		}
+		row.Reason = reason
+		if reason != "" {
+			row.Status = "failed"
+			allConfirmed = false
+		} else {
+			row.Status = "analysed"
 		}
 	}
 	if applied.Aborted != "" {
 		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
+	}
+	if req.backupTaken == "" && allConfirmed {
+		planned.BackupPrune = playlistsync.PruneBackups(ctx, backupPaths, u.BeforeRemoveBackup)
 	}
 	return planned, nil
 }

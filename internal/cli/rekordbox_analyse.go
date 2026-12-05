@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -80,7 +79,11 @@ func newRekordboxAnalyseCommand(app *AppContext) *cobra.Command {
 }
 func printAnalysis(app *AppContext, r workflows.RekordboxAnalysisResult) {
 	if app.Opts.JSON {
-		_ = json.NewEncoder(app.IO.Out).Encode(r)
+		payload := map[string]any{"db_dir": r.DBDir, "key_notation": r.KeyNotation, "tracks": r.Tracks}
+		if r.BackupPath != "" {
+			payload["backup_path"] = r.BackupPath
+		}
+		printRekordboxApplyJSON(app, r.BackupPrune, payload)
 		return
 	}
 	if r.BackupPath != "" {
@@ -106,6 +109,7 @@ func printAnalysis(app *AppContext, r workflows.RekordboxAnalysisResult) {
 	if r.KeyNotation != "" {
 		fmt.Fprintf(app.IO.Out, "Key notation: %s\n", r.KeyNotation)
 	}
+	printBackupPrune(app, r.BackupPrune)
 }
 
 func analysisOutcomeError(result workflows.RekordboxAnalysisResult) error {
