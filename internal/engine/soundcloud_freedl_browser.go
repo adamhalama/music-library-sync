@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 var (
@@ -26,7 +28,6 @@ var (
 	openURLInBrowserFn            = openURLInBrowser
 	detectBrowserDownloadedFileFn = detectBrowserDownloadedFile
 	browserDownloadsDirFn         = defaultBrowserDownloadsDir
-	moveDownloadedMediaToTargetFn = moveDownloadedMediaToTarget
 	runtimeGOOS                   = runtime.GOOS
 	runBrowserCommandFn           = runBrowserCommand
 	browserDownloadPollInterval   = 1 * time.Second
@@ -221,6 +222,9 @@ func snapshotBrowserInProgressFiles(dir string) (map[string]mediaFileSnapshot, e
 		}
 		name := strings.ToLower(strings.TrimSpace(d.Name()))
 		if d.IsDir() {
+			if fileops.IsStagingDirName(name) {
+				return filepath.SkipDir
+			}
 			if !isBrowserInProgressName(name) {
 				return nil
 			}
@@ -355,61 +359,100 @@ func selectBrowserDownloadCandidate(
 	return candidates[0].Rel
 }
 
-func moveDownloadedMediaToTarget(sourcePath string, targetDir string) (string, error) {
-	src := strings.TrimSpace(sourcePath)
-	if src == "" {
-		return "", fmt.Errorf("source path is empty")
-	}
-	destRoot := strings.TrimSpace(targetDir)
-	if destRoot == "" {
-		return "", fmt.Errorf("target_dir is empty")
-	}
-	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+func (s *Syncer) stageBrowserDownload(ctx context.Context, sourceID, sourcePath, target string, metadata soundCloudFreeDownloadMetadata) (string, error) {
+	stage, err := openDownloadStage(target, sourceID)
+	if err != nil {
 		return "", err
 	}
-	base := filepath.Base(src)
-	dest := filepath.Join(destRoot, base)
-	dest = nextAvailablePath(dest)
-	if err := os.Rename(src, dest); err == nil {
-		return dest, nil
-	}
+	defer s.cleanupDownloadStage(sourceID, stage)
 
-	in, err := os.Open(src)
+	name := filepath.Base(sourcePath)
+	if !validStagePath(name) || !isMediaExt(strings.ToLower(filepath.Ext(name))) {
+		return "", fmt.Errorf("invalid browser download name %q", name)
+	}
+	stagedPath := filepath.Join(stage.dir, name)
+	info, err := copyBrowserDownload(sourcePath, stagedPath)
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		_ = in.Close()
-	}()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := applySoundCloudTrackMetadataFn(ctx, stagedPath, metadata); err != nil {
+		s.stageWarning(sourceID, fmt.Errorf("metadata tagging warning for %s: %w", name, err))
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	published, err := s.publishBrowserDownload(sourceID, stage, name)
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dest)
-		return "", err
+	// The browser's copy is the recovery copy until publication succeeds.
+	if current, err := os.Lstat(sourcePath); err == nil && sameBrowserFile(info, current) {
+		if err := os.Remove(sourcePath); err != nil {
+			s.stageWarning(sourceID, fmt.Errorf("remove browser copy %s: %w", sourcePath, err))
+		}
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(dest)
-		return "", err
-	}
-	if err := os.Remove(src); err != nil {
-		return "", err
-	}
-	return dest, nil
+	return published, nil
 }
 
-func nextAvailablePath(path string) string {
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return path
+func copyBrowserDownload(src, dest string) (os.FileInfo, error) {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return nil, err
 	}
-	ext := filepath.Ext(path)
-	stem := strings.TrimSuffix(path, ext)
-	for i := 1; ; i++ {
-		candidate := fmt.Sprintf("%s (%d)%s", stem, i, ext)
-		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("browser download %s is not a regular file", src)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	opened, err := in.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sameBrowserFile(info, opened) {
+		return nil, fmt.Errorf("browser download changed before copying: %s", src)
+	}
+
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return nil, err
+	}
+	count, copyErr := io.Copy(out, in)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return nil, err
+	}
+	after, err := in.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if count != info.Size() || !sameBrowserFile(info, after) {
+		return nil, fmt.Errorf("browser download changed during copying: %s", src)
+	}
+	return info, nil
+}
+
+func sameBrowserFile(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+func (s *Syncer) publishBrowserDownload(sourceID string, stage downloadStage, name string) (string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	candidate := name
+	for suffix := 1; ; suffix++ {
+		path, err := stage.publish(name, candidate)
+		if err == nil {
+			return path, nil
 		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		s.stageWarning(sourceID, err)
+		candidate = fmt.Sprintf("%s (%d)%s", stem, suffix, ext)
 	}
 }

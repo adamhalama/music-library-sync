@@ -77,6 +77,16 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		return engine.ExecSpec{}, err
 	}
 
+	stageDir := source.DownloadStageDir
+	if source.AppendOnlyStaging {
+		stageDir = targetDir
+	}
+	if stageDir != "" {
+		if err := validateStageDir(stageDir); err != nil {
+			return engine.ExecSpec{}, err
+		}
+	}
+
 	if strings.TrimSpace(source.StateFile) == "" {
 		return engine.ExecSpec{}, fmt.Errorf("state_file is required for soundcloud source")
 	}
@@ -113,6 +123,12 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		}
 		extraArgs = filtered
 	}
+	if source.DownloadStageDir != "" {
+		extraArgs, err = stagedSCDLArgs(extraArgs, source.DownloadStageDir)
+		if err != nil {
+			return engine.ExecSpec{}, err
+		}
+	}
 	args = append(args, extraArgs...)
 	displayArgs = append(displayArgs, extraArgs...)
 	if source.Sync.AppendOnly {
@@ -139,16 +155,26 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	}
 
 	ytdlpArgs, foundCustomYTDLP := extractYTDLPArgs(source.Adapter.ExtraArgs)
-	if !foundCustomYTDLP {
-		tokens := append([]string{}, defaultYTDLPArgTokens...)
-		tokens = append(tokens, "--download-archive", archivePath)
-		ytdlpArgs = strings.Join(tokens[:len(tokens)-1], " ") + " " + quoteYTDLPArg(archivePath)
-	} else if !hasDownloadArchive(ytdlpArgs) {
-		ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
+	if source.DownloadStageDir != "" {
+		if !foundCustomYTDLP {
+			ytdlpArgs = strings.Join(defaultYTDLPArgTokens, " ")
+		}
+		ytdlpArgs, err = stagedYTDLPArgs(ytdlpArgs, source.DownloadStageDir, archivePath, breakOnExisting, source.SelectedPlaylistIDs)
+		if err != nil {
+			return engine.ExecSpec{}, err
+		}
+	} else {
+		if !foundCustomYTDLP {
+			tokens := append([]string{}, defaultYTDLPArgTokens...)
+			tokens = append(tokens, "--download-archive", archivePath)
+			ytdlpArgs = strings.Join(tokens[:len(tokens)-1], " ") + " " + quoteYTDLPArg(archivePath)
+		} else if !hasDownloadArchive(ytdlpArgs) {
+			ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
+		}
+		ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
+		ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
 	}
-	ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
 	ytdlpArgs = ensureSoundCloudDurationFilter(ytdlpArgs, containsArg(extraArgs, "--no-playlist"))
-	ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
 	if source.Sync.AppendOnly {
 		ytdlpArgs += " --ignore-config --no-overwrites --no-post-overwrites"
 	}

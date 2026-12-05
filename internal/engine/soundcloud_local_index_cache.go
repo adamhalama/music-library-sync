@@ -12,7 +12,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
-const soundCloudLocalIndexCacheSchema = 1
+const soundCloudLocalIndexCacheSchema = 2
 
 type soundCloudLocalIndexCacheRecord struct {
 	Schema          int            `json:"schema"`
