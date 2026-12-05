@@ -12,6 +12,11 @@ import (
 	"github.com/jaa/update-downloads/internal/output"
 )
 
+const (
+	appendOnlyStageSyncFile    = "sync.scdl"
+	appendOnlyStageArchiveFile = "archive.txt"
+)
+
 func validateSoundCloudAppendOnlyMode(source config.Source, opts SyncOptions) error {
 	if !source.Sync.AppendOnly {
 		return nil
@@ -46,16 +51,12 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelInfo, Event: output.EventSourceFinished, SourceID: source.ID, Message: fmt.Sprintf("[%s] append-only: %d new track(s) planned (download_order=%s)", source.ID, len(tracks), order)})
 		return sourceRunOutcome{Attempted: 1, Succeeded: 1}
 	}
-	target, err := config.ResolveTargetDir(source.TargetDir)
+	stage, err := openDownloadStage(source.TargetDir, source.ID)
 	if err != nil {
 		return fail(err)
 	}
-	stage, err := os.MkdirTemp(target, ".udl-append-*")
-	if err != nil {
-		return fail(err)
-	}
-	defer os.RemoveAll(stage)
-	stageTarget := filepath.Join(stage, "downloads")
+	defer s.cleanupDownloadStage(source.ID, stage, appendOnlyStageSyncFile, appendOnlyStageArchiveFile)
+	stageTarget := filepath.Join(stage.dir, "downloads")
 	if err := os.Mkdir(stageTarget, 0o700); err != nil {
 		return fail(err)
 	}
@@ -101,8 +102,8 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	}
 	staged := sourceForExec
 	staged.TargetDir = stageTarget
-	staged.StateFile = filepath.Join(stage, "sync.scdl")
-	staged.DownloadArchivePath = filepath.Join(stage, "archive.txt")
+	staged.StateFile = filepath.Join(stage.dir, appendOnlyStageSyncFile)
+	staged.DownloadArchivePath = filepath.Join(stage.dir, appendOnlyStageArchiveFile)
 	knownIDs := make([]string, 0, len(known))
 	for id := range known {
 		knownIDs = append(knownIDs, id)
@@ -152,7 +153,26 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		if !ok {
 			return fail(fmt.Errorf("downloaded ID differs from planned ID %s", track.ID))
 		}
-		if err := publishAppendOnlySoundCloudTrack(stageTarget, target, statePath, archivePath, entry); err != nil {
+		if err := publishAppendOnlySoundCloudTrack(stageTarget, stage.target, statePath, archivePath, entry); err != nil {
+			return fail(err)
+		}
+		downloads := downloadStage{dir: stageTarget, target: stage.target}
+		sidecars, err := downloads.stagedFiles()
+		if err != nil {
+			return fail(err)
+		}
+		for _, rel := range sidecars {
+			if isDownloadSidecar(rel) {
+				if _, err := downloads.publish(rel, rel); err != nil {
+					s.stageWarning(source.ID, err)
+				}
+			}
+		}
+		// Isolate each subsequent track from files this invocation could not publish.
+		if err := s.discardDownloadStage(source.ID, stageTarget); err != nil {
+			return fail(err)
+		}
+		if err := os.Mkdir(stageTarget, 0o700); err != nil {
 			return fail(err)
 		}
 	}
@@ -171,6 +191,9 @@ func (e soundCloudAppendTrackEmitter) Emit(event output.Event) error {
 
 func publishAppendOnlySoundCloudTrack(stage, target, statePath, archivePath string, entry soundCloudSyncEntry) error {
 	path := entry.FilePath
+	if hasParentTraversal(path) {
+		return fmt.Errorf("downloaded path is outside the staging directory")
+	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(stage, path)
 	}
@@ -179,32 +202,27 @@ func publishAppendOnlySoundCloudTrack(stage, target, statePath, archivePath stri
 	if filepath.Clean(filepath.Dir(path)) != filepath.Clean(stage) {
 		return fmt.Errorf("downloaded path is outside the staging directory")
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
+	staged := downloadStage{dir: stage, target: target}
+	name := filepath.Base(path)
+	if isIncompleteStageFile(name) {
+		return fmt.Errorf("downloaded file %q is incomplete", name)
+	}
+	if _, err := staged.regularPath(name); err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("downloaded path is not a regular file")
+	if strings.ContainsAny(filepath.Join(target, name), "\r\n") {
+		return fmt.Errorf("published path contains a newline")
 	}
-	name := filepath.Base(path)
-	if strings.ContainsAny(name, "\r\n") {
-		return fmt.Errorf("downloaded filename contains a newline")
-	}
-	// Link is atomic and fails if any file or symlink occupies the destination.
-	// The stage is on the same filesystem; removing it only unlinks its private name.
 	publishedPath, err := filepath.Abs(filepath.Join(target, name))
 	if err != nil {
 		return err
-	}
-	if strings.ContainsAny(publishedPath, "\r\n") {
-		return fmt.Errorf("published path contains a newline")
 	}
 	// Record the ID first so a later failure cannot cause another download.
 	if err := appendSoundCloudPreservingLines(archivePath, fmt.Sprintf("soundcloud %s\n", entry.ID)); err != nil {
 		return err
 	}
-	if err := os.Link(path, publishedPath); err != nil {
-		return fmt.Errorf("cannot add %s without overwriting: %w", name, err)
+	if _, err := staged.publish(name, name); err != nil {
+		return err
 	}
 	return appendSoundCloudPreservingLines(statePath, fmt.Sprintf("soundcloud %s %s\n", entry.ID, publishedPath))
 }

@@ -169,3 +169,13 @@ func TestPrepareRuntimeConfig(t *testing.T) {
 		t.Fatalf("unexpected spotify config: %+v", cfg)
 	}
 }
+
+func TestStagedDeemixRejectsOutputRedirection(t *testing.T) {
+	for _, args := range [][]string{
+		{"--path", "/other"}, {"--path=/other"}, {"-p", "/other"},
+	} {
+		if err := validateStagingArgs(args); err == nil {
+			t.Errorf("accepted unsafe deemix args %v", args)
+		}
+	}
+}

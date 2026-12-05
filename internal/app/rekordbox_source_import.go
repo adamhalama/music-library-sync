@@ -346,7 +346,13 @@ func (u RekordboxSourceImportUseCase) sourceTracks(ctx context.Context, source c
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(targetDir, path)
 		}
+		if fileops.IsInStagingDir(path) {
+			return ""
+		}
 		if resolved, err := fileops.ResolveSymlinks(path); err == nil {
+			if fileops.IsInStagingDir(resolved) {
+				return ""
+			}
 			return resolved
 		}
 		return path

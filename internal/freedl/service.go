@@ -396,6 +396,9 @@ func collectMediaFiles(ctx context.Context, root string, timeout time.Duration, 
 		if walkErr != nil {
 			return walkErr
 		}
+		if path != root && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
+		}
 		if d.IsDir() || !isMediaExt(filepath.Ext(d.Name())) {
 			return nil
 		}

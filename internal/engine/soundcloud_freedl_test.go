@@ -90,19 +90,6 @@ func TestSelectBrowserDownloadCandidatePrefersMetadataMatch(t *testing.T) {
 	}
 }
 
-func TestNextAvailablePathAddsSuffixWhenExists(t *testing.T) {
-	tmp := t.TempDir()
-	original := filepath.Join(tmp, "track.wav")
-	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
-		t.Fatalf("write original: %v", err)
-	}
-	got := nextAvailablePath(original)
-	want := filepath.Join(tmp, "track (1).wav")
-	if got != want {
-		t.Fatalf("expected %q, got %q", want, got)
-	}
-}
-
 func TestBrowserOpenCommandDarwinDefault(t *testing.T) {
 	origGOOS := runtimeGOOS
 	runtimeGOOS = "darwin"

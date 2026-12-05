@@ -192,11 +192,13 @@ func (s *Syncer) runSpotifyDeemix(
 	var sourceFailureMessage string
 	var sourceFailureDetails map[string]any
 	skippedUnavailable := 0
-	spotifyTargetDir, targetDirErr := config.ExpandPath(sourceForExec.TargetDir)
-	if targetDirErr != nil {
-		sourceFailed = true
-		sourceFailureMessage = fmt.Sprintf("[%s] resolve target_dir: %v", source.ID, targetDirErr)
-	}
+	skippedClash := 0
+	var stage downloadStage
+	defer func() {
+		if stage.dir != "" {
+			s.cleanupDownloadStage(source.ID, stage)
+		}
+	}()
 	deezerLookup := newSpotifyDeezerLookup(auth.SpotifyCredentials{
 		ClientID:     sourceForExec.SpotifyClientID,
 		ClientSecret: sourceForExec.SpotifyClientSecret,
@@ -242,6 +244,17 @@ func (s *Syncer) runSpotifyDeemix(
 				trackSource.URL = deezerTrackURL(deezerID)
 			}
 		}
+		if stage.dir != "" {
+			s.cleanupDownloadStage(source.ID, stage)
+		}
+		var stageErr error
+		stage, stageErr = openDownloadStage(source.TargetDir, source.ID)
+		if stageErr != nil {
+			sourceFailed = true
+			sourceFailureMessage = fmt.Sprintf("[%s] %v", source.ID, stageErr)
+			break
+		}
+		trackSource.DownloadStageDir = stage.dir
 		spec, buildErr := adapter.BuildExecSpec(trackSource, cfg.Defaults, timeout)
 		if buildErr != nil {
 			sourceFailed = true
@@ -303,25 +316,9 @@ func (s *Syncer) runSpotifyDeemix(
 			}
 		}
 
-		var mediaBefore map[string]mediaFileSnapshot
-		if trackID != "" {
-			before, snapshotErr := snapshotMediaFiles(spotifyTargetDir)
-			if snapshotErr != nil {
-				_ = s.Emitter.Emit(output.Event{
-					Timestamp: s.Now(),
-					Level:     output.LevelWarn,
-					Event:     output.EventSourcePreflight,
-					SourceID:  source.ID,
-					Message:   fmt.Sprintf("[%s] unable to snapshot target directory before track run: %v", source.ID, snapshotErr),
-				})
-			} else {
-				mediaBefore = before
-			}
-		}
-
 		execResult := s.Runner.Run(ctx, spec)
 		s.flushFlowParser(&flow, source)
-		if execResult.Interrupted {
+		if execResult.Interrupted || ctx.Err() != nil {
 			_ = cleanupRuntimeDir(runtimeDir)
 			outcome.Interrupted = true
 			outcome.Stop = true
@@ -378,17 +375,61 @@ func (s *Syncer) runSpotifyDeemix(
 			break
 		}
 
+		files, err := stage.stagedFiles()
+		if err != nil {
+			sourceFailed = true
+			sourceFailureMessage = fmt.Sprintf("[%s] read staged deemix downloads: %v", source.ID, err)
+			break
+		}
+		localPath := ""
+		mediaCount, mediaClashes := 0, 0
+		display := trackLabel
+		if display == "" {
+			display = trackID
+		}
+		for _, rel := range files {
+			media := isMediaExt(strings.ToLower(filepath.Ext(rel)))
+			if media {
+				mediaCount++
+			}
+			_, err := stage.publish(rel, rel)
+			if media && errors.Is(err, os.ErrExist) {
+				mediaClashes++
+				name := display
+				if name == "" {
+					name = rel
+				}
+				s.stageWarning(source.ID, fmt.Errorf("deemix %s: destination already exists: %q", name, filepath.Join(stage.target, rel)))
+				continue
+			}
+			if err != nil {
+				s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
+				continue
+			}
+			if media && localPath == "" {
+				localPath = filepath.ToSlash(rel)
+			}
+		}
+		if localPath == "" {
+			if mediaClashes > 0 && mediaClashes == mediaCount {
+				if trackID != "" {
+					skippedClash++
+					if flow.Parser != nil {
+						flow.Parser.OnStdoutLine(fmt.Sprintf("[%s] [skip] %s (%s) (destination-exists)", source.ID, trackID, display))
+						s.flushFlowParser(&flow, source)
+					}
+				}
+				continue
+			}
+			sourceFailed = true
+			sourceFailureMessage = fmt.Sprintf("[%s] deemix did not publish a media file", source.ID)
+			break
+		}
+
 		if trackID != "" {
 			entryLabel := trackLabel
 			if entryLabel == "" {
 				entryLabel = deemixTrackDisplayName(execResult)
-			}
-			localPath := ""
-			if mediaBefore != nil {
-				after, snapshotErr := snapshotMediaFiles(spotifyTargetDir)
-				if snapshotErr == nil {
-					localPath = detectUpdatedMediaPath(mediaBefore, after)
-				}
 			}
 			doneMessage := fmt.Sprintf("[%s] [done] %s", source.ID, trackID)
 			if entryLabel != "" {
@@ -404,9 +445,7 @@ func (s *Syncer) runSpotifyDeemix(
 			if entryLabel != "" {
 				entry.DisplayName = entryLabel
 			}
-			if localPath != "" {
-				entry.LocalPath = localPath
-			}
+			entry.LocalPath = localPath
 			if entry.DisplayName != "" || entry.LocalPath != "" {
 				plan.State.Entries[trackID] = entry
 			}
@@ -453,6 +492,7 @@ func (s *Syncer) runSpotifyDeemix(
 		Details: map[string]any{
 			"planned_download_count": len(plannedTrackIDs),
 			"skipped_unavailable":    skippedUnavailable,
+			"skipped_clash":          skippedClash,
 			"backfilled_state_count": backfilledCount,
 		},
 	})

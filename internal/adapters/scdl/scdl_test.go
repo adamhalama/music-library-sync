@@ -452,3 +452,49 @@ func writeFakeSCDLVersion(path string, includeYTDLP bool, version string) error 
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+func TestStagedSCDLLeavesNamingToConfigUnlessExplicit(t *testing.T) {
+	t.Setenv("SCDL_CLIENT_ID", "test-client-id")
+	source, defaults := setupSCDLTest(t)
+	source.DownloadStageDir = t.TempDir()
+	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsArg(spec.Args, "--name-format") || containsArg(spec.Args, "--playlist-name-format") {
+		t.Fatalf("staging overrode scdl configuration: %v", spec.Args)
+	}
+
+	source.Adapter.ExtraArgs = []string{"--name-format", "{title}", "--playlist-name-format={playlist[title]}_{title}"}
+	spec, err = New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(spec.Args, " ")
+	for _, value := range []string{"--path " + source.DownloadStageDir, "--name-format {title}", "--playlist-name-format {playlist[title]}_{title}"} {
+		if !strings.Contains(joined, value) {
+			t.Errorf("missing %q in %v", value, spec.Args)
+		}
+	}
+}
+
+func TestStagedSCDLRejectsOutputRedirection(t *testing.T) {
+	stage := t.TempDir()
+	for _, args := range [][]string{
+		{"--path", "/other"}, {"-o", "2"}, {"--name-format", "../%(title)s"},
+		{"--playlist-name-format", "/other/%(title)s"},
+	} {
+		if _, err := stagedSCDLArgs(args, stage); err == nil {
+			t.Errorf("accepted unsafe scdl args %v", args)
+		}
+	}
+	for _, args := range []string{
+		"-o '/elsewhere/%(title)s'", "--paths=/elsewhere", "--output=absolute",
+		"--exec 'touch /elsewhere'", "--config-locations /elsewhere/args", "--print-to-file '%(id)s' /elsewhere",
+		"--write-thumbnail '--paths=/elsewhere'",
+	} {
+		if _, err := stagedYTDLPArgs(args, stage, "archive.txt", true, nil); err == nil {
+			t.Errorf("accepted unsafe yt-dlp args %q", args)
+		}
+	}
+}
