@@ -16,7 +16,7 @@ import (
 )
 
 func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
-	root, db, backups := retentionFixture(t, 7)
+	root, db, backups := retentionFixtureAt(t, resolvedRetentionTempDir(t), 7)
 	nested := filepath.Join(backups[0], "nested")
 	makeRetentionDir(t, nested)
 	writeRetentionFile(t, filepath.Join(nested, "data"), "abc")
@@ -59,6 +59,44 @@ func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
 		assertRetentionPath(t, path, i >= 2)
 	}
 	assertRetentionPath(t, outside, true)
+}
+
+func TestBackupPruneAllowsSymlinkedParentDirectories(t *testing.T) {
+	for _, name := range []string{"live_parent", "shared_parent"} {
+		t.Run(name, func(t *testing.T) {
+			base := resolvedRetentionTempDir(t)
+			real := filepath.Join(base, "real")
+			root, db, backups := retentionFixtureAt(t, real, 7)
+			alias := filepath.Join(base, "alias")
+			makeRetentionLink(t, "real", alias)
+			db = filepath.Join(alias, filepath.Base(db))
+			newest := backups[6]
+			if name == "shared_parent" {
+				root = filepath.Join(alias, filepath.Base(root))
+				newest = filepath.Join(root, filepath.Base(newest))
+			}
+			result := pruneRetentionFixture(t.Context(), root, db, newest, nil)
+			if result.Kept != 5 || len(result.Deleted) != 2 || len(result.Warnings) != 0 {
+				t.Fatalf("unexpected prune: %+v", result)
+			}
+			for i, path := range backups {
+				assertRetentionPath(t, path, i >= 2)
+			}
+			assertRetentionPath(t, db, true)
+			assertRetentionPath(t, alias, true)
+		})
+	}
+}
+
+func TestBackupPruneWithDefaultTempDir(t *testing.T) {
+	root, db, backups := retentionFixture(t, 7)
+	result := pruneRetentionFixture(t.Context(), root, db, backups[6], nil)
+	if result.Kept != 5 || len(result.Deleted) != 2 || len(result.Warnings) != 0 {
+		t.Fatalf("unexpected prune: %+v", result)
+	}
+	for i, path := range backups {
+		assertRetentionPath(t, path, i >= 2)
+	}
 }
 
 func TestBackupRetentionKeepsSmallSetsAndRefusesClockSkew(t *testing.T) {
@@ -464,7 +502,7 @@ func TestBackupPruneStopsIfLiveDirectoryMovesUnderRoot(t *testing.T) {
 func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 	for _, name := range []string{"master.db", "share", "backup-root", "backup-parent", "nested", "intermediate", "linked-directory", "intermediate-parent", "dangling-in-backup"} {
 		t.Run(name, func(t *testing.T) {
-			root, db, backups := retentionFixture(t, 6)
+			root, db, backups := retentionFixtureAt(t, resolvedRetentionTempDir(t), 6)
 			var target string
 			link := filepath.Join(db, name)
 			targetExists := true
@@ -648,7 +686,21 @@ func pruneRetentionFixture(ctx context.Context, root, db, newest string, beforeR
 
 func retentionFixture(t *testing.T, count int) (root, db string, backups []string) {
 	t.Helper()
-	base := t.TempDir()
+	return retentionFixtureAt(t, t.TempDir(), count)
+}
+
+// Use a resolved base when a test needs to control every hop in an absolute symlink target.
+func resolvedRetentionTempDir(t *testing.T) string {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base
+}
+
+func retentionFixtureAt(t *testing.T, base string, count int) (root, db string, backups []string) {
+	t.Helper()
 	root, db = filepath.Join(base, "backups"), filepath.Join(base, "rekordbox")
 	makeRetentionDir(t, root)
 	makeRetentionDir(t, db)

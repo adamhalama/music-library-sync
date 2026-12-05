@@ -53,3 +53,4 @@ We are building this together. When you learn something non-obvious, add it here
 - Rekordbox backup retention orders by the timestamp in the folder name. If the just-created backup falls outside the newest five, keep every backup because the clock may have moved backward.
 - Rekordbox backup cleanup pins the live directory, backup root and new backup before a write, checks all kept backups before each removal, and walks live-library symlinks at selection and before the first removal.
 - Backup removal uses no-follow directory descriptors, checks file identities and device IDs, and fully inspects each candidate before unlinking anything.
+- A symlink hop while resolving the configured Rekordbox directory may point to a parent of the backup root. The final live directory and links found during the library walk are checked for overlap with the backup root in both directions.

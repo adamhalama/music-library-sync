@@ -255,8 +255,12 @@ func checkBackupRoot(backupRoot, dbDir string, walkLibrary bool) (string, fs.Fil
 }
 
 func pathsOverlap(a, b string) bool {
+	return pathWithin(a, b) || pathWithin(b, a)
+}
+
+func pathWithin(path, dir string) bool {
 	sep := string(filepath.Separator)
-	return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, sep)+sep) || strings.HasPrefix(b, strings.TrimSuffix(a, sep)+sep)
+	return path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, sep)+sep)
 }
 
 func resolvedPathsOverlap(a string, aInfo fs.FileInfo, b string, bInfo fs.FileInfo) bool {

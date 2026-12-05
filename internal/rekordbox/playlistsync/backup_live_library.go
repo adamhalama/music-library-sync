@@ -20,14 +20,14 @@ type liveLibraryWalk struct {
 func checkLiveLibrary(dbDir, root string, rootInfo fs.FileInfo, walkEntries bool) error {
 	walk := liveLibraryWalk{root: root, rootInfo: rootInfo, visited: make(map[[2]uint64]bool)}
 	hops := 0
-	path, info, err := walk.resolve(dbDir, &hops)
+	path, info, err := walk.resolve(dbDir, &hops, false)
 	if err != nil {
 		return fmt.Errorf("resolve live Rekordbox directory: %w", err)
 	}
 	if info == nil || !info.IsDir() {
 		return fmt.Errorf("live Rekordbox directory %q is missing or is not a directory", dbDir)
 	}
-	if walk.overlaps(path, info) {
+	if resolvedPathsOverlap(root, rootInfo, path, info) {
 		return fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
 	if walkEntries {
@@ -36,12 +36,9 @@ func checkLiveLibrary(dbDir, root string, rootInfo fs.FileInfo, walkEntries bool
 	return nil
 }
 
-func (w *liveLibraryWalk) overlaps(path string, info fs.FileInfo) bool {
-	return resolvedPathsOverlap(w.root, w.rootInfo, path, info)
-}
-
-func (w *liveLibraryWalk) checkHop(link, path string, info fs.FileInfo) error {
-	if w.overlaps(path, info) {
+func (w *liveLibraryWalk) checkHop(link, path string, info fs.FileInfo, checkRootAncestors bool) error {
+	if pathWithin(path, w.root) || hasAncestor(path, w.rootInfo) ||
+		(checkRootAncestors && (pathWithin(w.root, path) || hasAncestor(w.root, info))) {
 		return fmt.Errorf("backup root %q overlaps the target of live Rekordbox symlink %q at %q", w.root, link, path)
 	}
 	return nil
@@ -49,7 +46,8 @@ func (w *liveLibraryWalk) checkHop(link, path string, info fs.FileInfo) error {
 
 // resolve preserves .. until the preceding component has been resolved. Each
 // Readlink target is checked on its own before any remaining suffix is applied.
-func (w *liveLibraryWalk) resolve(path string, hops *int) (string, fs.FileInfo, error) {
+// Only links reached from the library walk check for ancestors of the backup root.
+func (w *liveLibraryWalk) resolve(path string, hops *int, checkRootAncestors bool) (string, fs.FileInfo, error) {
 	if !filepath.IsAbs(path) {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -83,7 +81,7 @@ func (w *liveLibraryWalk) resolve(path string, hops *int) (string, fs.FileInfo, 
 			info = child
 			continue
 		}
-		resolved, info, err = w.followLink(parent, info, resolved, child, hops)
+		resolved, info, err = w.followLink(parent, info, resolved, child, hops, checkRootAncestors)
 		if err != nil {
 			return "", nil, err
 		}
@@ -94,11 +92,11 @@ func (w *liveLibraryWalk) resolve(path string, hops *int) (string, fs.FileInfo, 
 	return resolved, info, nil
 }
 
-func (w *liveLibraryWalk) followLink(parent string, parentInfo fs.FileInfo, link string, linkInfo fs.FileInfo, hops *int) (string, fs.FileInfo, error) {
-	if err := w.checkHop(link, parent, parentInfo); err != nil {
+func (w *liveLibraryWalk) followLink(parent string, parentInfo fs.FileInfo, link string, linkInfo fs.FileInfo, hops *int, checkRootAncestors bool) (string, fs.FileInfo, error) {
+	if err := w.checkHop(link, parent, parentInfo, checkRootAncestors); err != nil {
 		return "", nil, err
 	}
-	if err := w.checkHop(link, link, linkInfo); err != nil {
+	if err := w.checkHop(link, link, linkInfo, checkRootAncestors); err != nil {
 		return "", nil, err
 	}
 	(*hops)++
@@ -122,14 +120,15 @@ func (w *liveLibraryWalk) followLink(parent string, parentInfo fs.FileInfo, link
 			target = parent + string(filepath.Separator) + target
 		}
 	}
-	if pathsOverlap(w.root, filepath.Clean(target)) {
+	cleanTarget := filepath.Clean(target)
+	if pathWithin(cleanTarget, w.root) || (checkRootAncestors && pathWithin(w.root, cleanTarget)) {
 		return "", nil, fmt.Errorf("backup root %q overlaps the target of live Rekordbox symlink %q at %q", w.root, link, target)
 	}
-	path, info, err := w.resolve(target, hops)
+	path, info, err := w.resolve(target, hops, checkRootAncestors)
 	if err != nil {
 		return "", nil, err
 	}
-	if err := w.checkHop(link, path, info); err != nil {
+	if err := w.checkHop(link, path, info, checkRootAncestors); err != nil {
 		return "", nil, err
 	}
 	return path, info, nil
@@ -161,7 +160,7 @@ func (w *liveLibraryWalk) readDirectory(path string, info fs.FileInfo) error {
 		}
 		if childInfo.Mode()&fs.ModeSymlink != 0 {
 			hops := 0
-			child, childInfo, err = w.followLink(path, info, child, childInfo, &hops)
+			child, childInfo, err = w.followLink(path, info, child, childInfo, &hops, true)
 			if err != nil {
 				return err
 			}
