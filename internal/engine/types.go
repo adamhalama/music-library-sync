@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 type ExecSpec struct {
@@ -13,6 +14,7 @@ type ExecSpec struct {
 	Dir             string
 	Timeout         time.Duration
 	DisplayCommand  string
+	RedactOutput    func(string) string
 	Stdin           io.Reader
 	StdoutObservers []func(line string)
 	StderrObservers []func(line string)
@@ -51,6 +53,7 @@ type SyncOptions struct {
 	NoPreflight         bool
 	AllowPrompt         bool
 	SelectPlanRows      func(sourceID string, rows []PlanRow) (PlanSelectionResult, error)
+	ConfirmSongChanges  songchange.Confirmer
 	PromptOnExisting    func(sourceID string, preflight SoundCloudPreflight) (bool, error)
 	PromptOnSpotifyAuth func(sourceID string) (bool, error)
 	PromptOnDeemixARL   func(sourceID string) (string, error)
@@ -75,6 +78,7 @@ type SyncResult struct {
 	Failed             int
 	Skipped            int
 	DependencyFailures int
+	KeptSongs          []songchange.Item
 	Interrupted        bool
 }
 

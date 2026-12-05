@@ -1,6 +1,8 @@
 package scdl
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine"
 )
 
 func setupSCDLTest(t *testing.T) (config.Source, config.Defaults) {
@@ -32,6 +35,7 @@ func setupSCDLTest(t *testing.T) (config.Source, config.Defaults) {
 		t.Fatalf("write fake scdl: %v", err)
 	}
 	t.Setenv("PATH", binDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
 
 	source := config.Source{
 		ID:        "soundcloud-a",
@@ -47,6 +51,64 @@ func setupSCDLTest(t *testing.T) (config.Source, config.Defaults) {
 		ArchiveFile: "archive.txt",
 	}
 	return source, defaults
+}
+
+func TestBuildExecSpecDetectsConfiguredAuthWithoutExposingIt(t *testing.T) {
+	source, defaults := setupSCDLTest(t)
+	secret := "fixture-auth-token"
+	const ytdlpArgs = `--pa'ss'word='fixture-auth-token\extra' --add-header="Cookie: session=fixture-session"`
+	source.Adapter.ExtraArgs = []string{"--yt-dlp-args", ytdlpArgs}
+	configDir := os.Getenv("XDG_CONFIG_HOME")
+	if err := os.MkdirAll(filepath.Join(configDir, "scdl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "scdl", "scdl.cfg"), []byte("[scdl]\nauth_token = "+secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(spec.DisplayCommand, secret) || strings.Contains(spec.DisplayCommand, "fixture-session") || spec.RedactOutput == nil {
+		t.Fatal("auth values exposed or redactor missing")
+	}
+	if !strings.Contains(strings.Join(spec.Args, " "), ytdlpArgs) {
+		t.Fatal("yt-dlp credentials were removed from subprocess arguments")
+	}
+	if got := spec.RedactOutput(`['--password=fixture-auth-token\\extra', 'Cookie: session=fixture-session']`); got != `['--password=***', 'Cookie: ***']` {
+		t.Fatal("expected redaction in yt-dlp debug output")
+	}
+	spec.Bin = "/bin/sh"
+	spec.Args = []string{"-c", "printf 'auth=fixture-' >&2; printf 'auth-token\n' >&2"}
+	var stderr bytes.Buffer
+	result := engine.NewSubprocessRunner(nil, nil, &stderr).Run(context.Background(), spec)
+	if result.ExitCode != 0 || stderr.String() != "auth=***\n" || result.StderrTail != stderr.String() {
+		t.Fatal("expected redaction in streamed output and the failure tail")
+	}
+}
+
+func TestBuildExecSpecRedactsAuthWithConfigLineEndings(t *testing.T) {
+	for _, tc := range []struct{ name, newline string }{{"CR", "\r"}, {"CRLF", "\r\n"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, defaults := setupSCDLTest(t)
+			const token = "fixture-auth-token"
+			dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "scdl")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := "[scdl]" + tc.newline + "auth_token = " + token + tc.newline
+			if err := os.WriteFile(filepath.Join(dir, "scdl.cfg"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec.RedactOutput == nil || spec.RedactOutput("--password="+token) != "--password=***" {
+				t.Fatal("expected the configured token to be redacted")
+			}
+		})
+	}
 }
 
 func TestBuildExecSpecRedactsClientID(t *testing.T) {

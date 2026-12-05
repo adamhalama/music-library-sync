@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,9 @@ func (a *Adapter) Validate(source config.Source) error {
 }
 
 func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (engine.ExecSpec, error) {
+	if err := config.ValidateDownloaderArgs(source); err != nil {
+		return engine.ExecSpec{}, err
+	}
 	if source.Sync.AppendOnly {
 		if err := config.ValidateAppendOnlySource(source); err != nil {
 			return engine.ExecSpec{}, err
@@ -115,6 +119,35 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	}
 	args = append(args, extraArgs...)
 	displayArgs = append(displayArgs, extraArgs...)
+	if source.SoundCloudStaging {
+		// scdl otherwise takes its path and templates from scdl.cfg.
+		managed := []string{"--path", targetDir}
+		for _, option := range []struct{ flag, template string }{
+			{"--name-format", "[%(id)s] %(uploader)s - %(title)s.%(ext)s"},
+			{"--playlist-name-format", "%(playlist_index)s. %(uploader)s - %(title)s.%(ext)s"},
+		} {
+			flag := option.flag
+			present := false
+			for i, arg := range extraArgs {
+				key, value, inline := strings.Cut(arg, "=")
+				if key != flag {
+					continue
+				}
+				present = true
+				if !inline && i+1 < len(extraArgs) {
+					value = extraArgs[i+1]
+				}
+				if filepath.IsAbs(value) || strings.HasPrefix(value, "~") || strings.Contains(value, "..") || value == "-" {
+					return engine.ExecSpec{}, fmt.Errorf("scdl %s must name a file inside staging", flag)
+				}
+			}
+			if !present {
+				managed = append(managed, flag, option.template)
+			}
+		}
+		args = append(args, managed...)
+		displayArgs = append(displayArgs, managed...)
+	}
 	if source.Sync.AppendOnly {
 		// Override scdl.cfg's output paths and templates as well as CLI defaults.
 		managed := []string{"--path", targetDir, "--name-format", "%(title).180B [%(id)s]", "--playlist-name-format", "%(title).180B [%(id)s]"}
@@ -143,14 +176,16 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		tokens := append([]string{}, defaultYTDLPArgTokens...)
 		tokens = append(tokens, "--download-archive", archivePath)
 		ytdlpArgs = strings.Join(tokens[:len(tokens)-1], " ") + " " + quoteYTDLPArg(archivePath)
-	} else if !hasDownloadArchive(ytdlpArgs) {
-		ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
+	} else if source.SoundCloudStaging || !hasDownloadArchive(ytdlpArgs) {
+		ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + quoteYTDLPArg(archivePath))
 	}
 	ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
 	ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
-	if source.Sync.AppendOnly {
-		ytdlpArgs += " --ignore-config --no-overwrites --no-post-overwrites"
+	if source.SoundCloudStaging && breakOnExisting {
+		// Let yt-dlp handle the archive stop so scdl can write its sync state.
+		ytdlpArgs += " --break-per-input"
 	}
+	ytdlpArgs += " --ignore-config --no-plugin-dirs --no-overwrites --no-post-overwrites"
 	if !runtimeInfo.Compatible() {
 		return engine.ExecSpec{}, fmt.Errorf(
 			"scdl binary %q is incompatible: version=%s supports_yt_dlp_args=%t (requires scdl >= 3.0.0 with --yt-dlp-args); set PATH or UDL_SCDL_BIN to a compatible binary",
@@ -162,12 +197,34 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	args = append(args, "--yt-dlp-args", ytdlpArgs)
 	displayArgs = append(displayArgs, "--yt-dlp-args", ytdlpArgs)
 
+	displayCommand := formatCommand(runtimeInfo.Bin, displayArgs)
+	var redactOutput func(string) string
+	if tokens, _ := auth.SCDLAuthTokens(args, targetDir); len(tokens) != 0 {
+		secrets := append([]string(nil), tokens...)
+		// yt-dlp can log an argument list using Python string escapes.
+		escape := strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\r", `\r`, "\n", `\n`)
+		for _, token := range tokens {
+			escaped := escape.Replace(token)
+			secrets = append(secrets, strings.ReplaceAll(escaped, "'", `\'`), strings.ReplaceAll(escaped, `"`, `\"`))
+			if fields := strings.Fields(token); strings.HasPrefix(token, "OAuth") && len(fields) > 1 {
+				secrets = append(secrets, fields[len(fields)-1])
+			}
+		}
+		sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+		replacements := make([]string, 0, 2*len(secrets))
+		for _, secret := range secrets {
+			replacements = append(replacements, secret, "***")
+		}
+		redactOutput = strings.NewReplacer(replacements...).Replace
+		displayCommand = redactOutput(displayCommand)
+	}
 	return engine.ExecSpec{
 		Bin:            runtimeInfo.Bin,
 		Args:           args,
 		Dir:            targetDir,
 		Timeout:        timeout,
-		DisplayCommand: formatCommand(runtimeInfo.Bin, displayArgs),
+		DisplayCommand: displayCommand,
+		RedactOutput:   redactOutput,
 	}, nil
 }
 

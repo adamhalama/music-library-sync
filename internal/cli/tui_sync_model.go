@@ -93,12 +93,13 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 		return m, nil
 	case tuiPromptRequestMsg:
 		m.interactionPrompt = &tuiInteractionPromptState{
-			kind:       typed.Kind,
-			sourceID:   typed.SourceID,
-			prompt:     typed.Prompt,
-			defaultYes: typed.DefaultYes,
-			maskInput:  typed.MaskInput,
-			reply:      typed.Reply,
+			kind:        typed.Kind,
+			sourceID:    typed.SourceID,
+			prompt:      typed.Prompt,
+			defaultYes:  typed.DefaultYes,
+			maskInput:   typed.MaskInput,
+			songChanges: typed.SongChanges,
+			reply:       typed.Reply,
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -307,6 +308,14 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 			switch m.interactionPrompt.kind {
 			case tuiPromptKindConfirm:
 				switch typed.String() {
+				case "j", "down":
+					if m.interactionPrompt.songChanges {
+						m.interactionPrompt.offset = min(strings.Count(m.interactionPrompt.prompt, "\n")-1, m.interactionPrompt.offset+1)
+					}
+					return m, nil
+				case "k", "up":
+					m.interactionPrompt.offset = max(0, m.interactionPrompt.offset-1)
+					return m, nil
 				case "y":
 					m.interactionPrompt.reply <- tuiPromptResult{Confirmed: true}
 					m.interactionPrompt = nil
@@ -320,7 +329,11 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 					m.interactionPrompt = nil
 					return m, m.waitRunMsgCmd()
 				case "esc", "q":
-					m.interactionPrompt.reply <- tuiPromptResult{Canceled: true, Err: engine.ErrInterrupted}
+					reply := tuiPromptResult{Canceled: true, Err: engine.ErrInterrupted}
+					if m.interactionPrompt.songChanges {
+						reply = tuiPromptResult{Confirmed: false}
+					}
+					m.interactionPrompt.reply <- reply
 					m.interactionPrompt = nil
 					return m, m.waitRunMsgCmd()
 				default:
@@ -659,6 +672,9 @@ func (m tuiSyncModel) startRunCmd(runCtx context.Context) tea.Cmd {
 			windowByID: windowByID,
 			planLimit:  req.PlanLimit,
 			dryRun:     req.DryRun,
+		}
+		if req.AllowPrompt && !m.app.tuiSongPromptUnavailable {
+			req.ConfirmSongChanges = interaction.confirmSongChanges
 		}
 		result, err := useCase.Run(runCtx, cfg, req, interaction)
 		ch <- tuiSyncDoneMsg{Result: result, Err: err}

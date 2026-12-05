@@ -15,6 +15,7 @@ import (
 	"github.com/jaa/update-downloads/internal/engine/adapterlog"
 	"github.com/jaa/update-downloads/internal/engine/progress"
 	"github.com/jaa/update-downloads/internal/output"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 var ErrInterrupted = errors.New("sync interrupted")
@@ -94,6 +95,7 @@ type sourceRunOutcome struct {
 	Failed             int
 	Skipped            int
 	DependencyFailures int
+	KeptSongs          []songchange.Item
 	Interrupted        bool
 	Stop               bool
 }
@@ -136,7 +138,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			result.Skipped++
 			continue
 		}
-		if err := validateSoundCloudAppendOnlyMode(source, opts); err != nil {
+		if err := errors.Join(config.ValidateDownloaderArgs(source), validateSoundCloudAppendOnlyMode(source, opts)); err != nil {
 			result.Failed++
 			result.Attempted++
 			_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed, SourceID: source.ID, Message: err.Error()})
@@ -236,6 +238,17 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			continue
 		}
 
+		if source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly {
+			if err := checkManagedSoundCloudStage(cfg, source); err != nil {
+				outcome := s.failSongSync(cfg, source, err)
+				applySourceOutcome(&result, outcome)
+				if outcome.Stop {
+					break
+				}
+				continue
+			}
+		}
+
 		sourceForExec := source
 		stateSwap := soundCloudStateSwap{}
 		var sourcePreflight *SoundCloudPreflight
@@ -329,13 +342,14 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			Timestamp: s.Now(),
 			Level:     output.LevelError,
 			Event:     output.EventSyncFinished,
-			Message:   "sync interrupted",
+			Message:   "sync interrupted" + keptSongsSummary(result.KeptSongs),
 			Details: map[string]any{
-				"total":     result.Total,
-				"attempted": result.Attempted,
-				"succeeded": result.Succeeded,
-				"failed":    result.Failed,
-				"skipped":   result.Skipped,
+				"total":      result.Total,
+				"attempted":  result.Attempted,
+				"succeeded":  result.Succeeded,
+				"failed":     result.Failed,
+				"skipped":    result.Skipped,
+				"kept_songs": result.KeptSongs,
 			},
 		})
 		return result, ErrInterrupted
@@ -345,17 +359,25 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		Timestamp: s.Now(),
 		Level:     output.LevelInfo,
 		Event:     output.EventSyncFinished,
-		Message:   fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped),
+		Message:   fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d kept_songs=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped, len(result.KeptSongs)) + keptSongsSummary(result.KeptSongs),
 		Details: map[string]any{
-			"total":     result.Total,
-			"attempted": result.Attempted,
-			"succeeded": result.Succeeded,
-			"failed":    result.Failed,
-			"skipped":   result.Skipped,
+			"total":      result.Total,
+			"attempted":  result.Attempted,
+			"succeeded":  result.Succeeded,
+			"failed":     result.Failed,
+			"skipped":    result.Skipped,
+			"kept_songs": result.KeptSongs,
 		},
 	})
 
 	return result, nil
+}
+
+func keptSongsSummary(items []songchange.Item) string {
+	if len(items) == 0 {
+		return ""
+	}
+	return "\nKept song files:\n" + strings.Join(songchange.Lines(items), "\n")
 }
 
 func (s *Syncer) planProviderForSource(source config.Source) PlanProvider {
@@ -488,6 +510,7 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	result.Failed += outcome.Failed
 	result.Skipped += outcome.Skipped
 	result.DependencyFailures += outcome.DependencyFailures
+	result.KeptSongs = append(result.KeptSongs, outcome.KeptSongs...)
 	if outcome.Interrupted {
 		result.Interrupted = true
 	}
@@ -594,6 +617,9 @@ func (s *Syncer) runSource(
 	if source.Sync.AppendOnly {
 		return s.runSoundCloudAppendOnly(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedSoundCloudTracks, downloadOrder, opts)
 	}
+	if source.Type == config.SourceTypeSpotify && source.Adapter.Kind == "spotdl" {
+		return s.runSpotDLSync(ctx, cfg, source, adapter, opts)
+	}
 	if source.Type == config.SourceTypeSpotify && source.Adapter.Kind == "deemix" {
 		return s.runSpotifyDeemix(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, spotifyDeemixPlan, opts)
 	}
@@ -627,7 +653,111 @@ func (s *Syncer) runSoundCloudSCDL(
 	downloadOrder DownloadOrder,
 	opts SyncOptions,
 ) sourceRunOutcome {
-	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, stateSwap, downloadOrder, opts)
+	defer func() { _ = cleanupTempStateFiles(stateSwap) }()
+	stagePath, err := managedSoundCloudStagePath(cfg.Defaults.StateDir, source.ID)
+	if err != nil {
+		return s.failSongSync(cfg, source, err)
+	}
+	verificationErr := stateSwap.departuresUnverified
+	if opts.NoPreflight && !opts.DryRun {
+		verificationErr = fmt.Errorf("%w (preflight disabled)", errIncompleteSoundCloudList)
+	} else if !opts.DryRun && !canCheckSoundCloudDepartures(source, opts) {
+		verificationErr = fmt.Errorf("%w (SoundCloud membership evidence is unavailable for this source type)", errIncompleteSoundCloudList)
+	}
+	var warning string
+	if verificationErr != nil {
+		warning = fmt.Sprintf("%v; no removals offered", verificationErr)
+	}
+	if !opts.DryRun {
+		if err := verifySoundCloudAnonymousDownloads(source, stagePath); err != nil {
+			stateSwap.CanRemoveDeparted = false
+			warning = fmt.Sprintf("%v; no removals are offered", err)
+		}
+	}
+	if warning != "" {
+		_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelWarn, Event: output.EventSourcePreflight,
+			SourceID: source.ID, Message: fmt.Sprintf("[%s] %s", source.ID, warning)})
+	}
+	run := func(execSource config.Source) sourceRunOutcome {
+		return s.runGenericAdapter(ctx, cfg, source, adapter, execSource, sourcePreflight, soundCloudStateSwap{}, downloadOrder, opts)
+	}
+	var outcome sourceRunOutcome
+	if opts.DryRun || (sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0) {
+		outcome = run(sourceForExec)
+	} else {
+		target, err := config.ResolveTargetDir(source.TargetDir)
+		if err != nil {
+			return s.failSongSync(cfg, source, err)
+		}
+		stage, err := makeManagedSoundCloudStage(stagePath)
+		if err != nil {
+			return s.failSongSync(cfg, source, err)
+		}
+		stageChecked := false
+		defer func() {
+			if stageChecked {
+				return
+			}
+			if err := cleanupSoundCloudStage(stage, nil); err != nil {
+				_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelWarn, Event: output.EventSourceFailed,
+					SourceID: source.ID, Message: fmt.Sprintf("[%s] %v", source.ID, err)})
+			}
+		}()
+		sourceForExec.TargetDir = stage
+		sourceForExec.SoundCloudStaging = true
+		if stateSwap.TempSyncPath == "" {
+			stateSwap.OriginalSyncPath, err = config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
+			if err != nil {
+				return s.failSongSync(cfg, source, err)
+			}
+			stateSwap.TempSyncPath, err = writeFilteredSyncStateFile(stateSwap.OriginalSyncPath, soundCloudSyncState{}, nil)
+			if err != nil {
+				return s.failSongSync(cfg, source, err)
+			}
+		}
+		if stateSwap.TempArchivePath == "" {
+			stateSwap.OriginalArchivePath, err = resolveSoundCloudArchivePath(source, cfg.Defaults)
+			if err != nil {
+				return s.failSongSync(cfg, source, err)
+			}
+			stateSwap.TempArchivePath, err = writeFilteredArchiveFile(stateSwap.OriginalArchivePath, nil)
+			if err != nil {
+				return s.failSongSync(cfg, source, err)
+			}
+		}
+		sourceForExec.StateFile = stateSwap.TempSyncPath
+		sourceForExec.DownloadArchivePath = stateSwap.TempArchivePath
+		emitter := &soundCloudStagingEmitter{EventEmitter: s.Emitter}
+		s.Emitter = emitter
+		outcome = run(sourceForExec)
+		s.Emitter = emitter.EventEmitter
+		if outcome.Succeeded == 0 || ctx.Err() != nil {
+			return outcome
+		}
+		recorded, publishErr := s.publishSoundCloudDownloads(source.ID, stage, target, stateSwap)
+		stageChecked = true
+		if err := errors.Join(publishErr, cleanupSoundCloudStage(stage, recorded)); err != nil {
+			return s.failSongSync(cfg, source, err)
+		}
+		if emitter.finished != nil {
+			_ = s.Emitter.Emit(*emitter.finished)
+		}
+	}
+	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && ctx.Err() == nil {
+		if err := s.removeDepartedSoundCloud(ctx, source, stateSwap, opts, &outcome); err != nil {
+			outcome.Succeeded--
+			outcome.Failed++
+			outcome.Stop = !cfg.Defaults.ContinueOnError
+			s.reportRemovalError(source.ID, err)
+		}
+	}
+	return outcome
+}
+
+func (s *Syncer) failSongSync(cfg config.Config, source config.Source, err error) sourceRunOutcome {
+	_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed,
+		SourceID: source.ID, Message: fmt.Sprintf("[%s] %v", source.ID, err)})
+	return sourceRunOutcome{Attempted: 1, Failed: 1, Stop: !cfg.Defaults.ContinueOnError}
 }
 
 func (s *Syncer) runGenericAdapter(

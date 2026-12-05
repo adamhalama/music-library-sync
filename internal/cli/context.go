@@ -31,7 +31,8 @@ type GlobalOptions struct {
 }
 
 type AppContext struct {
-	Build BuildInfo
-	IO    IOStreams
-	Opts  GlobalOptions
+	Build                    BuildInfo
+	IO                       IOStreams
+	Opts                     GlobalOptions
+	tuiSongPromptUnavailable bool
 }

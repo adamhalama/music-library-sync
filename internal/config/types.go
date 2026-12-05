@@ -31,6 +31,7 @@ type Source struct {
 	StateFile           string                `yaml:"state_file,omitempty"`
 	SelectedPlaylistIDs []int                 `yaml:"-"`
 	DisableSyncMode     bool                  `yaml:"-"`
+	SoundCloudStaging   bool                  `yaml:"-"`
 	AppendOnlyStaging   bool                  `yaml:"-"`
 	DownloadArchivePath string                `yaml:"-"`
 	DeezerARL           string                `yaml:"-"`
