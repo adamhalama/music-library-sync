@@ -28,6 +28,7 @@ func buildSyncShellState(m tuiRootModel, layout tuiShellLayout) tuiShellState {
 		Banner:           syncModel.shellBanner(),
 		AllowBack:        m.canReturnToMenuOnEsc(),
 		DebugMessageType: m.lastMsgTypeIfEnabled(),
+		Modal:            syncModel.longTrackList.modal(syncModel.result),
 	}
 	if syncModel.interactionPrompt != nil {
 		state.Modal = syncModel.interactionPromptModal()
@@ -483,7 +484,7 @@ func (m tuiSyncModel) standardSelectionLines() []string {
 }
 
 func (m tuiSyncModel) standardRunLines(layout tuiShellLayout) []string {
-	lines := []string{m.standardCurrentSourceHeadline()}
+	lines := append([]string{m.standardCurrentSourceHeadline()}, tuiLongTrackRunLines(m.result)...)
 	if progressLines := m.progressLines(); len(progressLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, progressLines...)
@@ -696,7 +697,8 @@ func (m tuiSyncModel) interactiveSyncBody(layout tuiShellLayout) string {
 	if width < 36 {
 		width = shellMainSectionWidth(layout, newTUIShellTheme())
 	}
-	selectionSection := renderPlanSection("Selection", m.interactiveSelectionSummaryLines(state, displayState, layout), width)
+	selectionLines := append(tuiLongTrackRunLines(m.result), m.interactiveSelectionSummaryLines(state, displayState, layout)...)
+	selectionSection := renderPlanSection("Selection", selectionLines, width)
 	tracksSection := renderPlanSection("Tracks", m.interactiveTrackLines(state, displayState, layout), width)
 	activitySection := renderPlanSection("Activity", m.interactiveActivityLines(state, displayState, layout), width)
 	sections := []string{selectionSection, tracksSection, activitySection}
@@ -1315,6 +1317,7 @@ func (m tuiSyncModel) bodyView(includeSources bool) string {
 			lines = append(lines, fmt.Sprintf("Run finished: attempted=%d succeeded=%d failed=%d skipped=%d", m.result.Attempted, m.result.Succeeded, m.result.Failed, m.result.Skipped))
 		}
 	}
+	lines = append(lines, tuiLongTrackRunLines(m.result)...)
 	if len(m.events) > 0 {
 		lines = append(lines, "", "Activity:")
 		start := 0

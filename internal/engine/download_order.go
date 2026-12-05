@@ -61,7 +61,7 @@ func SupportsPlanWindow(source config.Source) bool {
 }
 
 func SupportsPlan(source config.Source) bool {
-	return source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl" ||
+	return source.Type == config.SourceTypeSoundCloud && (source.Adapter.Kind == "scdl" || source.Adapter.Kind == "scdl-freedl") ||
 		source.Type == config.SourceTypeSpotify && source.Adapter.Kind == "deemix"
 }
 

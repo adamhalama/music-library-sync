@@ -123,6 +123,7 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	staged.Sync.DownloadOrder = ""
 	noBreak := false
 	staged.Sync.BreakOnExisting = &noBreak
+	appended := 0
 	for _, track := range tracks {
 		if strings.TrimSpace(track.URL) == "" || track.URL == "NA" {
 			return fail(fmt.Errorf("track %s has no resolved URL; refusing an unsafe playlist download", track.ID))
@@ -145,6 +146,9 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		if err != nil {
 			return fail(err)
 		}
+		if len(stagedState.ByID) == 0 && outcome.DurationFiltered {
+			continue
+		}
 		if len(stagedState.ByID) != 1 {
 			return fail(fmt.Errorf("expected one downloaded state entry for %s", track.ID))
 		}
@@ -155,8 +159,9 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		if err := publishAppendOnlySoundCloudTrack(stageTarget, target, statePath, archivePath, entry); err != nil {
 			return fail(err)
 		}
+		appended++
 	}
-	_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelInfo, Event: output.EventSourceFinished, SourceID: source.ID, Message: fmt.Sprintf("[%s] appended %d new track(s) (download_order=%s)", source.ID, len(tracks), order)})
+	_ = s.Emitter.Emit(output.Event{Timestamp: s.Now(), Level: output.LevelInfo, Event: output.EventSourceFinished, SourceID: source.ID, Message: fmt.Sprintf("[%s] appended %d new track(s) (download_order=%s)", source.ID, appended, order)})
 	return sourceRunOutcome{Attempted: 1, Succeeded: 1}
 }
 

@@ -106,6 +106,10 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 			m = m.cancelActiveRun()
 			return m, m.waitRunMsgCmd()
 		}
+		if !m.timeoutInputActive && !m.planLimitInputActive && m.interactionPrompt == nil && m.planPrompt == nil &&
+			m.longTrackList.handleKey(typed.String(), len(m.result.SkippedLongTracks)) {
+			return m, nil
+		}
 		if !m.isInteractiveSyncWorkflow() && typed.String() == "p" && !m.timeoutInputActive && !m.planLimitInputActive && m.interactionPrompt == nil {
 			m.toggleStandardActivity(m.currentShellLayout())
 			return m, nil
@@ -514,6 +518,8 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 			m.cancelRequested = false
 			m.done = false
 			m.runErr = nil
+			m.result = engine.SyncResult{}
+			m.longTrackList = tuiLongTrackList{}
 			m.validationErr = ""
 			m.events = []string{}
 			m.lastFailure = nil
@@ -539,6 +545,9 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 			return m, tea.Batch(start, m.waitRunMsgCmd())
 		}
 	case tuiSyncEventMsg:
+		if track, ok := typed.Event.Details["track"].(engine.SoundCloudLongTrack); typed.Event.Event == output.EventSoundCloudLongTrack && ok {
+			m.result.SkippedLongTracks = append(m.result.SkippedLongTracks, track)
+		}
 		if m.progress == nil {
 			m.progress = output.NewStructuredProgressTracker(nil)
 		}
@@ -1141,6 +1150,9 @@ func tuiSyncHistoryLine(event output.Event) (string, bool) {
 			return fmt.Sprintf("[%s] preflight ready (planned=%d)", event.SourceID, planned), true
 		}
 		return fmt.Sprintf("[%s] preflight ready", event.SourceID), true
+	case output.EventSyncFinished:
+		line, _, _ := strings.Cut(event.Message, "\n")
+		return line, line != ""
 	case output.EventSourceStarted:
 		if strings.TrimSpace(event.SourceID) == "" {
 			return "", false

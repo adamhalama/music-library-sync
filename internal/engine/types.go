@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"io"
 	"time"
 
@@ -66,6 +67,7 @@ type PlanSelectionResult struct {
 
 type PlanApplyOptions struct {
 	DryRun bool
+	ctx    context.Context
 }
 
 type SyncResult struct {
@@ -76,6 +78,7 @@ type SyncResult struct {
 	Skipped            int
 	DependencyFailures int
 	Interrupted        bool
+	SkippedLongTracks  []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
 }
 
 type SoundCloudMode string
@@ -93,6 +96,7 @@ type SoundCloudPreflight struct {
 	FirstExistingIndex   int
 	PlannedDownloadCount int
 	Mode                 SoundCloudMode
+	SkippedLongTracks    []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
 }
 
 type TrackStatusMode string

@@ -69,7 +69,9 @@ type tuiFreeDLModel struct {
 	plan               *freedl.CapturePlan
 	promoPlan          *freedl.PromotionPlan
 	result             *freedl.PromotionResult
-	captureResult      *engine.SyncResult
+	captureResult      engine.SyncResult
+	captureEvents      <-chan tea.Msg
+	longTrackList      tuiLongTrackList
 	err                error
 	cancel             context.CancelFunc
 	limitInput         string
@@ -206,14 +208,20 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 		m.rowCursor = 0
 	case tuiFreeDLPlanEventMsg:
 		return m.updatePlanEvent(typed)
+	case tuiSyncEventMsg:
+		if track, ok := typed.Event.Details["track"].(engine.SoundCloudLongTrack); ok {
+			m.captureResult.SkippedLongTracks = append(m.captureResult.SkippedLongTracks, track)
+		}
+		return m, waitFreeDLCaptureEvent(m.captureEvents)
 	case tuiFreeDLCaptureMsg:
 		m.cancel = nil
+		m.captureResult = typed.Result
+		m.captureEvents = nil
 		if typed.Err != nil {
 			m.err = typed.Err
 			m.phase = tuiFreeDLPhaseFailed
 			return m, nil
 		}
-		m.captureResult = &typed.Result
 		m.phase = tuiFreeDLPhasePromote
 		return m, m.buildPromotionPlanCmd()
 	case tuiFreeDLPromotionPlanMsg:
@@ -238,6 +246,10 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 func (m tuiFreeDLModel) updateKey(msg tea.KeyMsg) (tuiFreeDLModel, tea.Cmd) {
 	if m.phase == tuiFreeDLPhaseConfig {
 		return m.updateConfigKey(msg)
+	}
+	if !m.limitEditing && m.phase != tuiFreeDLPhaseConfirm &&
+		m.longTrackList.handleKey(msg.String(), len(m.captureResult.SkippedLongTracks)) {
+		return m, nil
 	}
 	if m.limitEditing {
 		switch msg.String() {
@@ -512,10 +524,38 @@ func (m tuiFreeDLModel) startCapture() (tuiFreeDLModel, tea.Cmd) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.phase = tuiFreeDLPhaseCapturing
-	return m, func() tea.Msg {
-		result, err := runFreeDLCapture(ctx, m.app, m.mainConfig, *m.plan, selected)
-		return tuiFreeDLCaptureMsg{Result: result, Err: err}
+	m.captureResult = engine.SyncResult{}
+	m.longTrackList = tuiLongTrackList{}
+	events := make(chan tea.Msg, 16)
+	m.captureEvents = events
+	run := func() tea.Msg {
+		result, err := runFreeDLCapture(ctx, m.app, m.mainConfig, *m.plan, selected, freeDLCaptureEmitter{ctx, events})
+		events <- tuiFreeDLCaptureMsg{Result: result, Err: err}
+		return nil
 	}
+	return m, tea.Batch(run, waitFreeDLCaptureEvent(events))
+}
+
+func waitFreeDLCaptureEvent(events <-chan tea.Msg) tea.Cmd {
+	if events == nil {
+		return nil
+	}
+	return func() tea.Msg { return <-events }
+}
+
+type freeDLCaptureEmitter struct {
+	ctx    context.Context
+	events chan<- tea.Msg
+}
+
+func (e freeDLCaptureEmitter) Emit(event output.Event) error {
+	if event.Event == output.EventSoundCloudLongTrack {
+		select {
+		case e.events <- tuiSyncEventMsg{Event: event}:
+		case <-e.ctx.Done():
+		}
+	}
+	return nil
 }
 
 func (m tuiFreeDLModel) buildPromotionPlanCmd() tea.Cmd {
@@ -549,7 +589,7 @@ func (m tuiFreeDLModel) View() string {
 }
 
 func (m tuiFreeDLModel) allowBack() bool {
-	return !m.limitEditing && m.phase != tuiFreeDLPhasePlanning && m.phase != tuiFreeDLPhaseCapturing && m.phase != tuiFreeDLPhaseApplying && m.phase != tuiFreeDLPhaseConfirm && m.phase != tuiFreeDLPhaseConfig
+	return !m.limitEditing && !m.longTrackList.open && m.phase != tuiFreeDLPhasePlanning && m.phase != tuiFreeDLPhaseCapturing && m.phase != tuiFreeDLPhaseApplying && m.phase != tuiFreeDLPhaseConfirm && m.phase != tuiFreeDLPhaseConfig
 }
 
 func (m tuiFreeDLModel) jobPlanLimit() int {
@@ -571,7 +611,7 @@ func freeDLDownloadOrder(value string) engine.DownloadOrder {
 	}
 }
 
-func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, plan freedl.CapturePlan, selected map[string]struct{}) (engine.SyncResult, error) {
+func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, plan freedl.CapturePlan, selected map[string]struct{}, emitter output.EventEmitter) (engine.SyncResult, error) {
 	downloadsDir := filepath.Join(plan.BufferRoot, "downloads")
 	if err := osMkdirAll(downloadsDir, 0o755); err != nil {
 		return engine.SyncResult{}, err
@@ -593,7 +633,6 @@ func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, 
 			LocalIndexCache: boolPtr(false),
 		},
 	}}
-	emitter := output.NewHumanEmitter(io.Discard, io.Discard, true, false)
 	useCase := workflows.SyncUseCase{
 		Registry: map[string]engine.Adapter{
 			"deemix":      deemix.New(),

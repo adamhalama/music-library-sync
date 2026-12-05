@@ -29,6 +29,7 @@ func buildFreeDLShellState(m tuiRootModel, layout tuiShellLayout) tuiShellState 
 		Banner:           model.shellBanner(),
 		AllowBack:        m.canReturnToMenuOnEsc(),
 		DebugMessageType: m.lastMsgTypeIfEnabled(),
+		Modal:            model.longTrackList.modal(model.captureResult),
 	}
 	if model.phase == tuiFreeDLPhaseConfirm {
 		state.Modal = &tuiModalState{
@@ -175,13 +176,14 @@ func (m tuiFreeDLModel) shellBody(layout tuiShellLayout) string {
 			renderPlanSection("Tracks", m.planRowLines(width), width),
 		}, "\n")
 	case tuiFreeDLPhaseCapturing:
-		return renderPlanSection("Capturing", []string{
+		lines := []string{
 			fmt.Sprintf("Downloading selected Free DL tracks into %s", shortPath(m.plan.BufferRoot)),
 			"Library files are not touched during capture.",
-		}, width)
+		}
+		return renderPlanSection("Capturing", append(lines, tuiLongTrackRunLines(m.captureResult)...), width)
 	case tuiFreeDLPhasePromote:
 		return strings.Join([]string{
-			renderPlanSection("Promotion Plan", m.promotionSummaryLines(), width),
+			renderPlanSection("Promotion Plan", append(tuiLongTrackRunLines(m.captureResult), m.promotionSummaryLines()...), width),
 			renderPlanSection("Upgrades", m.promotionRowLines(width), width),
 		}, "\n")
 	case tuiFreeDLPhaseApplying:
@@ -192,13 +194,13 @@ func (m tuiFreeDLModel) shellBody(layout tuiShellLayout) string {
 	case tuiFreeDLPhaseConfig:
 		return m.configBody(layout, width)
 	case tuiFreeDLPhaseDone:
-		return renderPlanSection("Done", m.doneLines(), width)
+		return renderPlanSection("Done", append(m.doneLines(), tuiLongTrackRunLines(m.captureResult)...), width)
 	case tuiFreeDLPhaseFailed:
 		lines := []string{"SoundCloud Free DL workflow failed."}
 		if m.err != nil {
 			lines = append(lines, tuiSplitDetailLines(m.err.Error())...)
 		}
-		return renderPlanSection("Failed", lines, width)
+		return renderPlanSection("Failed", append(lines, tuiLongTrackRunLines(m.captureResult)...), width)
 	default:
 		return renderPlanSection("SoundCloud Free DL", []string{"Unknown phase."}, width)
 	}
