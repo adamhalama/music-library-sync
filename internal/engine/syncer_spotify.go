@@ -192,6 +192,7 @@ func (s *Syncer) runSpotifyDeemix(
 	var sourceFailureMessage string
 	var sourceFailureDetails map[string]any
 	skippedUnavailable := 0
+	skippedClash := 0
 	var stage downloadStage
 	defer func() {
 		if stage.dir != "" {
@@ -380,15 +381,46 @@ func (s *Syncer) runSpotifyDeemix(
 			sourceFailureMessage = fmt.Sprintf("[%s] read staged deemix downloads: %v", source.ID, err)
 			break
 		}
-		published := s.publishDownloadFiles(source.ID, stage, files)
 		localPath := ""
+		mediaCount, mediaClashes := 0, 0
+		display := trackLabel
+		if display == "" {
+			display = trackID
+		}
 		for _, rel := range files {
-			if published[rel] != "" && isMediaExt(strings.ToLower(filepath.Ext(rel))) {
+			media := isMediaExt(strings.ToLower(filepath.Ext(rel)))
+			if media {
+				mediaCount++
+			}
+			_, err := stage.publish(rel, rel)
+			if media && errors.Is(err, os.ErrExist) {
+				mediaClashes++
+				name := display
+				if name == "" {
+					name = rel
+				}
+				s.stageWarning(source.ID, fmt.Errorf("deemix %s: destination already exists: %q", name, filepath.Join(stage.target, rel)))
+				continue
+			}
+			if err != nil {
+				s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
+				continue
+			}
+			if media && localPath == "" {
 				localPath = filepath.ToSlash(rel)
-				break
 			}
 		}
 		if localPath == "" {
+			if mediaClashes > 0 && mediaClashes == mediaCount {
+				if trackID != "" {
+					skippedClash++
+					if flow.Parser != nil {
+						flow.Parser.OnStdoutLine(fmt.Sprintf("[%s] [skip] %s (%s) (destination-exists)", source.ID, trackID, display))
+						s.flushFlowParser(&flow, source)
+					}
+				}
+				continue
+			}
 			sourceFailed = true
 			sourceFailureMessage = fmt.Sprintf("[%s] deemix did not publish a media file", source.ID)
 			break
@@ -460,6 +492,7 @@ func (s *Syncer) runSpotifyDeemix(
 		Details: map[string]any{
 			"planned_download_count": len(plannedTrackIDs),
 			"skipped_unavailable":    skippedUnavailable,
+			"skipped_clash":          skippedClash,
 			"backfilled_state_count": backfilledCount,
 		},
 	})

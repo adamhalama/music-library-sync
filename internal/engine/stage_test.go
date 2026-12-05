@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,19 +77,23 @@ func stageTestCanonical(t *testing.T, path string) string {
 
 func TestDeemixDownloadStaging(t *testing.T) {
 	const trackID = "9abc234def"
+	const nextTrackID = "8abc234def"
 	for _, test := range []struct {
 		name     string
 		result   ExecResult
 		clash    bool
 		cancel   bool
 		wholeURL bool
+		noMedia  bool
 	}{
 		{name: "complete"},
 		{name: "failure", result: ExecResult{ExitCode: 1}},
 		{name: "reported failure", result: ExecResult{StdoutTail: "Enter your ARL:"}},
 		{name: "interrupt", cancel: true},
-		{name: "clash", clash: true},
+		{name: "clash continues playlist", clash: true},
 		{name: "whole URL fallback", wholeURL: true},
+		{name: "whole URL fallback with clash", wholeURL: true, clash: true},
+		{name: "no media", noMedia: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -101,17 +106,24 @@ func TestDeemixDownloadStaging(t *testing.T) {
 				URL: spotifyTrackURL(trackID), StateFile: "sample.sync.spotify",
 				DeemixRuntimeDir: runtimeDir, Adapter: config.AdapterSpec{Kind: "deemix"},
 			}
-			if test.wholeURL {
+			if test.wholeURL || test.clash {
 				source.URL = "https://open.spotify.com/playlist/playlistID"
 				original := enumerateSpotifyViaPageFn
 				t.Cleanup(func() { enumerateSpotifyViaPageFn = original })
 				enumerateSpotifyViaPageFn = func(context.Context, string) ([]spotifyRemoteTrack, error) {
-					return nil, errors.New("page unavailable")
+					if test.wholeURL {
+						return nil, errors.New("page unavailable")
+					}
+					return []spotifyRemoteTrack{
+						{ID: trackID, Title: "First track"},
+						{ID: nextTrackID, Title: "Next track"},
+					}, nil
 				}
 			}
 			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
 			rel := filepath.Join("Artist", "Album", "track.flac")
 			final := filepath.Join(target, rel)
+			nextRel := filepath.Join("Artist", "Album", "next.flac")
 			if test.clash {
 				stageTestWrite(t, final, "existing audio")
 			}
@@ -121,7 +133,13 @@ func TestDeemixDownloadStaging(t *testing.T) {
 				if spec.Dir != runtimeDir || !strings.HasPrefix(spec.Args[2], filepath.Join(stageTestCanonical(t, target), ".udl-stage-sample-")) {
 					t.Fatalf("incorrect runtime and staging paths: %+v", spec)
 				}
-				stageTestWrite(t, filepath.Join(spec.Args[2], rel), "download bytes")
+				if spec.Args[0] == spotifyTrackURL(nextTrackID) {
+					stageTestWrite(t, filepath.Join(spec.Args[2], nextRel), "next track bytes")
+					return ExecResult{}
+				}
+				if !test.noMedia {
+					stageTestWrite(t, filepath.Join(spec.Args[2], rel), "download bytes")
+				}
 				stageTestWrite(t, filepath.Join(spec.Args[2], "Artist", "Album", "track.lrc"), "lyrics")
 				stageTestWrite(t, filepath.Join(spec.Args[2], "Artist", "Album", "track.flac.part"), "temporary")
 				if !test.clash {
@@ -141,9 +159,34 @@ func TestDeemixDownloadStaging(t *testing.T) {
 
 			switch {
 			case test.clash:
-				if result.Failed != 1 || err != nil || stageTestRead(t, final) != "existing audio" || !stageTestEvent(events.events, output.LevelWarn, filepath.Base(final)) {
+				if result.Succeeded != 1 || result.Failed != 0 || err != nil || stageTestRead(t, final) != "existing audio" {
 					t.Fatalf("unexpected clash result: %+v, %v, %+v", result, err, events.events)
 				}
+				if test.wholeURL {
+					stageTestAbsent(t, statePath)
+					break
+				}
+				if !stageTestEvent(events.events, output.LevelWarn, fmt.Sprintf("First track: destination already exists: %q", stageTestCanonical(t, final))) {
+					t.Fatal("clash warning did not identify the track and destination")
+				}
+				if stageTestRead(t, filepath.Join(target, nextRel)) != "next track bytes" {
+					t.Fatal("second track was not published")
+				}
+				state, err := parseSpotifySyncState(statePath)
+				_, firstRecorded := state.KnownIDs[trackID]
+				if err != nil || firstRecorded || state.Entries[nextTrackID].LocalPath != filepath.ToSlash(nextRel) {
+					t.Fatalf("expected state for the second track only: %+v, %v", state, err)
+				}
+				if !slices.ContainsFunc(events.events, func(event output.Event) bool {
+					return event.Event == output.EventSourceFinished && event.Details["skipped_clash"] == 1
+				}) {
+					t.Fatal("expected one skipped clash in the source summary")
+				}
+			case test.noMedia:
+				if result.Failed != 1 || err != nil || !stageTestEvent(events.events, output.LevelError, "deemix did not publish a media file") {
+					t.Fatalf("expected failure without media: %+v, %v", result, err)
+				}
+				stageTestAbsent(t, final)
 				stageTestAbsent(t, statePath)
 			case test.cancel:
 				if !errors.Is(err, ErrInterrupted) || !result.Interrupted {
