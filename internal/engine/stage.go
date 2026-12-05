@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -54,17 +55,20 @@ func openDownloadStage(target, sourceID string) (downloadStage, error) {
 	return downloadStage{dir: dir, target: target}, nil
 }
 
-func (s *Syncer) cleanupDownloadStage(sourceID string, stage downloadStage) {
-	if err := s.discardDownloadStage(sourceID, stage.dir); err != nil {
+func (s *Syncer) cleanupDownloadStage(sourceID string, stage downloadStage, rootControlFiles ...string) {
+	if err := s.discardDownloadStage(sourceID, stage.dir, rootControlFiles...); err != nil {
 		s.stageWarning(sourceID, fmt.Errorf("remove staging directory %s: %w", stage.dir, err))
 	}
 }
 
-func (s *Syncer) discardDownloadStage(sourceID, dir string) error {
+func (s *Syncer) discardDownloadStage(sourceID, dir string, rootControlFiles ...string) error {
 	// Published files have already been unlinked from the stage.
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if filepath.Dir(path) == dir && slices.Contains(rootControlFiles, d.Name()) {
+			return nil
 		}
 		if d.Type().IsRegular() {
 			s.stageWarning(sourceID, fmt.Errorf("discarding staged file %q", path))
@@ -120,7 +124,12 @@ func (s *Syncer) recoverDownloadStages(defaults config.Defaults, source config.S
 			s.stageWarning(source.ID, fmt.Errorf("leftover staging directory %s contains %d file(s)", path, count))
 			continue
 		}
-		if source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly {
+		var rootControlFiles []string
+		switch {
+		case source.Adapter.Kind == "scdl" && source.Sync.AppendOnly:
+			rootControlFiles = []string{appendOnlyStageSyncFile, appendOnlyStageArchiveFile}
+		case source.Adapter.Kind == "scdl":
+			rootControlFiles = []string{SCDLCompletedFile, scdlArchiveBaselineFile}
 			stage := downloadStage{dir: path, target: target}
 			if err := recoverSCDLDownloadStage(stage, source, defaults); err != nil {
 				recoveryErr := fmt.Errorf("recover state for leftover stage %s: %w", path, err)
@@ -131,7 +140,7 @@ func (s *Syncer) recoverDownloadStages(defaults config.Defaults, source config.S
 			}
 		}
 		s.stageWarning(source.ID, fmt.Errorf("removing leftover staging directory %s containing %d file(s)", path, count))
-		if err := s.discardDownloadStage(source.ID, path); err != nil {
+		if err := s.discardDownloadStage(source.ID, path, rootControlFiles...); err != nil {
 			return err
 		}
 	}
