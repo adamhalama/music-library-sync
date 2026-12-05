@@ -217,8 +217,11 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 		m.cancel = nil
 		m.captureResult = typed.Result
 		m.captureEvents = nil
-		if typed.Err != nil {
-			m.err = typed.Err
+		m.err = typed.Err
+		if m.err == nil && typed.Result.Failed > 0 {
+			m.err = fmt.Errorf("Free DL capture failed for %d source(s)", typed.Result.Failed)
+		}
+		if m.err != nil {
 			m.phase = tuiFreeDLPhaseFailed
 			return m, nil
 		}
@@ -652,7 +655,9 @@ func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, 
 		TrackStatus: engine.TrackStatusNone,
 	}, interaction)
 	if err == nil {
-		_ = freedl.WriteJSON(filepath.Join(plan.LogDir, "capture-result.json"), result)
+		captureSummary := result
+		captureSummary.SkippedLongTracks = nil
+		_ = freedl.WriteJSON(filepath.Join(plan.LogDir, "capture-result.json"), captureSummary)
 	}
 	return result, err
 }

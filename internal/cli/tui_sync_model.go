@@ -547,6 +547,9 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 	case tuiSyncEventMsg:
 		if track, ok := typed.Event.Details["track"].(engine.SoundCloudLongTrack); typed.Event.Event == output.EventSoundCloudLongTrack && ok {
 			m.result.SkippedLongTracks = append(m.result.SkippedLongTracks, track)
+			if m.interactiveTracker != nil {
+				m.interactiveTracker.MarkSkippedByRemoteID(typed.Event.SourceID, track.ID)
+			}
 		}
 		if m.progress == nil {
 			m.progress = output.NewStructuredProgressTracker(nil)

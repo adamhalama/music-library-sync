@@ -83,6 +83,31 @@ func (t *tuiSyncRunTracker) ConfirmSelection(state *tuiInteractiveSelectionState
 	source.rows, source.rowIndexBySlot = buildTrackedRowsForSelection(state.rows, state.manifest, state.isSelected)
 }
 
+func (t *tuiSyncRunTracker) MarkSkippedByRemoteID(sourceID, remoteID string) {
+	source := t.ensureSource(sourceID)
+	if source == nil {
+		return
+	}
+	old := source.rowIndexBySlot
+	source.rowIndexBySlot = make(map[int]int, len(old))
+	next := 1
+	for slot := 1; slot <= len(old); slot++ {
+		i, ok := old[slot]
+		if !ok {
+			continue
+		}
+		row := &source.rows[i]
+		if row.RemoteID == remoteID {
+			observeTrackedRowEvent(row, output.Event{Event: output.EventTrackSkip})
+			row.ExecutionSlot = 0
+			continue
+		}
+		row.ExecutionSlot = next
+		source.rowIndexBySlot[next] = i
+		next++
+	}
+}
+
 func (t *tuiSyncRunTracker) SetSourceLifecycle(sourceID string, lifecycle tuiInteractiveSourceLifecycle) {
 	source := t.ensureSource(sourceID)
 	if source == nil {

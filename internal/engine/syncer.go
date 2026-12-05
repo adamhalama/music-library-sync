@@ -653,7 +653,12 @@ func (s *Syncer) runGenericAdapter(
 	opts SyncOptions,
 ) sourceRunOutcome {
 	outcome := sourceRunOutcome{}
-	if sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && (!opts.DryRun || opts.Plan || len(sourcePreflight.SkippedLongTracks) > 0) {
+	// A full scdl sync still reconciles remote removals when yt-dlp filters
+	// out every new track.
+	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
+		source.Adapter.Kind == "scdl" && !opts.Plan && source.Sync.DownloadOrder == "" && len(sourceForExec.SelectedPlaylistIDs) == 0
+	if sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && !reconcileAfterSkips &&
+		(!opts.DryRun || opts.Plan || len(sourcePreflight.SkippedLongTracks) > 0) {
 		outcome.Attempted++
 		outcome.Succeeded++
 		if err := cleanupTempStateFiles(stateSwap); err != nil {

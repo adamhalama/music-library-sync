@@ -202,10 +202,7 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 		}
 	}
 
-	plan.PlannedTracks = orderPlannedSoundCloudTracks(tracks, plannedIDs)
-	if source.Adapter.Kind != "scdl" || source.Sync.AppendOnly || source.Sync.DownloadOrder != "" {
-		plan.PlannedTracks = OrderSoundCloudTracks(source, plan.PlannedTracks, plan.DownloadOrder)
-	}
+	plan.PlannedTracks = OrderSoundCloudTracks(source, orderPlannedSoundCloudTracks(tracks, plannedIDs), plan.DownloadOrder)
 	plan.PlannedTracks, preflight.SkippedLongTracks = filterLongSoundCloudTracks(ctx, plan.PlannedTracks, planStage.ArchiveGapID)
 	if ctx.Err() != nil {
 		return plan, ErrInterrupted
@@ -222,11 +219,8 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 	if source.Sync.AppendOnly {
 		return plan, nil
 	}
-	// Limit scdl to the eligible positions. Isolate sync state as for any
-	// partial playlist run so excluded entries cannot cause file deletions.
-	partialSelection := source.Adapter.Kind == "scdl" &&
-		(source.Sync.DownloadOrder != "" || len(preflight.SkippedLongTracks) > 0)
-	if partialSelection {
+	orderedSelection := source.Sync.DownloadOrder != "" && source.Adapter.Kind == "scdl"
+	if orderedSelection {
 		indexByID := map[string]int{}
 		for i, track := range tracks {
 			indexByID[track.ID] = i + 1
@@ -235,7 +229,7 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			plan.Source.SelectedPlaylistIDs = append(plan.Source.SelectedPlaylistIDs, indexByID[track.ID])
 		}
 	}
-	if opts.DryRun || (preflight.PlannedDownloadCount == 0 && len(preflight.SkippedLongTracks) > 0) {
+	if opts.DryRun || (orderedSelection && preflight.PlannedDownloadCount == 0 && len(preflight.SkippedLongTracks) > 0) {
 		return plan, nil
 	}
 
@@ -245,12 +239,17 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			plannedKnownGapIDs[id] = struct{}{}
 		}
 	}
-	if len(plannedKnownGapIDs) > 0 || partialSelection {
-		stateForAdapter := state
-		if partialSelection {
-			stateForAdapter = soundCloudSyncState{}
+	if len(plannedKnownGapIDs) > 0 || orderedSelection {
+		removeStateIDs := plannedKnownGapIDs
+		if orderedSelection {
+			// scdl --sync deletes entries it does not visit. As in interactive
+			// selection, a partial ordered run must start with an empty sync state.
+			removeStateIDs = map[string]struct{}{}
+			for id := range state.ByID {
+				removeStateIDs[id] = struct{}{}
+			}
 		}
-		tempStateFile, tempErr := writeFilteredSyncStateFile(stateFilePath, stateForAdapter, plannedKnownGapIDs)
+		tempStateFile, tempErr := writeFilteredSyncStateFile(stateFilePath, state, removeStateIDs)
 		if tempErr != nil {
 			return plan, fmt.Errorf("prepare temporary sync state file: %w", tempErr)
 		}
@@ -344,7 +343,8 @@ func isGracefulBreakOnExistingStop(
 	if preflight != nil &&
 		preflight.Mode == SoundCloudModeBreak &&
 		preflight.FirstExistingIndex > 0 &&
-		preflight.PlannedDownloadCount == 0 {
+		preflight.PlannedDownloadCount == 0 &&
+		len(preflight.SkippedLongTracks) == 0 {
 		return true
 	}
 

@@ -31,3 +31,42 @@ func TestTUISyncLongTrackListPersistsAfterRun(t *testing.T) {
 		t.Fatalf("missing skip details from run summary: %+v", modal)
 	}
 }
+
+func TestTUISyncLongTrackSkipUpdatesConfirmedExecution(t *testing.T) {
+	const sourceID = "source-a"
+	model := tuiSyncModel{interactiveTracker: newTUISyncRunTracker()}
+	model.interactiveTracker.ConfirmSelection(newTUIInteractiveSelectionState(tuiPlanSelectRequestMsg{
+		SourceID: sourceID,
+		Rows: []engine.PlanRow{
+			{Index: 1, RemoteID: "short", Status: engine.PlanRowMissingNew, Toggleable: true, SelectedByDefault: true},
+			{Index: 2, RemoteID: "long", Status: engine.PlanRowMissingNew, Toggleable: true, SelectedByDefault: true},
+		},
+		DownloadOrder: engine.DownloadOrderOldestFirst,
+	}))
+	model, _ = model.Update(tuiSyncEventMsg{Event: output.Event{
+		Event: output.EventSoundCloudLongTrack, SourceID: sourceID,
+		Details: map[string]any{"track": engine.SoundCloudLongTrack{ID: "long"}},
+	}})
+	rows := model.interactiveTracker.SourceSnapshot(sourceID).rows
+	if rows[1].RuntimeStatus != tuiTrackStatusSkipped || rows[1].ExecutionSlot != 0 || rows[0].ExecutionSlot != 1 {
+		t.Fatalf("unexpected rows after duration skip: %+v", rows)
+	}
+	model.interactiveTracker.ObserveEvent(output.Event{
+		Event: output.EventTrackDone, SourceID: sourceID, Details: map[string]any{"index": 1},
+	}, nil, "", false)
+	selected, downloaded, skipped, _, percent := model.interactiveTracker.AggregateCounts(true)
+	if selected != 2 || downloaded != 1 || skipped != 1 || percent != 100 {
+		t.Fatalf("unexpected completion: selected=%d downloaded=%d skipped=%d progress=%v", selected, downloaded, skipped, percent)
+	}
+}
+
+func TestTUIFreeDLFailedCaptureKeepsLongTrackList(t *testing.T) {
+	model := tuiFreeDLModel{phase: tuiFreeDLPhaseCapturing}
+	model, cmd := model.Update(tuiFreeDLCaptureMsg{Result: engine.SyncResult{
+		Failed:            1,
+		SkippedLongTracks: []engine.SoundCloudLongTrack{{ID: "long"}},
+	}})
+	if model.phase != tuiFreeDLPhaseFailed || model.err == nil || cmd != nil || len(model.captureResult.SkippedLongTracks) != 1 {
+		t.Fatalf("unexpected capture completion: phase=%s err=%v result=%+v", model.phase, model.err, model.captureResult)
+	}
+}

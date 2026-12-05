@@ -96,7 +96,11 @@ func TestSoundCloudLongTrackSkipRepeatsWithoutWrites(t *testing.T) {
 			for id := range lookupCalls {
 				lookedUp = append(lookedUp, id)
 			}
-			if !reflect.DeepEqual(lookedUp, []string{"123", "123"}) || len(runner.specs) != 0 {
+			wantCalls := 0
+			if tc.name == "standard" {
+				wantCalls = 2
+			}
+			if !reflect.DeepEqual(lookedUp, []string{"123", "123"}) || len(runner.specs) != wantCalls {
 				t.Fatalf("lookups %v, downloader calls %d", lookedUp, len(runner.specs))
 			}
 			for path, want := range originals {
@@ -115,6 +119,7 @@ func TestSoundCloudLongTrackSkipRepeatsWithoutWrites(t *testing.T) {
 
 func TestSoundCloudLongTrackFilterKeepsBoundaryAndUnknownDurations(t *testing.T) {
 	cfg := longTrackTestConfig(t, "scdl")
+	cfg.Sources[0].Sync.DownloadOrder = string(DownloadOrderNewestFirst)
 	tracks := []soundCloudRemoteTrack{
 		{ID: "201", Title: "NA", URL: "https://soundcloud.com/test/long"},
 		{ID: "202", URL: "https://soundcloud.com/test/boundary"},
