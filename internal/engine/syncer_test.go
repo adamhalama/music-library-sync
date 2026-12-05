@@ -2878,7 +2878,7 @@ func TestRunGenericAdapterBreakOnExistingEmitsStructuredStopDetails(t *testing.T
 	syncer := NewSyncer(map[string]Adapter{"fake": fakeAdapter{}}, runner, emitter)
 	syncer.Now = func() time.Time { return time.Date(2026, 3, 19, 12, 0, 0, 0, time.UTC) }
 
-	outcome := syncer.runGenericAdapter(context.Background(), cfg, source, fakeAdapter{}, source, nil, soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{})
+	outcome := syncer.runGenericAdapter(context.Background(), cfg, source, fakeAdapter{}, source, nil, nil, soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{})
 	if outcome.Failed != 0 || outcome.Succeeded != 1 {
 		t.Fatalf("expected graceful break-on-existing success, got %+v", outcome)
 	}

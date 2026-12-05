@@ -648,11 +648,12 @@ func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, 
 	}
 	interaction := freeDLCaptureInteraction{selected: selected, order: freeDLDownloadOrder(plan.Job.DownloadOrder)}
 	result, err := useCase.Run(ctx, runCfg, workflows.SyncRequest{
-		SourceIDs:   []string{plan.Job.ID},
-		Plan:        true,
-		PlanLimit:   plan.Job.PlanLimit,
-		AllowPrompt: false,
-		TrackStatus: engine.TrackStatusNone,
+		SourceIDs:     []string{plan.Job.ID},
+		Plan:          true,
+		FreeDLCapture: true,
+		PlanLimit:     plan.Job.PlanLimit,
+		AllowPrompt:   false,
+		TrackStatus:   engine.TrackStatusNone,
 	}, interaction)
 	if err == nil {
 		captureSummary := result

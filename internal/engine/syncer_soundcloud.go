@@ -29,6 +29,7 @@ type soundCloudFreeDownloadOutcome struct {
 	Succeeded         bool
 	DependencyFailure bool
 	Interrupted       bool
+	SkippedLongTracks []SoundCloudLongTrack
 }
 
 func (s *Syncer) runSoundCloudFreeDL(
@@ -54,6 +55,7 @@ func (s *Syncer) runSoundCloudFreeDL(
 		downloadOrder,
 		opts,
 	)
+	outcome.SkippedLongTracks = flowResult.SkippedLongTracks
 	if flowResult.Attempted {
 		outcome.Attempted++
 	}

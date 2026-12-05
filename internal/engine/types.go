@@ -43,6 +43,7 @@ type SyncOptions struct {
 	DryRun              bool
 	TimeoutOverride     time.Duration
 	Plan                bool
+	FreeDLCapture       bool
 	PlanLimit           int
 	PlanWindow          PlanWindow
 	PlanWindowBySource  map[string]PlanWindow

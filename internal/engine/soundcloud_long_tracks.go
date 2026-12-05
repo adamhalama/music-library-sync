@@ -9,6 +9,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine/progress"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 const SoundCloudMaxTrackSeconds = 1200
@@ -124,6 +128,9 @@ func soundCloudTrackDisplayTitle(track soundCloudRemoteTrack, lookupTitle string
 }
 
 func (track SoundCloudLongTrack) String() string {
+	if track.Duration == 0 {
+		return fmt.Sprintf("[%s] %s (over 20:00) %s", track.SourceID, track.Title, track.URL)
+	}
 	seconds := int(track.Duration)
 	displayDuration := fmt.Sprintf("%d:%02d", seconds/60, seconds%60)
 	if seconds >= 3600 {
@@ -143,13 +150,70 @@ func (result SyncResult) LongTrackSummaryLines() []string {
 	return lines
 }
 
+func (s *Syncer) emitSoundCloudLongTrack(track SoundCloudLongTrack, duringDownload bool) {
+	_ = s.Emitter.Emit(output.Event{
+		Timestamp: s.Now(), Level: output.LevelInfo, Event: output.EventSoundCloudLongTrack,
+		SourceID: track.SourceID, Message: "[skip] " + track.String(),
+		Details: map[string]any{"track": track, "during_download": duringDownload},
+	})
+}
+
+var soundCloudDurationFilter = fmt.Sprintf("duration<=?%d", SoundCloudMaxTrackSeconds)
+
+func soundCloudFilterRejection(line string) (title, filter string) {
+	title, detail, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "[download] "), " does not pass filter (")
+	if !ok {
+		return "", ""
+	}
+	filter, ok = strings.CutSuffix(detail, "), skipping ..")
+	if !ok {
+		return "", ""
+	}
+	return title, filter
+}
+
 func soundCloudDurationFilterMatched(output string) bool {
-	filter := fmt.Sprintf("duration<=?%d", SoundCloudMaxTrackSeconds)
 	for _, line := range strings.Split(output, "\n") {
-		_, detail, ok := strings.Cut(line, " does not pass filter (")
-		if ok && strings.HasSuffix(strings.TrimSpace(detail), "), skipping ..") && strings.Contains(detail, filter) {
+		_, filter := soundCloudFilterRejection(line)
+		if strings.Contains(filter, soundCloudDurationFilter) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Syncer) reportSoundCloudDurationRejections(source, sourceForExec config.Source, tracks []soundCloudRemoteTrack, rejections []progress.TrackEvent) []SoundCloudLongTrack {
+	var skipped []SoundCloudLongTrack
+	seen := idSet{}
+	for _, rejection := range rejections {
+		var track soundCloudRemoteTrack
+		if source.Sync.AppendOnly || (len(sourceForExec.SelectedPlaylistIDs) != 0 && len(tracks) == 1) {
+			track = tracks[0]
+		} else if len(sourceForExec.SelectedPlaylistIDs) != 0 && rejection.Index > 0 && rejection.Index <= len(tracks) {
+			track = tracks[rejection.Index-1]
+		} else {
+			for _, candidate := range tracks {
+				if strings.TrimSpace(candidate.Title) == rejection.TrackName {
+					track = candidate
+					break
+				}
+			}
+		}
+		rejection.TrackID = track.ID
+		s.emitTrackEvent(source, rejection)
+		if track.URL == "" || track.URL == "NA" || rejection.TrackName == "" {
+			continue
+		}
+		if _, duplicate := seen[track.ID]; duplicate {
+			continue
+		}
+		seen[track.ID] = struct{}{}
+		skip := SoundCloudLongTrack{
+			SourceID: source.ID, ID: track.ID, Title: rejection.TrackName,
+			URL: sanitizeSoundCloudFreeDownloadURL(track.URL),
+		}
+		skipped = append(skipped, skip)
+		s.emitSoundCloudLongTrack(skip, true)
+	}
+	return skipped
 }
