@@ -325,3 +325,59 @@ func assertAppPruneCanceled(t *testing.T, prune *playlistsync.BackupPruneResult)
 		t.Fatalf("expected backup cleanup cancellation warning with no deletions: %+v", prune)
 	}
 }
+
+func TestRekordboxBackupRetentionPinsDirectoriesBeforeWrite(t *testing.T) {
+	for _, mode := range []string{"playlist", "folder", "import"} {
+		for _, label := range []string{"backup root", "live Rekordbox directory", "new backup"} {
+			t.Run(mode+"/"+label, func(t *testing.T) {
+				ctx := t.Context()
+				root, db, backups := appRetentionFixture(t)
+				replaceDirectory := func() {
+					path := map[string]string{
+						"backup root": root, "live Rekordbox directory": db, "new backup": backups[6],
+					}[label]
+					if err := os.Rename(path, path+"-moved"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if label == "backup root" {
+						for _, backup := range backups {
+							if err := os.Rename(filepath.Join(path+"-moved", filepath.Base(backup)), backup); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				var prune *playlistsync.BackupPruneResult
+				if mode == "import" {
+					u, rb, req := sourceRetentionFixture(t, root, db)
+					rb.afterWrite = replaceDirectory
+					plan, err := u.Plan(ctx, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					result, err := u.Apply(ctx, req, plan)
+					if err != nil || !result.Applied {
+						t.Fatalf("write must still succeed: %+v, %v", result, err)
+					}
+					prune = result.BackupPrune
+				} else {
+					u, rb, req := playlistRetentionFixture(t, root, db, mode == "folder")
+					rb.afterWrite = replaceDirectory
+					result, err := u.Apply(ctx, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					prune = result.BackupPrune
+				}
+				if prune == nil || len(prune.Deleted) != 0 || len(prune.Warnings) != 1 ||
+					!strings.Contains(prune.Warnings[0], label) {
+					t.Fatalf("unexpected prune: %+v", prune)
+				}
+				assertAppBackups(t, backups, true, false)
+			})
+		}
+	}
+}

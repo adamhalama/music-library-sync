@@ -17,7 +17,7 @@ type liveLibraryWalk struct {
 	otherVisits []fs.FileInfo
 }
 
-func checkLiveLibrary(dbDir, root string, rootInfo fs.FileInfo) error {
+func checkLiveLibrary(dbDir, root string, rootInfo fs.FileInfo, walkEntries bool) error {
 	walk := liveLibraryWalk{root: root, rootInfo: rootInfo, visited: make(map[[2]uint64]bool)}
 	hops := 0
 	path, info, err := walk.resolve(dbDir, &hops)
@@ -30,7 +30,10 @@ func checkLiveLibrary(dbDir, root string, rootInfo fs.FileInfo) error {
 	if walk.overlaps(path, info) {
 		return fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
-	return walk.readDirectory(path, info)
+	if walkEntries {
+		return walk.readDirectory(path, info)
+	}
+	return nil
 }
 
 func (w *liveLibraryWalk) overlaps(path string, info fs.FileInfo) bool {
@@ -57,7 +60,7 @@ func (w *liveLibraryWalk) resolve(path string, hops *int) (string, fs.FileInfo, 
 	volume := filepath.VolumeName(path)
 	resolved := volume + string(filepath.Separator)
 	parts := strings.FieldsFunc(path[len(volume):], func(r rune) bool {
-		return r < 128 && filepath.IsPathSeparator(uint8(r))
+		return r < 128 && os.IsPathSeparator(uint8(r))
 	})
 	info, err := os.Lstat(resolved)
 	if err != nil {
@@ -113,7 +116,7 @@ func (w *liveLibraryWalk) followLink(parent string, parentInfo fs.FileInfo, link
 		switch {
 		case filepath.VolumeName(target) != "":
 			return "", nil, fmt.Errorf("cannot resolve drive-relative live Rekordbox symlink %q", link)
-		case filepath.IsPathSeparator(target[0]):
+		case os.IsPathSeparator(target[0]):
 			target = filepath.VolumeName(parent) + target
 		default:
 			target = parent + string(filepath.Separator) + target

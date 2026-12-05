@@ -21,7 +21,7 @@ const (
 )
 
 var backupNamePattern = regexp.MustCompile("^" + backupPrefix + `[0-9]{8}-[0-9]{6}$`)
-var errBackupMountPoint = errors.New("contains a mount point")
+var errBackupPathsChanged = errors.New("backup cleanup paths changed")
 
 type IgnoredBackup struct {
 	Path   string
@@ -34,9 +34,9 @@ type BackupRetentionPlan struct {
 	Ignored []IgnoredBackup
 	Warning string
 
-	root, newBackup string
-	rootInfo        fs.FileInfo
-	entries         map[string]fs.FileInfo
+	paths   BackupRetentionPaths
+	root    string
+	entries map[string]fs.FileInfo
 }
 
 type DeletedBackup struct {
@@ -51,15 +51,85 @@ type BackupPruneResult struct {
 	Warnings   []string        `json:"warnings,omitempty"`
 }
 
+// BackupRetentionPaths records the directories as they existed before a library write.
+type BackupRetentionPaths struct {
+	root, live, newest             string
+	rootInfo, liveInfo, newestInfo fs.FileInfo
+	liveTarget                     fs.FileInfo
+	err                            error
+}
+
+// CaptureBackupRetentionPaths records the identities immediately after the new backup is created.
+func CaptureBackupRetentionPaths(backupRoot, dbDir, newBackup string) BackupRetentionPaths {
+	paths := BackupRetentionPaths{root: backupRoot, live: dbDir, newest: newBackup}
+	for _, dir := range []struct {
+		path string
+		info *fs.FileInfo
+	}{
+		{backupRoot, &paths.rootInfo},
+		{dbDir, &paths.liveInfo},
+		{newBackup, &paths.newestInfo},
+	} {
+		info, err := os.Lstat(dir.path)
+		if err != nil {
+			paths.err = err
+			return paths
+		}
+		*dir.info = info
+	}
+	paths.liveTarget, paths.err = os.Stat(dbDir)
+	return paths
+}
+
+func (paths BackupRetentionPaths) recheck() error {
+	if paths.err != nil {
+		return paths.err
+	}
+	for _, dir := range []struct {
+		path, label string
+		info        fs.FileInfo
+	}{
+		{paths.root, "backup root", paths.rootInfo},
+		{paths.live, "live Rekordbox directory", paths.liveInfo},
+		{paths.newest, "new backup", paths.newestInfo},
+	} {
+		info, err := os.Lstat(dir.path)
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", dir.label, err)
+		}
+		if dir.info == nil || !os.SameFile(info, dir.info) {
+			return fmt.Errorf("%s %q is no longer the expected directory", dir.label, dir.path)
+		}
+	}
+	info, err := os.Stat(paths.live)
+	if err != nil {
+		return fmt.Errorf("inspect live Rekordbox directory target: %w", err)
+	}
+	if paths.liveTarget == nil || !info.IsDir() || !os.SameFile(info, paths.liveTarget) {
+		return fmt.Errorf("live Rekordbox directory %q no longer resolves to the expected directory", paths.live)
+	}
+	return nil
+}
+
 // PlanBackupRetention checks the live library and selects only direct children of the backup root.
 func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPlan {
-	root, rootInfo, err := checkBackupRoot(backupRoot, dbDir)
+	return CaptureBackupRetentionPaths(backupRoot, dbDir, newBackup).plan()
+}
+
+func (paths BackupRetentionPaths) plan() BackupRetentionPlan {
+	if err := paths.recheck(); err != nil {
+		return BackupRetentionPlan{Warning: fmt.Sprintf("Backup cleanup skipped: %v", err)}
+	}
+	root, rootInfo, err := checkBackupRoot(paths.root, paths.live, true)
 	if err != nil {
 		return BackupRetentionPlan{Warning: fmt.Sprintf("Backup cleanup skipped: %v", err)}
 	}
-	current, err := filepath.Abs(newBackup)
-	if strings.TrimSpace(newBackup) == "" || err != nil || filepath.Dir(current) != root {
-		return BackupRetentionPlan{Warning: fmt.Sprintf("Backup cleanup skipped: new backup %q must be a direct child of %q", newBackup, root)}
+	if !os.SameFile(rootInfo, paths.rootInfo) {
+		return BackupRetentionPlan{Warning: fmt.Sprintf("Backup cleanup skipped: backup root %q is no longer the expected directory", root)}
+	}
+	current, err := filepath.Abs(paths.newest)
+	if strings.TrimSpace(paths.newest) == "" || err != nil || filepath.Dir(current) != root {
+		return BackupRetentionPlan{Warning: fmt.Sprintf("Backup cleanup skipped: new backup %q must be a direct child of %q", paths.newest, root)}
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -71,9 +141,7 @@ func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPla
 		when time.Time
 	}
 	var candidates []candidate
-	plan := BackupRetentionPlan{
-		root: root, newBackup: current, rootInfo: rootInfo, entries: make(map[string]fs.FileInfo),
-	}
+	plan := BackupRetentionPlan{root: root, paths: paths, entries: make(map[string]fs.FileInfo)}
 	for _, entry := range entries {
 		name := entry.Name()
 		path := filepath.Join(root, name)
@@ -81,6 +149,9 @@ func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPla
 		when, validName := automaticBackupTime(name)
 		var reason string
 		switch {
+		case err != nil && validName:
+			plan.Warning = fmt.Sprintf("Backup cleanup skipped: inspect automatic backup: %v", err)
+			return plan
 		case err != nil:
 			reason = err.Error()
 		case !validName:
@@ -94,8 +165,12 @@ func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPla
 		}
 		plan.Ignored = append(plan.Ignored, IgnoredBackup{Path: path, Reason: reason})
 	}
-	if err := checkBackupDirectory(os.Lstat, newBackup, plan.entries[current]); err != nil {
-		plan.Warning = fmt.Sprintf("Backup cleanup skipped: new backup %q is not a real automatic backup directory under %q", newBackup, root)
+	if info := plan.entries[current]; info == nil || !os.SameFile(info, paths.newestInfo) {
+		plan.Warning = fmt.Sprintf("Backup cleanup skipped: new backup %q is not the expected automatic backup directory under %q", paths.newest, root)
+		return plan
+	}
+	if err := paths.recheck(); err != nil {
+		plan.Warning = fmt.Sprintf("Backup cleanup skipped: %v", err)
 		return plan
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].when.After(candidates[j].when) })
@@ -126,7 +201,7 @@ func automaticBackupTime(name string) (time.Time, bool) {
 	return when, err == nil && when.Format(backupTimeLayout) == stamp
 }
 
-func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
+func checkBackupRoot(backupRoot, dbDir string, walkLibrary bool) (string, fs.FileInfo, error) {
 	if strings.TrimSpace(backupRoot) == "" || strings.TrimSpace(dbDir) == "" {
 		return "", nil, fmt.Errorf("backup root and Rekordbox directory must both be set")
 	}
@@ -173,7 +248,7 @@ func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
 	if pathsOverlap(root, absDB) {
 		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
-	if err := checkLiveLibrary(dbDir, resolvedRoot, info); err != nil {
+	if err := checkLiveLibrary(dbDir, resolvedRoot, info, walkLibrary); err != nil {
 		return "", nil, err
 	}
 	return root, info, nil
@@ -205,156 +280,122 @@ func hasAncestor(path string, ancestor fs.FileInfo) bool {
 	}
 }
 
-// PruneBackups applies the read-only selection. A nil remove uses (*os.Root).RemoveAll.
-// A same-named entry swapped in after the final identity check could be removed within the pinned backup root.
-func PruneBackups(ctx context.Context, backupRoot, dbDir, newBackup string, remove func(*os.Root, string) error) *BackupPruneResult {
-	plan := PlanBackupRetention(backupRoot, dbDir, newBackup)
-	return plan.prune(ctx, dbDir, remove)
+// PruneBackups applies the read-only selection after a verified library write.
+// On Linux a same-filesystem bind mount is not detected.
+// Cleanup does not check whether collection tracks are stored inside old backup folders.
+func PruneBackups(ctx context.Context, paths BackupRetentionPaths, beforeRemove func(string) error) *BackupPruneResult {
+	return paths.plan().prune(ctx, beforeRemove)
 }
 
-func (plan BackupRetentionPlan) prune(ctx context.Context, dbDir string, remove func(*os.Root, string) error) *BackupPruneResult {
-	var total int64
-	result := &BackupPruneResult{Kept: len(plan.Keep), BytesFreed: &total}
+func (plan BackupRetentionPlan) prune(ctx context.Context, beforeRemove func(string) error) *BackupPruneResult {
+	var total backupBytes
+	result := &BackupPruneResult{Kept: len(plan.Keep), BytesFreed: total.value()}
+	stop := func(err error) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+	}
 	if plan.Warning != "" {
 		result.Warnings = append(result.Warnings, plan.Warning)
 		return result
 	}
 	if err := ctx.Err(); err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+		stop(err)
 		return result
 	}
 	if len(plan.Delete) == 0 {
 		return result
 	}
-	root, err := os.OpenRoot(plan.root)
+	root, err := openBackupRemovalRoot(plan.root, plan.paths)
 	if err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: open backup root: %v", err))
+		stop(err)
 		return result
 	}
-	defer root.Close()
-	info, err := root.Stat(".")
-	if err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: inspect opened backup root: %v", err))
-		return result
-	}
-	if !os.SameFile(info, plan.rootInfo) {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: backup root %q is no longer the expected directory", plan.root))
-		return result
-	}
-	if remove == nil {
-		remove = (*os.Root).RemoveAll
-	}
+	defer root.close()
+
+	walkLibrary := true
 	for _, path := range plan.Delete {
 		if err := ctx.Err(); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
-			break
-		}
-		if err := plan.checkKeptBackup(); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
+			stop(err)
 			break
 		}
 		name := filepath.Base(path)
-		if err := checkBackupDirectory(root.Lstat, name, plan.entries[path]); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
-			continue
+		entry, err := root.inspect(ctx, name, plan.entries[path])
+		if err == nil && beforeRemove != nil {
+			err = beforeRemove(name)
 		}
-		size, err := backupSize(path, plan.rootInfo, backupDeviceID)
 		if err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
-			continue
-		}
-		if err := plan.recheckBackupRoot(dbDir); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
-			break
-		}
-		if err := checkBackupDirectory(root.Lstat, name, plan.entries[path]); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Skipping old backup %q: %v", path, err))
-			continue
-		}
-		// Measuring a backup can take time, so check again just before removing it.
-		if err := ctx.Err(); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Backup cleanup stopped: %v", err))
-			break
-		}
-		if err := remove(root, name); err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				stop(canceled)
+				break
+			}
 			result.Warnings = append(result.Warnings, fmt.Sprintf("Could not remove old backup %q: %v", path, err))
 			continue
 		}
-		result.Deleted = append(result.Deleted, DeletedBackup{Path: path, BytesFreed: size})
-		if size == nil || *size > math.MaxInt64-total {
-			result.BytesFreed = nil
-		} else {
-			total += *size
+		if err := plan.checkKeptBackups(walkLibrary); err != nil {
+			stop(err)
+			break
 		}
+		walkLibrary = false
+
+		var freed backupBytes
+		err = root.remove(ctx, entry, &freed)
+		total.add(freed)
+		if errors.Is(err, errBackupPathsChanged) {
+			stop(err)
+			break
+		}
+		if err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				stop(canceled)
+				break
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Could not remove old backup %q: %v", path, err))
+			continue
+		}
+		result.Deleted = append(result.Deleted, DeletedBackup{Path: path, BytesFreed: freed.value()})
 	}
+	result.BytesFreed = total.value()
 	return result
 }
 
-func (plan BackupRetentionPlan) recheckBackupRoot(dbDir string) error {
-	if _, _, err := checkBackupRoot(plan.root, dbDir); err != nil {
+func (plan BackupRetentionPlan) checkKeptBackups(walkLibrary bool) error {
+	if err := plan.paths.recheck(); err != nil {
 		return err
 	}
-	return plan.checkKeptBackup()
-}
-
-func (plan BackupRetentionPlan) checkKeptBackup() error {
-	if err := checkBackupDirectory(os.Lstat, plan.root, plan.rootInfo); err != nil {
+	if _, _, err := checkBackupRoot(plan.root, plan.paths.live, walkLibrary); err != nil {
 		return err
 	}
-	return checkBackupDirectory(os.Lstat, plan.newBackup, plan.entries[plan.newBackup])
-}
-
-func checkBackupDirectory(lstat func(string) (fs.FileInfo, error), path string, previous fs.FileInfo) error {
-	info, err := lstat(path)
-	if err != nil {
+	// The live walk may take time. Revalidate the paths just before removal.
+	if err := plan.paths.recheck(); err != nil {
 		return err
 	}
-	if previous == nil || !info.IsDir() || !os.SameFile(previous, info) {
-		return fmt.Errorf("%q is no longer the expected directory", path)
+	for _, path := range plan.Keep {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("inspect kept backup: %w", err)
+		}
+		if !info.IsDir() || !os.SameFile(plan.entries[path], info) {
+			return fmt.Errorf("kept backup %q is no longer the expected directory", path)
+		}
 	}
 	return nil
 }
 
-func backupSize(path string, rootInfo fs.FileInfo, deviceID func(fs.FileInfo) (uint64, bool)) (*int64, error) {
-	// Check the candidate itself against its parent before walking its contents.
-	device, ok := deviceID(rootInfo)
-	if !ok {
-		return nil, errBackupMountPoint
+type backupBytes struct {
+	size     int64
+	overflow bool
+}
+
+func (b *backupBytes) add(other backupBytes) {
+	if other.overflow || other.size < 0 || other.size > math.MaxInt64-b.size {
+		b.overflow = true
+		return
 	}
-	var size int64
-	sizeKnown := true
-	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if entry == nil {
-				return errBackupMountPoint
-			}
-			// A directory read failure makes the size unknown. Keep checking siblings.
-			sizeKnown = false
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return errBackupMountPoint
-		}
-		entryDevice, ok := deviceID(info)
-		if !ok || entryDevice != device {
-			return errBackupMountPoint
-		}
-		if info.IsDir() || !sizeKnown {
-			return nil
-		}
-		if info.Size() > math.MaxInt64-size {
-			sizeKnown = false
-			return nil
-		}
-		size += info.Size()
+	b.size += other.size
+}
+
+func (b backupBytes) value() *int64 {
+	if b.overflow {
 		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	if !sizeKnown {
-		return nil, nil
-	}
-	return &size, nil
+	return &b.size
 }

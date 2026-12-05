@@ -7,15 +7,10 @@ import (
 	"syscall"
 )
 
-func backupDeviceID(info fs.FileInfo) (uint64, bool) {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat == nil {
-		return 0, false
-	}
-	return uint64(stat.Dev), true
-}
-
 func backupFileIdentity(info fs.FileInfo) ([2]uint64, bool) {
+	if info == nil {
+		return [2]uint64{}, false
+	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat == nil {
 		return [2]uint64{}, false

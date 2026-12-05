@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,7 +23,7 @@ func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
 	writeRetentionFile(t, filepath.Join(backups[1], "data"), "12345")
 	outside := filepath.Join(db, "master.db")
 	writeRetentionFile(t, outside, strings.Repeat("x", 1024))
-	link := filepath.Join(backups[0], "external-link")
+	link := filepath.Join(nested, "external-link")
 	makeRetentionLink(t, outside, link)
 	makeRetentionLink(t, filepath.Join(db, "missing"), filepath.Join(db, "dangling"))
 	for i, path := range backups {
@@ -43,7 +42,7 @@ func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
 	for _, path := range backups {
 		assertRetentionPath(t, path, true)
 	}
-	result := PruneBackups(t.Context(), root, db, backups[6], nil)
+	result := pruneRetentionFixture(t.Context(), root, db, backups[6], nil)
 	if result.Kept != 5 || len(result.Warnings) != 0 || len(result.Deleted) != 2 {
 		t.Fatalf("unexpected prune: %+v", result)
 	}
@@ -83,7 +82,7 @@ func TestBackupRetentionKeepsSmallSetsAndRefusesClockSkew(t *testing.T) {
 			if (plan.Warning != "") != tc.warning || len(plan.Keep) != wantKept || !slices.Contains(plan.Keep, current) || len(plan.Delete) != tc.count-wantKept {
 				t.Fatalf("unexpected plan: %+v", plan)
 			}
-			result := PruneBackups(t.Context(), root, db, current, nil)
+			result := pruneRetentionFixture(t.Context(), root, db, current, nil)
 			if (len(result.Warnings) != 0) != tc.warning || len(result.Deleted) != tc.count-wantKept {
 				t.Fatalf("unexpected prune: %+v", result)
 			}
@@ -150,7 +149,7 @@ func TestBackupRetentionIgnoresNearMissesFilesSymlinksAndNestedEntries(t *testin
 			t.Errorf("no skip reason for %q", path)
 		}
 	}
-	result := PruneBackups(t.Context(), root, db, backups[6], nil)
+	result := pruneRetentionFixture(t.Context(), root, db, backups[6], nil)
 	if len(result.Deleted) != 2 || len(result.Warnings) != 0 {
 		t.Fatalf("unexpected prune: %+v", result)
 	}
@@ -199,14 +198,14 @@ func TestBackupRetentionRootGuards(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Check the guard alone so a regression cannot enumerate or delete from home or /.
-			if _, _, err := checkBackupRoot(tc.root, tc.db); err == nil || !strings.Contains(err.Error(), tc.warning) {
+			if _, _, err := checkBackupRoot(tc.root, tc.db, true); err == nil || !strings.Contains(err.Error(), tc.warning) {
 				t.Fatalf("expected refusal containing %q, got %v", tc.warning, err)
 			}
 		})
 	}
 	t.Run("resolved_home", func(t *testing.T) {
 		t.Setenv("HOME", aliasRoot)
-		if _, _, err := checkBackupRoot(root, db); err == nil || !strings.Contains(err.Error(), "home directory") {
+		if _, _, err := checkBackupRoot(root, db, true); err == nil || !strings.Contains(err.Error(), "home directory") {
 			t.Fatalf("expected resolved home refusal, got %v", err)
 		}
 	})
@@ -217,14 +216,14 @@ func TestBackupRetentionRootGuards(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := checkBackupRoot(root, upper); err == nil || !strings.Contains(err.Error(), "overlaps") {
+		if _, _, err := checkBackupRoot(root, upper, true); err == nil || !strings.Contains(err.Error(), "overlaps") {
 			t.Fatalf("expected live directory refusal, got %v", err)
 		}
 	})
 	t.Run("parent_symlink_and_sibling_prefix", func(t *testing.T) {
 		sibling := root + "-live"
 		makeRetentionDir(t, sibling)
-		if _, _, err := checkBackupRoot(aliasRoot, sibling); err != nil {
+		if _, _, err := checkBackupRoot(aliasRoot, sibling, true); err != nil {
 			t.Fatalf("expected backup root with a symlinked parent to be accepted: %v", err)
 		}
 	})
@@ -261,7 +260,7 @@ func TestBackupRetentionRefusesInvalidCurrentBackup(t *testing.T) {
 	link := filepath.Join(root, "rekordbox-dir-before-playlist-sync-20260109-120000")
 	makeRetentionLink(t, outside, link)
 	for _, path := range []string{"", nested, outside, nearMiss, file, link, filepath.Join(root, "rekordbox-dir-before-playlist-sync-20260110-120000")} {
-		result := PruneBackups(t.Context(), root, db, path, func(_ *os.Root, name string) error {
+		result := pruneRetentionFixture(t.Context(), root, db, path, func(name string) error {
 			t.Fatalf("remove called for %q with invalid current backup", name)
 			return nil
 		})
@@ -281,7 +280,7 @@ func TestBackupPruneSkipsReplacedTarget(t *testing.T) {
 			moved := filepath.Join(root, "moved")
 			sentinel := filepath.Join(db, "master.db")
 			writeRetentionFile(t, sentinel, "untouched")
-			result := PruneBackups(t.Context(), root, db, backups[6], func(root *os.Root, name string) error {
+			result := pruneRetentionFixture(t.Context(), root, db, backups[6], func(name string) error {
 				if name != filepath.Base(backups[1]) {
 					t.Fatalf("attempted to remove changed target %q", name)
 				}
@@ -297,7 +296,7 @@ func TestBackupPruneSkipsReplacedTarget(t *testing.T) {
 				case "directory":
 					makeRetentionDir(t, backups[0])
 				}
-				return root.RemoveAll(name)
+				return nil
 			})
 			if len(result.Deleted) != 1 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], backups[0]) {
 				t.Fatalf("unexpected prune: %+v", result)
@@ -315,26 +314,26 @@ func TestBackupPruneDoesNotFollowSymlinkSwappedInBeforeRemoval(t *testing.T) {
 	writeRetentionFile(t, sentinel, "untouched")
 	moved := backups[0] + "-moved"
 	called := false
-	result := PruneBackups(t.Context(), root, db, backups[5], func(root *os.Root, name string) error {
+	result := pruneRetentionFixture(t.Context(), root, db, backups[5], func(name string) error {
 		called = true
 		if name != filepath.Base(backups[0]) {
 			t.Fatalf("unexpected removal target %q", name)
 		}
-		// Make the swap after the final identity check and before filesystem removal.
+		// Make the swap after inspection so the remover itself must catch it.
 		if err := os.Rename(backups[0], moved); err != nil {
 			t.Fatal(err)
 		}
 		makeRetentionLink(t, db, backups[0])
-		return root.RemoveAll(name)
+		return nil
 	})
-	if !called || len(result.Deleted) != 1 || len(result.Warnings) != 0 {
+	if !called || len(result.Deleted) != 0 || len(result.Warnings) != 1 {
 		t.Fatalf("unexpected prune: %+v", result)
 	}
 	data, err := os.ReadFile(sentinel)
 	if err != nil || string(data) != "untouched" {
 		t.Fatalf("outside directory changed: %q, %v", data, err)
 	}
-	assertRetentionPath(t, backups[0], false)
+	assertRetentionPath(t, backups[0], true)
 	assertRetentionPath(t, moved, true)
 }
 
@@ -355,7 +354,7 @@ func TestBackupPruneRefusesRootSwappedAfterSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	result := plan.prune(t.Context(), db, nil)
+	result := plan.prune(t.Context(), nil)
 	wantWarning := fmt.Sprintf("Backup cleanup stopped: backup root %q is no longer the expected directory", root)
 	if len(result.Deleted) != 0 || !slices.Equal(result.Warnings, []string{wantWarning}) {
 		t.Fatalf("unexpected prune: %+v", result)
@@ -371,12 +370,9 @@ func TestBackupPruneStopsIfRootOrCurrentBackupChanges(t *testing.T) {
 			root, db, backups := retentionFixture(t, 7)
 			trap := filepath.Join(db, filepath.Base(backups[0]))
 			makeRetentionDir(t, trap)
-			result := PruneBackups(t.Context(), root, db, backups[6], func(handle *os.Root, name string) error {
-				if name != filepath.Base(backups[1]) {
-					t.Fatalf("unexpected removal after %s changed: %s", replacement, name)
-				}
-				if err := handle.RemoveAll(name); err != nil {
-					return err
+			result := pruneRetentionFixture(t.Context(), root, db, backups[6], func(name string) error {
+				if name == filepath.Base(backups[1]) {
+					return nil
 				}
 				if replacement == "root" {
 					if err := os.Rename(root, root+"-moved"); err != nil {
@@ -403,11 +399,11 @@ func TestBackupPruneStopsIfRootOrCurrentBackupChanges(t *testing.T) {
 
 func TestBackupPruneContinuesAfterRemoveError(t *testing.T) {
 	root, db, backups := retentionFixture(t, 7)
-	result := PruneBackups(t.Context(), root, db, backups[6], func(root *os.Root, name string) error {
+	result := pruneRetentionFixture(t.Context(), root, db, backups[6], func(name string) error {
 		if name == filepath.Base(backups[1]) {
 			return errors.New("remove denied")
 		}
-		return root.RemoveAll(name)
+		return nil
 	})
 	if len(result.Deleted) != 1 || result.Deleted[0].Path != backups[0] ||
 		len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "remove denied") {
@@ -421,13 +417,11 @@ func TestBackupPruneStopsOnCancellationBetweenRemovals(t *testing.T) {
 	root, db, backups := retentionFixture(t, 7)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	result := PruneBackups(ctx, root, db, backups[6], func(root *os.Root, name string) error {
-		if name != filepath.Base(backups[1]) {
-			t.Fatalf("attempted to remove %q after cancellation", name)
+	result := pruneRetentionFixture(ctx, root, db, backups[6], func(name string) error {
+		if name == filepath.Base(backups[0]) {
+			cancel()
 		}
-		err := root.RemoveAll(name)
-		cancel()
-		return err
+		return nil
 	})
 	if len(result.Deleted) != 1 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "context canceled") {
 		t.Fatalf("unexpected prune: %+v", result)
@@ -441,18 +435,15 @@ func TestBackupPruneStopsIfLiveDirectoryMovesUnderRoot(t *testing.T) {
 		name, warning string
 		symlink       bool
 	}{
-		{"original_path_is_symlink", "overlaps", true},
-		{"original_path_disappears", "resolve live Rekordbox directory", false},
+		{"original_path_is_symlink", "no longer the expected directory", true},
+		{"original_path_disappears", "inspect live Rekordbox directory", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, db, backups := retentionFixture(t, 7)
 			newDB := filepath.Join(backups[0], "live")
-			result := PruneBackups(t.Context(), root, db, backups[6], func(root *os.Root, name string) error {
-				if name != filepath.Base(backups[1]) {
-					t.Fatalf("attempted to remove %q after the live directory moved", name)
-				}
-				if err := root.RemoveAll(name); err != nil {
-					return err
+			result := pruneRetentionFixture(t.Context(), root, db, backups[6], func(name string) error {
+				if name == filepath.Base(backups[1]) {
+					return nil
 				}
 				if err := os.Rename(db, newDB); err != nil {
 					return err
@@ -477,6 +468,7 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 			var target string
 			link := filepath.Join(db, name)
 			targetExists := true
+			overlappingLink := link
 			switch name {
 			case "master.db":
 				target = filepath.Join(backups[0], name)
@@ -492,6 +484,7 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 				dir := filepath.Join(db, "share")
 				makeRetentionDir(t, dir)
 				link = filepath.Join(dir, name)
+				overlappingLink = link
 				target = filepath.Join(backups[0], "data")
 				writeRetentionFile(t, target, "live data")
 			case "intermediate":
@@ -502,9 +495,11 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 			case "linked-directory":
 				target = filepath.Join(filepath.Dir(root), "external")
 				makeRetentionDir(t, target)
-				makeRetentionLink(t, backups[0], filepath.Join(target, "inside"))
+				overlappingLink = filepath.Join(target, "inside")
+				makeRetentionLink(t, backups[0], overlappingLink)
 			case "intermediate-parent":
 				target = filepath.Join(filepath.Dir(root), "forward")
+				overlappingLink = target
 				makeRetentionLink(t, db, target)
 			case "dangling-in-backup":
 				target = filepath.Join(backups[0], "missing")
@@ -517,12 +512,12 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 			makeRetentionLink(t, target, link)
 
 			for phase, result := range map[string]*BackupPruneResult{
-				"selection": PruneBackups(t.Context(), root, db, backups[5], nil),
-				"recheck":   plan.prune(t.Context(), db, nil),
+				"selection": pruneRetentionFixture(t.Context(), root, db, backups[5], nil),
+				"recheck":   plan.prune(t.Context(), nil),
 			} {
 				if len(result.Deleted) != 0 || len(result.Warnings) != 1 ||
 					!strings.Contains(result.Warnings[0], "overlaps the target of live Rekordbox symlink") ||
-					!strings.Contains(result.Warnings[0], name) {
+					!strings.Contains(result.Warnings[0], overlappingLink) {
 					t.Errorf("%s: unexpected prune: %+v", phase, result)
 				}
 			}
@@ -538,6 +533,7 @@ func TestBackupRetentionChecksConfiguredLiveLinkHops(t *testing.T) {
 	root, db, backups := retentionFixture(t, 6)
 	aliases := filepath.Join(filepath.Dir(root), "aliases")
 	makeRetentionDir(t, aliases)
+	makeRetentionDir(t, filepath.Join(db, "child"))
 	forward := filepath.Join(backups[0], "forward")
 	makeRetentionLink(t, db, forward)
 	makeRetentionLink(t, "../backups/"+filepath.Base(backups[0])+"/forward", filepath.Join(aliases, "alias"))
@@ -564,80 +560,90 @@ func TestBackupRetentionTerminatesLiveLinkCycles(t *testing.T) {
 	}
 }
 
-func TestBackupSizeRejectsMountPointsAndUnknownDevices(t *testing.T) {
-	root, _, backups := retentionFixture(t, 1)
-	candidate := backups[0]
-	nested := filepath.Join(candidate, "nested")
-	makeRetentionDir(t, nested)
-	writeRetentionFile(t, filepath.Join(nested, "file"), "data")
-	rootInfo, err := os.Stat(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, entry string
-		deviceKnown bool
-	}{
-		{"mounted_candidate", filepath.Base(candidate), true},
-		{"mounted_directory", "nested", true},
-		{"mounted_file", "file", true},
-		{"unknown_device", "nested", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			deviceID := func(info fs.FileInfo) (uint64, bool) {
-				if info.Name() == tc.entry {
-					return 2, tc.deviceKnown
-				}
-				return 1, true
-			}
-			if size, err := backupSize(candidate, rootInfo, deviceID); size != nil || err != errBackupMountPoint {
-				t.Fatalf("expected mount-point refusal, got size %v, error %v", size, err)
-			}
-		})
-	}
-}
-
-func TestBackupPruneReportsUnknownSizeWhenWalkFails(t *testing.T) {
-	root, db, backups := retentionFixture(t, 7)
-	locked := filepath.Join(backups[1], "unreadable")
+func TestBackupRetentionRefusesUnreadableLiveDirectory(t *testing.T) {
+	root, db, backups := retentionFixture(t, 6)
+	locked := filepath.Join(db, "unreadable")
 	makeRetentionDir(t, locked)
 	if err := os.Chmod(locked, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
-	rootInfo, err := os.Stat(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	size, err := backupSize(backups[1], rootInfo, backupDeviceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if size != nil {
+	if _, err := os.ReadDir(locked); err == nil {
 		t.Skip("current user can read directories without permission bits")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
 	}
-	makeRetentionDir(t, filepath.Join(backups[1], "z-mount"))
-	deviceID := func(info fs.FileInfo) (uint64, bool) {
-		if info.Name() == "z-mount" {
-			return 2, true
-		}
-		return 1, true
+	plan := PlanBackupRetention(root, db, backups[5])
+	if len(plan.Delete) != 0 || !strings.Contains(plan.Warning, "read live Rekordbox directory") {
+		t.Fatalf("unexpected plan: %+v", plan)
 	}
-	if _, err := backupSize(backups[1], rootInfo, deviceID); err != errBackupMountPoint {
-		t.Fatalf("expected mount-point refusal after the read error, got %v", err)
+}
+
+func TestBackupPruneKeepsUnreadableCandidate(t *testing.T) {
+	root, db, backups := retentionFixture(t, 7)
+	locked := filepath.Join(backups[1], "unreadable")
+	makeRetentionDir(t, locked)
+	sentinel := filepath.Join(backups[1], "data")
+	writeRetentionFile(t, sentinel, "keep all of this backup")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
 	}
-	result := PruneBackups(t.Context(), root, db, backups[6], func(root *os.Root, name string) error {
-		if name == filepath.Base(backups[1]) {
-			if err := os.Chmod(locked, 0o700); err != nil {
-				return err
-			}
-		}
-		return root.RemoveAll(name)
-	})
-	if len(result.Warnings) != 0 || len(result.Deleted) != 2 || result.Deleted[0].BytesFreed != nil || result.BytesFreed != nil {
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("current user can read directories without permission bits")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	result := pruneRetentionFixture(t.Context(), root, db, backups[6], nil)
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "permission denied") ||
+		len(result.Deleted) != 1 || result.Deleted[0].Path != backups[0] {
 		t.Fatalf("unexpected prune: %+v", result)
 	}
-	assertRetentionPath(t, backups[1], false)
+	assertRetentionPath(t, locked, true)
+	assertRetentionPath(t, sentinel, true)
+}
+
+func TestBackupPruneCountsOnlyUnlinkedEntries(t *testing.T) {
+	root, db, backups := retentionFixture(t, 6)
+	data := filepath.Join(backups[0], "data")
+	writeRetentionFile(t, data, "abc")
+	added := filepath.Join(backups[0], "added-after-inspection")
+	result := pruneRetentionFixture(t.Context(), root, db, backups[5], func(string) error {
+		writeRetentionFile(t, added, "untouched")
+		return nil
+	})
+	if len(result.Warnings) != 1 || len(result.Deleted) != 0 || result.BytesFreed == nil || *result.BytesFreed != 3 {
+		t.Fatalf("unexpected prune: %+v", result)
+	}
+	assertRetentionPath(t, added, true)
+	assertRetentionPath(t, data, false)
+}
+
+func TestBackupPruneStopsIfAnyKeptBackupChanges(t *testing.T) {
+	for i := 2; i < 7; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			root, db, backups := retentionFixture(t, 7)
+			kept := backups[i]
+			result := pruneRetentionFixture(t.Context(), root, db, backups[6], func(name string) error {
+				if name == filepath.Base(backups[0]) {
+					if err := os.Rename(kept, kept+"-moved"); err != nil {
+						t.Fatal(err)
+					}
+					makeRetentionDir(t, kept)
+				}
+				return nil
+			})
+			if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], kept) ||
+				len(result.Deleted) != 1 || result.Deleted[0].Path != backups[1] {
+				t.Fatalf("unexpected prune: %+v", result)
+			}
+			assertRetentionPath(t, backups[0], true)
+		})
+	}
+}
+
+func pruneRetentionFixture(ctx context.Context, root, db, newest string, beforeRemove func(string) error) *BackupPruneResult {
+	return PruneBackups(ctx, CaptureBackupRetentionPaths(root, db, newest), beforeRemove)
 }
 
 func retentionFixture(t *testing.T, count int) (root, db string, backups []string) {

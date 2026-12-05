@@ -51,5 +51,5 @@ We are building this together. When you learn something non-obvious, add it here
 - The `--allow-running-on-copy` guard checks the default library, Rekordbox Agent's `storage/options.json` `db-path`, and the `masterDbDirectory` XML value in `rekordbox6/rekordbox3.settings`. It resolves symlinks and shared `master.db`/`share` entries before allowing a write.
 - Source import with `--analyse` reuses its pre-import backup for analysis. Check for symlinked `master.db` and `share` before taking that backup so it contains the files needed for recovery.
 - Rekordbox backup retention orders by the timestamp in the folder name. If the just-created backup falls outside the newest five, keep every backup because the clock may have moved backward.
-- Rekordbox backup deletion uses Go 1.25's `os.Root.RemoveAll` with direct child names. Recheck the live library path before each deletion, since a missing path can mean the library moved into a folder selected for cleanup.
-- Backup sizing also checks filesystem device IDs before deletion. A directory read error makes the size unknown, so keep scanning its siblings for device changes.
+- Rekordbox backup cleanup pins the live directory, backup root and new backup before a write, checks all kept backups before each removal, and walks live-library symlinks at selection and before the first removal.
+- Backup removal uses no-follow directory descriptors, checks file identities and device IDs, and fully inspects each candidate before unlinking anything.
