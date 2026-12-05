@@ -64,7 +64,7 @@ func Compare(before, after bridge.LibrarySnapshot) (Report, error) {
 			next, has := current.Rows[uuid]
 			var kind string
 			switch {
-			case !has || (had && !prev.Deleted && next.Deleted):
+			case !has || (next.Deleted && (!had || !prev.Deleted)):
 				kind = "deleted"
 			case !had:
 				kind = "added"

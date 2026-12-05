@@ -30,7 +30,8 @@ func TestCompare(t *testing.T) {
 		Version: 1, SchemaSHA256: "schema", LocalUpdateCount: 14,
 		Tables: map[string]bridge.SnapshotTable{"djmdCue": {Rows: map[string]bridge.SnapshotRow{
 			"added": row("new", counter(12)), "changed": row("new", counter(11)),
-			"raw": row("new", counter(10)), "null": row("new", nil),
+			"added-deleted": {Hash: "new", Deleted: true, LocalUSN: counter(14)},
+			"raw":           row("new", counter(10)), "null": row("new", nil),
 			"tombstone":   {Hash: "new", Deleted: true, LocalUSN: counter(13)},
 			"bookkeeping": row("same", counter(14)), "ahead": row("new", counter(11)),
 			"regressed": row("new", counter(12)), "unregistered": row("new", counter(15)),
@@ -44,6 +45,7 @@ func TestCompare(t *testing.T) {
 	}
 	wantRows := []RowChange{
 		{UUID: "added", Kind: "added", CounterCaught: true, AfterUSN: counter(12)},
+		{UUID: "added-deleted", Kind: "deleted", CounterCaught: true, AfterUSN: counter(14), Tombstoned: true},
 		{UUID: "ahead", Kind: "changed", BeforeUSN: counter(11), AfterUSN: counter(11)},
 		{UUID: "changed", Kind: "changed", CounterCaught: true, BeforeUSN: counter(10), AfterUSN: counter(11)},
 		{UUID: "null", Kind: "changed"},
