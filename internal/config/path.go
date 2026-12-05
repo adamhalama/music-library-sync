@@ -52,7 +52,7 @@ func ExpandPath(raw string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("resolve home directory: %w", err)
 		}
-		expanded = filepath.Join(home, strings.TrimPrefix(expanded, "~/"))
+		expanded = filepath.Join(home, strings.TrimPrefix(expanded[1:], "/"))
 	}
 
 	return filepath.Clean(expanded), nil

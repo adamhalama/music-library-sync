@@ -7,10 +7,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/config"
 )
 
 func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
@@ -227,6 +230,23 @@ func TestBackupRetentionRootGuards(t *testing.T) {
 			t.Fatalf("expected backup root with a symlinked parent to be accepted: %v", err)
 		}
 	})
+}
+
+func TestBackupRetentionRefusesExpandedBareHomeRoot(t *testing.T) {
+	root, db, backups := retentionFixture(t, 6)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", root)
+	} else {
+		t.Setenv("HOME", root)
+	}
+	backupRoot, err := config.ExpandPath("~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := PlanBackupRetention(backupRoot, db, backups[5])
+	if len(plan.Delete) != 0 || !strings.Contains(plan.Warning, "home directory") {
+		t.Fatalf("expected home guard, got %+v", plan)
+	}
 }
 
 func TestBackupRetentionRefusesInvalidCurrentBackup(t *testing.T) {

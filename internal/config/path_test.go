@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -18,6 +19,23 @@ func TestResolveTargetDirResolvesExistingParentOfMissingFolder(t *testing.T) {
 	got, err := ResolveTargetDir(filepath.Join(alias, "missing", "music"))
 	if want := filepath.Join(target, "missing", "music"); err != nil || got != want {
 		t.Fatalf("resolved target = %q, want %q: %v", got, want, err)
+	}
+}
+
+func TestExpandPathExpandsBareHomeAndHomeSubdirectory(t *testing.T) {
+	home := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	} else {
+		t.Setenv("HOME", home)
+	}
+	for input, want := range map[string]string{
+		"  ~ \t":  home,
+		"~/child": filepath.Join(home, "child"),
+	} {
+		if got, err := ExpandPath(input); err != nil || got != want {
+			t.Errorf("ExpandPath(%q) = %q, %v; want %q", input, got, err, want)
+		}
 	}
 }
 
