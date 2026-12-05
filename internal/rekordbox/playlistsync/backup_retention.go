@@ -51,7 +51,7 @@ type BackupPruneResult struct {
 	Warnings   []string        `json:"warnings,omitempty"`
 }
 
-// PlanBackupRetention reads only direct children and returns absolute paths.
+// PlanBackupRetention checks the live library and selects only direct children of the backup root.
 func PlanBackupRetention(backupRoot, dbDir, newBackup string) BackupRetentionPlan {
 	root, rootInfo, err := checkBackupRoot(backupRoot, dbDir)
 	if err != nil {
@@ -173,42 +173,8 @@ func checkBackupRoot(backupRoot, dbDir string) (string, fs.FileInfo, error) {
 	if pathsOverlap(root, absDB) {
 		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
 	}
-	resolvedDB, err := filepath.EvalSymlinks(dbDir)
-	if err != nil {
-		return "", nil, fmt.Errorf("resolve live Rekordbox directory: %w", err)
-	}
-	resolvedDB, err = filepath.Abs(resolvedDB)
-	if err != nil {
+	if err := checkLiveLibrary(dbDir, resolvedRoot, info); err != nil {
 		return "", nil, err
-	}
-	dbInfo, err := os.Stat(resolvedDB)
-	if err != nil {
-		return "", nil, fmt.Errorf("inspect live Rekordbox directory: %w", err)
-	}
-	if resolvedPathsOverlap(resolvedRoot, info, resolvedDB, dbInfo) {
-		return "", nil, fmt.Errorf("backup root %q overlaps the live Rekordbox directory %q", root, dbDir)
-	}
-	children, err := os.ReadDir(resolvedDB)
-	if err != nil {
-		return "", nil, fmt.Errorf("read live Rekordbox directory: %w", err)
-	}
-	for _, child := range children {
-		path := filepath.Join(resolvedDB, child.Name())
-		childInfo, err := os.Lstat(path)
-		if err != nil {
-			return "", nil, fmt.Errorf("inspect live Rekordbox entry: %w", err)
-		}
-		if childInfo.Mode()&fs.ModeSymlink == 0 {
-			continue
-		}
-		target, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			continue
-		}
-		targetInfo, err := os.Stat(target)
-		if err == nil && resolvedPathsOverlap(resolvedRoot, info, target, targetInfo) {
-			return "", nil, fmt.Errorf("backup root %q overlaps the target of live Rekordbox symlink %q", root, path)
-		}
 	}
 	return root, info, nil
 }
@@ -224,8 +190,11 @@ func resolvedPathsOverlap(a string, aInfo fs.FileInfo, b string, bInfo fs.FileIn
 }
 
 func hasAncestor(path string, ancestor fs.FileInfo) bool {
+	if ancestor == nil {
+		return false
+	}
 	for {
-		if info, err := os.Stat(path); err == nil && os.SameFile(info, ancestor) {
+		if info, err := os.Lstat(path); err == nil && os.SameFile(info, ancestor) {
 			return true
 		}
 		parent := filepath.Dir(path)

@@ -26,9 +26,7 @@ func TestBackupRetentionOrdersByNameAndMeasuresRemovedFiles(t *testing.T) {
 	writeRetentionFile(t, outside, strings.Repeat("x", 1024))
 	link := filepath.Join(backups[0], "external-link")
 	makeRetentionLink(t, outside, link)
-	makeRetentionLink(t, filepath.Join(backups[0], "missing"), filepath.Join(db, "dangling"))
-	makeRetentionDir(t, filepath.Join(db, "nested"))
-	makeRetentionLink(t, backups[0], filepath.Join(db, "nested", "link"))
+	makeRetentionLink(t, filepath.Join(db, "missing"), filepath.Join(db, "dangling"))
 	for i, path := range backups {
 		mtime := time.Unix(int64(len(backups)-i), 0)
 		if err := os.Chtimes(path, mtime, mtime); err != nil {
@@ -473,10 +471,12 @@ func TestBackupPruneStopsIfLiveDirectoryMovesUnderRoot(t *testing.T) {
 }
 
 func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
-	for _, name := range []string{"master.db", "share", "backup-root", "backup-parent"} {
+	for _, name := range []string{"master.db", "share", "backup-root", "backup-parent", "nested", "intermediate", "linked-directory", "intermediate-parent", "dangling-in-backup"} {
 		t.Run(name, func(t *testing.T) {
 			root, db, backups := retentionFixture(t, 6)
 			var target string
+			link := filepath.Join(db, name)
+			targetExists := true
 			switch name {
 			case "master.db":
 				target = filepath.Join(backups[0], name)
@@ -488,12 +488,32 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 				target = root
 			case "backup-parent":
 				target = filepath.Dir(root)
+			case "nested":
+				dir := filepath.Join(db, "share")
+				makeRetentionDir(t, dir)
+				link = filepath.Join(dir, name)
+				target = filepath.Join(backups[0], "data")
+				writeRetentionFile(t, target, "live data")
+			case "intermediate":
+				target = filepath.Join(backups[0], "forward")
+				outside := filepath.Join(filepath.Dir(root), "data")
+				writeRetentionFile(t, outside, "live data")
+				makeRetentionLink(t, outside, target)
+			case "linked-directory":
+				target = filepath.Join(filepath.Dir(root), "external")
+				makeRetentionDir(t, target)
+				makeRetentionLink(t, backups[0], filepath.Join(target, "inside"))
+			case "intermediate-parent":
+				target = filepath.Join(filepath.Dir(root), "forward")
+				makeRetentionLink(t, db, target)
+			case "dangling-in-backup":
+				target = filepath.Join(backups[0], "missing")
+				targetExists = false
 			}
 			plan := PlanBackupRetention(root, db, backups[5])
 			if plan.Warning != "" || !slices.Equal(plan.Delete, backups[:1]) {
 				t.Fatalf("expected old backup to be eligible before symlinking: %+v", plan)
 			}
-			link := filepath.Join(db, name)
 			makeRetentionLink(t, target, link)
 
 			for phase, result := range map[string]*BackupPruneResult{
@@ -509,8 +529,38 @@ func TestBackupPruneRefusesLiveSymlinksOverlappingBackupRoot(t *testing.T) {
 			for _, path := range backups {
 				assertRetentionPath(t, path, true)
 			}
-			assertRetentionPath(t, target, true)
+			assertRetentionPath(t, target, targetExists)
 		})
+	}
+}
+
+func TestBackupRetentionChecksConfiguredLiveLinkHops(t *testing.T) {
+	root, db, backups := retentionFixture(t, 6)
+	aliases := filepath.Join(filepath.Dir(root), "aliases")
+	makeRetentionDir(t, aliases)
+	forward := filepath.Join(backups[0], "forward")
+	makeRetentionLink(t, db, forward)
+	makeRetentionLink(t, "../backups/"+filepath.Base(backups[0])+"/forward", filepath.Join(aliases, "alias"))
+	for _, live := range []string{filepath.Join(aliases, "alias"), filepath.Join(aliases, "alias", "child")} {
+		plan := PlanBackupRetention(root, live, backups[5])
+		if !strings.Contains(plan.Warning, "overlaps") || len(plan.Delete) != 0 {
+			t.Fatalf("expected refusal for %q, got %+v", live, plan)
+		}
+	}
+}
+
+func TestBackupRetentionTerminatesLiveLinkCycles(t *testing.T) {
+	root, db, backups := retentionFixture(t, 6)
+	makeRetentionLink(t, ".", filepath.Join(db, "directory-loop"))
+	plan := PlanBackupRetention(root, db, backups[5])
+	if plan.Warning != "" || !slices.Equal(plan.Delete, backups[:1]) {
+		t.Fatalf("directory cycle prevented selection: %+v", plan)
+	}
+	makeRetentionLink(t, "second", filepath.Join(db, "first"))
+	makeRetentionLink(t, "first", filepath.Join(db, "second"))
+	plan = PlanBackupRetention(root, db, backups[5])
+	if !strings.Contains(plan.Warning, "too many hops") || len(plan.Delete) != 0 {
+		t.Fatalf("expected refusal for unresolvable links: %+v", plan)
 	}
 }
 
