@@ -13,6 +13,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/rekordbox/bridge"
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
+	"github.com/jaa/update-downloads/internal/rekordbox/pyruntime"
 )
 
 type retentionFixture struct {
@@ -74,6 +75,7 @@ func checkRetentionError(t *testing.T, err error, want string) {
 }
 
 func TestPlaylistSyncBackupRetention(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	for _, kind := range []string{"playlist", "folder"} {
 		t.Run(kind, func(t *testing.T) {
@@ -154,7 +156,27 @@ func TestPlaylistSyncBackupRetention(t *testing.T) {
 	}
 }
 
+func TestPlaylistSyncRejectsBackupDirThatExpandsToEmpty(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("UDL_TEST_EMPTY_BACKUP_DIR", "")
+	plan := testRekordboxApplyPlan(t)
+	plan.RekordboxDBDir = t.TempDir()
+	plan.BackupDir = "$UDL_TEST_EMPTY_BACKUP_DIR"
+	if err := playlistsync.SignPlan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	u := RekordboxPlaylistSyncUseCase{
+		EnsureRuntime: func(context.Context, pyruntime.Request) (pyruntime.Runtime, error) {
+			t.Fatal("reached runtime setup with an invalid backup directory")
+			return pyruntime.Runtime{}, nil
+		},
+	}
+	_, err := u.Apply(context.Background(), RekordboxPlaylistSyncApplyRequest{Config: config.DefaultConfig(), Plan: plan})
+	checkRetentionError(t, err, "resolve plan backup dir: path \"$UDL_TEST_EMPTY_BACKUP_DIR\" expands to an empty string")
+}
+
 func TestSourceImportBackupRetention(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name, wantErr string
@@ -229,6 +251,7 @@ func TestSourceImportBackupRetention(t *testing.T) {
 }
 
 func TestStandaloneAnalysisBackupRetention(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name, wantErr string
@@ -236,7 +259,7 @@ func TestStandaloneAnalysisBackupRetention(t *testing.T) {
 		newMade       bool
 	}{
 		{"success", "", 2, true},
-		{"pre-bridge analyser failure", "", 2, true},
+		{"pre-bridge analyser failure", "", 0, true},
 		{"all analysers fail", "", 0, true},
 		{"backup error", "backup failed", 0, false},
 		{"write error", "write failed", 0, true},

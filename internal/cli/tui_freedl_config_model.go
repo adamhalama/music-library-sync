@@ -60,7 +60,7 @@ func (m tuiFreeDLModel) resolveFreeDLConfigPath() string {
 		if err == nil {
 			return path
 		}
-		return strings.TrimSpace(m.app.Opts.FreeDLConfigPath)
+		return ""
 	}
 	path, err := freedl.UserConfigPath()
 	if err != nil {

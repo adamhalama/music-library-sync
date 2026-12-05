@@ -43,6 +43,16 @@ func pruneBackups(backupRoot, dbDir, newBackup string, remove func(string) error
 		statErr != nil || !info.IsDir() || unsafeBackupRoot(root, live, home, info) {
 		return BackupPruneResult{Warnings: []string{fmt.Sprintf("skipped old backup cleanup: unsafe backup root %q", backupRoot)}}
 	}
+	libraries, err := liveRekordboxLibraries()
+	if err != nil {
+		return BackupPruneResult{Warnings: []string{fmt.Sprintf("skipped old backup cleanup: could not inspect live Rekordbox libraries: %v", err)}}
+	}
+	resolvedRoot, resolveErr := filepath.EvalSymlinks(root)
+	for _, library := range libraries {
+		if backupPathsOverlap(root, library.configuredDir) || resolveErr == nil && backupPathsOverlap(resolvedRoot, library.dir) {
+			return BackupPruneResult{Warnings: []string{fmt.Sprintf("skipped old backup cleanup: backup root overlaps live Rekordbox library %q", library.configuredDir)}}
+		}
+	}
 
 	newPath, err := filepath.Abs(newBackup)
 	if strings.TrimSpace(newBackup) == "" || err != nil || filepath.Dir(newPath) != root {

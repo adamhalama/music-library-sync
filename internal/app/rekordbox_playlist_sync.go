@@ -284,6 +284,13 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	if err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
 	}
+	effectiveBackupDir := resolved.BackupDir
+	if strings.TrimSpace(req.BackupDir) == "" && strings.TrimSpace(plan.BackupDir) != "" {
+		effectiveBackupDir, err = config.ExpandPath(plan.BackupDir)
+		if err != nil {
+			return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("resolve plan backup dir: %w", err)
+		}
+	}
 	resolved, err = u.ensureRuntime(ctx, resolved, pyruntime.Request{
 		Config:         cfg,
 		PythonBin:      req.PythonBin,
@@ -292,13 +299,6 @@ func (u RekordboxPlaylistSyncUseCase) Apply(ctx context.Context, req RekordboxPl
 	})
 	if err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err
-	}
-	effectiveBackupDir := resolved.BackupDir
-	if strings.TrimSpace(req.BackupDir) == "" && strings.TrimSpace(plan.BackupDir) != "" {
-		effectiveBackupDir, err = config.ExpandPath(plan.BackupDir)
-		if err != nil {
-			return RekordboxPlaylistSyncApplyResult{}, fmt.Errorf("resolve plan backup dir: %w", err)
-		}
 	}
 	if err := u.checkClosed(ctx, plan.RekordboxDBDir); err != nil {
 		return RekordboxPlaylistSyncApplyResult{}, err

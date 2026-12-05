@@ -998,8 +998,9 @@ func ValidateLibraryCopy(dbDir string) error {
 }
 
 type liveRekordboxLibrary struct {
-	dir      string
-	database string
+	configuredDir string // Preserve the path before resolving symlinks for backup cleanup.
+	dir           string
+	database      string
 }
 
 // liveRekordboxLibraries returns the default library and the locations recorded
@@ -1077,11 +1078,12 @@ func liveRekordboxLibraries() ([]liveRekordboxLibrary, error) {
 	libraries := make([]liveRekordboxLibrary, 0, len(databases))
 	seen := map[liveRekordboxLibrary]struct{}{}
 	for _, database := range databases {
-		dir := filepath.Dir(database)
+		configuredDir := filepath.Dir(database)
+		dir := configuredDir
 		if real, e := filepath.EvalSymlinks(dir); e == nil {
 			dir = real
 		}
-		library := liveRekordboxLibrary{dir: dir, database: filepath.Join(dir, filepath.Base(database))}
+		library := liveRekordboxLibrary{configuredDir: configuredDir, dir: dir, database: filepath.Join(dir, filepath.Base(database))}
 		if _, ok := seen[library]; ok {
 			continue
 		}

@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+func TestExpandPathRejectsEmptyExpansion(t *testing.T) {
+	t.Setenv("UDL_TEST_EMPTY_PATH", "")
+	if path, err := ExpandPath("$UDL_TEST_EMPTY_PATH"); err == nil || path != "" {
+		t.Fatalf("ExpandPath returned %q, %v for an empty expansion", path, err)
+	}
+	if path, err := ExpandPath(""); err != nil || path != "" {
+		t.Fatalf("ExpandPath returned %q, %v for an empty input", path, err)
+	}
+}
+
 func TestResolveTargetDirResolvesExistingParentOfMissingFolder(t *testing.T) {
 	target, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

@@ -258,6 +258,11 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	if applied.Aborted != "" {
 		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
 	}
+	for _, row := range planned.Tracks {
+		if row.Status == "failed" {
+			return planned, nil
+		}
+	}
 	if req.backupTaken == "" && verified {
 		prune := playlistsync.PruneBackups(req.BackupDir, req.DBDir, planned.BackupPath)
 		planned.BackupPrune = &prune

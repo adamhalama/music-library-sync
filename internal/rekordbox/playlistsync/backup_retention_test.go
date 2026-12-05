@@ -2,6 +2,7 @@ package playlistsync
 
 import (
 	"errors"
+	"html"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ func backupDir(t *testing.T, root, stamp string) string {
 }
 
 func TestPruneBackupsKeepsNewestFiveByName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	var paths []string
 	for i := 1; i <= 7; i++ {
@@ -51,6 +53,7 @@ func TestPruneBackupsKeepsNewestFiveByName(t *testing.T) {
 }
 
 func TestPruneBackupsDoesNothingWithFiveOrFewer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	var newest string
 	for i := 1; i <= 5; i++ {
@@ -63,6 +66,7 @@ func TestPruneBackupsDoesNothingWithFiveOrFewer(t *testing.T) {
 }
 
 func TestPruneBackupsKeepsNewBackupDespiteFutureDatedFolders(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	for i := 1; i <= 5; i++ {
 		backupDir(t, root, time.Date(2026, 1, i, 0, 0, 0, 0, time.UTC).Format(backupLayout))
@@ -79,6 +83,7 @@ func TestPruneBackupsKeepsNewBackupDespiteFutureDatedFolders(t *testing.T) {
 }
 
 func TestPruneBackupsIgnoresNonCandidatesAndSymlink(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	newBackup := backupDir(t, root, "20260107-000000")
 	for i := 1; i <= 6; i++ {
@@ -89,6 +94,7 @@ func TestPruneBackupsIgnoresNonCandidatesAndSymlink(t *testing.T) {
 		"other-prefix-20240105-000000",
 		backupPrefix + "20241301-000000",
 		backupPrefix + "20240104-0000000",
+		backupPrefix + "20240104-000000.1",
 		backupPrefix + "20240103-000000 ",
 		"rekordbox-dir-other",
 	}
@@ -167,7 +173,40 @@ func TestPruneBackupsRootGuards(t *testing.T) {
 	}
 }
 
+func TestPruneBackupsProtectsConfiguredRekordboxLibrary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, copyDir := t.TempDir(), t.TempDir()
+	live := backupDir(t, root, "20260101-000000")
+	var newest string
+	for i := 2; i <= 6; i++ {
+		newest = backupDir(t, root, time.Date(2026, 1, i, 0, 0, 0, 0, time.UTC).Format(backupLayout))
+	}
+	settings := filepath.Join(home, "Library", "Application Support", "Pioneer", "rekordbox6", "rekordbox3.settings")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(live, "library-link")
+	if err := os.Symlink(t.TempDir(), alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, configured := range []string{live, alias} {
+		payload := `<PROPERTIES><VALUE name="masterDbDirectory" val="` + html.EscapeString(configured) + `"/></PROPERTIES>`
+		if err := os.WriteFile(settings, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := PruneBackups(root, copyDir, newest)
+		if len(result.Deleted) != 0 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "overlaps live Rekordbox library") {
+			t.Fatalf("expected cleanup to skip the live library %s: %+v", configured, result)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 6 {
+			t.Fatalf("expected all six backups to remain: %v, %v", entries, err)
+		}
+	}
+}
+
 func TestPruneBackupsRequiresAValidNewBackup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root, live := t.TempDir(), t.TempDir()
 	for i := 1; i <= 7; i++ {
 		backupDir(t, root, time.Date(2026, 1, i, 0, 0, 0, 0, time.UTC).Format(backupLayout))
@@ -192,6 +231,7 @@ func TestPruneBackupsRequiresAValidNewBackup(t *testing.T) {
 }
 
 func TestPruneBackupsDeleteErrorContinues(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	var paths []string
 	for i := 1; i <= 7; i++ {
