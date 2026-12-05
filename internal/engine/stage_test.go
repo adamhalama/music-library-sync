@@ -389,7 +389,66 @@ func TestLibraryScansSkipStages(t *testing.T) {
 	}
 }
 
-func TestDownloadStageRejectsSymlinksTraversalAndTemporaryFiles(t *testing.T) {
+func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "filenames")
+	source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl"}
+	stage, err := openSCDLDownloadStage(source, config.Defaults{StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := &captureEventEmitter{}
+	syncer := NewSyncer(nil, noOpRunner{}, events)
+	finished := []string{"song.temp.mp3", ".udl-cover.mp3", "song.tmp", "song.lock", "song.download", "album.part-fragment/song.mp3"}
+	skipped := []string{"song.mp3.part", "song.mp3.ytdl", "song.mp3.part-Frag12", "song.mp3.crdownload", ".udl-private/hidden.mp3"}
+	var completed, wantState, archive, wantArchive strings.Builder
+	for i, name := range append(append([]string{}, finished...), skipped...) {
+		id := i + 1
+		path := filepath.Join(stage.dir, filepath.FromSlash(name))
+		stageTestWrite(t, path, "audio")
+		fmt.Fprintf(&completed, "%q\t%q\n", fmt.Sprint(id), path)
+		fmt.Fprintf(&archive, "soundcloud %d\n", id)
+		if i < len(finished) {
+			fmt.Fprintf(&wantState, "soundcloud %d %s\n", id, filepath.Join(stage.target, filepath.FromSlash(name)))
+			fmt.Fprintf(&wantArchive, "soundcloud %d\n", id)
+		}
+	}
+	external := filepath.Join(t.TempDir(), "outside.mp3")
+	stageTestWrite(t, external, "outside audio")
+	fmt.Fprintf(&completed, "%q\t%q\n", "99", external)
+	stageTestWrite(t, stage.statePath, "soundcloud 99 "+external+"\n")
+	stageTestWrite(t, stage.archivePath, archive.String()+"soundcloud 99\n")
+	stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), completed.String())
+	if err := stage.saveArchiveBaseline(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.finish(syncer, source.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	syncer.cleanupDownloadStage(source.ID, stage.downloadStage)
+	for _, name := range finished {
+		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, name := range append(skipped, SCDLCompletedFile, scdlArchiveBaselineFile) {
+		stageTestAbsent(t, filepath.Join(target, filepath.FromSlash(name)))
+		path := filepath.Join(stage.dir, filepath.FromSlash(name))
+		if !stageTestEvent(events.events, output.LevelWarn, fmt.Sprintf("discarding staged file %q", path)) {
+			t.Errorf("missing warning for %s", name)
+		}
+	}
+	if !stageTestEvent(events.events, output.LevelWarn, "invalid completed scdl path "+fmt.Sprintf("%q", external)) {
+		t.Error("missing warning for the out-of-stage completion")
+	}
+	if got := stageTestRead(t, stage.statePath); got != wantState.String() {
+		t.Errorf("unexpected sync state %q", got)
+	}
+	if got := stageTestRead(t, stage.archivePath); got != wantArchive.String() {
+		t.Errorf("unexpected archive %q", got)
+	}
+}
+
+func TestDownloadStageRejectsSymlinksAndUnsafeComponents(t *testing.T) {
 	target := t.TempDir()
 	stage, err := openDownloadStage(target, "sample")
 	if err != nil {
@@ -400,7 +459,10 @@ func TestDownloadStageRejectsSymlinksTraversalAndTemporaryFiles(t *testing.T) {
 	if err := os.Symlink(external, filepath.Join(stage.dir, "nested")); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"nested/track.flac", "nested/../track.flac", "../track.flac", "track.temp.mp3", "track.part", "track.lock"} {
+	for _, name := range []string{"real/track.flac", ".udl-private/track.flac", "track\t.flac"} {
+		stageTestWrite(t, filepath.Join(stage.dir, filepath.FromSlash(name)), "audio")
+	}
+	for _, rel := range []string{"nested/track.flac", "nested/../track.flac", "../track.flac", "real//track.flac", ".udl-private/track.flac", "track\t.flac"} {
 		if _, err := stage.publish(filepath.FromSlash(rel), "track.flac"); err == nil {
 			t.Errorf("published unsafe path %s", rel)
 		}

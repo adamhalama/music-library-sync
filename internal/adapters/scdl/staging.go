@@ -17,10 +17,6 @@ func validateStageDir(stage string) error {
 }
 
 func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
-	names := map[string]string{
-		"--name-format":          "[%(id)s] %(uploader)s - %(title)s.%(ext)s",
-		"--playlist-name-format": "%(playlist_index)s. %(uploader)s - %(title)s.%(ext)s",
-	}
 	var args []string
 	for i := 0; i < len(extra); i++ {
 		name, value, inline := strings.Cut(extra[i], "=")
@@ -33,14 +29,10 @@ func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
 			if value == "" || strings.HasPrefix(value, "-") {
 				return nil, fmt.Errorf("scdl adapter.extra_args requires a value for %s", name)
 			}
-			if _, isTemplate := names[name]; isTemplate {
-				if !safeNameFormat(value) {
-					return nil, fmt.Errorf("scdl staging requires a relative template for %s", name)
-				}
-				names[name] = value
-			} else {
-				args = append(args, name, value)
+			if (name == "--name-format" || name == "--playlist-name-format") && !safeNameFormat(value) {
+				return nil, fmt.Errorf("scdl staging requires a relative template for %s", name)
 			}
+			args = append(args, name, value)
 		case "-a", "-f", "-C", "-t", "-p", "-r", "-c", "--force-metadata", "--addtimestamp", "--addtofile",
 			"--debug", "--error", "--extract-artist", "--hide-progress", "--hidewarnings", "--no-playlist-folder",
 			"--onlymp3", "--flac", "--no-album-tag", "--original-art", "--original-name", "--original-metadata",
@@ -53,7 +45,7 @@ func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
 			return nil, fmt.Errorf("scdl staging cannot safely use adapter.extra_args %q", name)
 		}
 	}
-	return append(args, "--path", stage, "--name-format", names["--name-format"], "--playlist-name-format", names["--playlist-name-format"]), nil
+	return append(args, "--path", stage), nil
 }
 
 func safeNameFormat(value string) bool {

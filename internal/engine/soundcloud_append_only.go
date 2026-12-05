@@ -164,7 +164,7 @@ func (s *Syncer) runSoundCloudAppendOnly(
 			}
 		}
 		// Isolate each subsequent track from files this invocation could not publish.
-		if err := os.RemoveAll(stageTarget); err != nil {
+		if err := s.discardDownloadStage(source.ID, stageTarget); err != nil {
 			return fail(err)
 		}
 		if err := os.Mkdir(stageTarget, 0o700); err != nil {
@@ -199,6 +199,9 @@ func publishAppendOnlySoundCloudTrack(stage, target, statePath, archivePath stri
 	}
 	staged := downloadStage{dir: stage, target: target}
 	name := filepath.Base(path)
+	if isIncompleteStageFile(name) {
+		return fmt.Errorf("downloaded file %q is incomplete", name)
+	}
 	if _, err := staged.regularPath(name); err != nil {
 		return err
 	}
