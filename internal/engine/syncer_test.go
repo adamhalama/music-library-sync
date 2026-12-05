@@ -24,9 +24,13 @@ func (a fakeAdapter) MinVersion() string                        { return "1.0.0"
 func (a fakeAdapter) RequiredEnv(source config.Source) []string { return nil }
 func (a fakeAdapter) Validate(source config.Source) error       { return nil }
 func (a fakeAdapter) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (ExecSpec, error) {
+	args := []string{"run", source.ID}
+	if source.DownloadStageDir != "" {
+		args = append(args, source.DownloadStageDir)
+	}
 	return ExecSpec{
 		Bin:            "fakebin",
-		Args:           []string{"run", source.ID},
+		Args:           args,
 		Dir:            source.TargetDir,
 		Timeout:        timeout,
 		DisplayCommand: "fakebin run " + source.ID,
@@ -61,10 +65,10 @@ func (e *captureEventEmitter) Emit(event output.Event) error {
 type interruptedRunnerWithArtifacts struct{}
 
 func (interruptedRunnerWithArtifacts) Run(ctx context.Context, spec ExecSpec) ExecResult {
-	_ = os.WriteFile(filepath.Join(spec.Dir, "track.m4a.part"), []byte("partial"), 0o644)
-	_ = os.WriteFile(filepath.Join(spec.Dir, "track.m4a.ytdl"), []byte("state"), 0o644)
-	_ = os.WriteFile(filepath.Join(spec.Dir, "123456.scdl.lock"), []byte("lock"), 0o644)
-	_ = os.WriteFile(filepath.Join(spec.Dir, "track.jpg"), []byte("thumb"), 0o644)
+	_ = os.WriteFile(filepath.Join(spec.Args[2], "track.m4a.part"), []byte("partial"), 0o644)
+	_ = os.WriteFile(filepath.Join(spec.Args[2], "track.m4a.ytdl"), []byte("state"), 0o644)
+	_ = os.WriteFile(filepath.Join(spec.Args[2], "123456.scdl.lock"), []byte("lock"), 0o644)
+	_ = os.WriteFile(filepath.Join(spec.Args[2], "track.jpg"), []byte("thumb"), 0o644)
 	return ExecResult{ExitCode: 130, Interrupted: true}
 }
 
@@ -75,12 +79,12 @@ type sequenceRunner struct {
 
 func (r *sequenceRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	r.specs = append(r.specs, spec)
-	if len(r.results) == 0 {
-		return ExecResult{ExitCode: 0}
+	var result ExecResult
+	if len(r.results) > 0 {
+		result = r.results[0]
+		r.results = r.results[1:]
 	}
-	result := r.results[0]
-	r.results = r.results[1:]
-	return result
+	return fakeDeemixDownload(spec, result)
 }
 
 type freeDownloadRunner struct {
@@ -125,7 +129,7 @@ func (r *cacheInspectRunner) Run(ctx context.Context, spec ExecSpec) ExecResult 
 	if !strings.Contains(string(payload), r.expectSnippet) {
 		r.t.Fatalf("expected cache %s to include %q, got %q", cachePath, r.expectSnippet, string(payload))
 	}
-	return ExecResult{ExitCode: 0}
+	return fakeDeemixDownload(spec, ExecResult{})
 }
 
 type observerLineRunner struct {
@@ -174,7 +178,7 @@ func (a fakeDeemixAdapter) MinVersion() string                        { return "
 func (a fakeDeemixAdapter) RequiredEnv(source config.Source) []string { return nil }
 func (a fakeDeemixAdapter) Validate(source config.Source) error       { return nil }
 func (a fakeDeemixAdapter) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (ExecSpec, error) {
-	args := []string{source.URL}
+	args := []string{source.URL, "--path", source.DownloadStageDir}
 	return ExecSpec{
 		Bin:            "deemix",
 		Args:           args,
@@ -182,6 +186,16 @@ func (a fakeDeemixAdapter) BuildExecSpec(source config.Source, defaults config.D
 		Timeout:        timeout,
 		DisplayCommand: "deemix " + strings.Join(args, " "),
 	}, nil
+}
+
+func fakeDeemixDownload(spec ExecSpec, result ExecResult) ExecResult {
+	if spec.Bin != "deemix" || result.ExitCode != 0 || result.Interrupted {
+		return result
+	}
+	if err := os.WriteFile(filepath.Join(spec.Args[2], filepath.Base(spec.Args[0])+".flac"), []byte("complete audio"), 0o644); err != nil {
+		return ExecResult{ExitCode: 1, Err: err}
+	}
+	return result
 }
 
 func TestNewSyncerRegistersBuiltInPlanProviders(t *testing.T) {
@@ -471,9 +485,7 @@ func TestSyncerInterruptedCleansNewPartialArtifacts(t *testing.T) {
 	if _, statErr := os.Stat(preexistingPart); statErr != nil {
 		t.Fatalf("expected preexisting artifact to be preserved, stat err=%v", statErr)
 	}
-	if !strings.Contains(buf.String(), "cleaned") {
-		t.Fatalf("expected cleanup message in output, got %s", buf.String())
-	}
+	assertNoDownloadStages(t, targetDir)
 }
 
 func TestResolveAskOnExisting_UsesConfigWhenFlagUnset(t *testing.T) {
@@ -1863,7 +1875,6 @@ func TestSyncerSoundCloudFreeDLRunsSeparateFlowAndUpdatesStateArchive(t *testing
 	origOpenBrowser := openURLInBrowserFn
 	origDetectBrowserDownload := detectBrowserDownloadedFileFn
 	origBrowserDownloadsDir := browserDownloadsDirFn
-	origMoveBrowserDownload := moveDownloadedMediaToTargetFn
 	t.Cleanup(func() {
 		enumerateSoundCloudTracksFn = origEnumerate
 		fetchSoundCloudFreeDownloadMetadataFn = origFetchFree
@@ -1871,7 +1882,6 @@ func TestSyncerSoundCloudFreeDLRunsSeparateFlowAndUpdatesStateArchive(t *testing
 		openURLInBrowserFn = origOpenBrowser
 		detectBrowserDownloadedFileFn = origDetectBrowserDownload
 		browserDownloadsDirFn = origBrowserDownloadsDir
-		moveDownloadedMediaToTargetFn = origMoveBrowserDownload
 	})
 
 	tracks := []soundCloudRemoteTrack{
@@ -1908,7 +1918,6 @@ func TestSyncerSoundCloudFreeDLRunsSeparateFlowAndUpdatesStateArchive(t *testing
 		}
 		return path, nil
 	}
-	moveDownloadedMediaToTargetFn = moveDownloadedMediaToTarget
 
 	runner := &freeDownloadRunner{}
 	syncer := NewSyncer(
@@ -2002,7 +2011,6 @@ func TestSyncerSoundCloudFreeDLOldestFirstReversesBrowserHandoffOrder(t *testing
 	origOpenBrowser := openURLInBrowserFn
 	origDetectBrowserDownload := detectBrowserDownloadedFileFn
 	origBrowserDownloadsDir := browserDownloadsDirFn
-	origMoveBrowserDownload := moveDownloadedMediaToTargetFn
 	t.Cleanup(func() {
 		enumerateSoundCloudTracksFn = origEnumerate
 		fetchSoundCloudFreeDownloadMetadataFn = origFetchFree
@@ -2010,7 +2018,6 @@ func TestSyncerSoundCloudFreeDLOldestFirstReversesBrowserHandoffOrder(t *testing
 		openURLInBrowserFn = origOpenBrowser
 		detectBrowserDownloadedFileFn = origDetectBrowserDownload
 		browserDownloadsDirFn = origBrowserDownloadsDir
-		moveDownloadedMediaToTargetFn = origMoveBrowserDownload
 	})
 
 	tracks := []soundCloudRemoteTrack{
@@ -2048,7 +2055,6 @@ func TestSyncerSoundCloudFreeDLOldestFirstReversesBrowserHandoffOrder(t *testing
 		}
 		return path, nil
 	}
-	moveDownloadedMediaToTargetFn = moveDownloadedMediaToTarget
 
 	runner := &freeDownloadRunner{}
 	syncer := NewSyncer(
@@ -2377,7 +2383,6 @@ func TestSyncerSoundCloudFreeDLUsesBrowserFallbackForHypeddit(t *testing.T) {
 	origOpenBrowser := openURLInBrowserFn
 	origDetectBrowserDownload := detectBrowserDownloadedFileFn
 	origBrowserDownloadsDir := browserDownloadsDirFn
-	origMoveBrowserDownload := moveDownloadedMediaToTargetFn
 	t.Cleanup(func() {
 		enumerateSoundCloudTracksFn = origEnumerate
 		fetchSoundCloudFreeDownloadMetadataFn = origFetchFree
@@ -2385,7 +2390,6 @@ func TestSyncerSoundCloudFreeDLUsesBrowserFallbackForHypeddit(t *testing.T) {
 		openURLInBrowserFn = origOpenBrowser
 		detectBrowserDownloadedFileFn = origDetectBrowserDownload
 		browserDownloadsDirFn = origBrowserDownloadsDir
-		moveDownloadedMediaToTargetFn = origMoveBrowserDownload
 	})
 
 	enumerateSoundCloudTracksFn = func(ctx context.Context, source config.Source) ([]soundCloudRemoteTrack, error) {
@@ -2420,7 +2424,6 @@ func TestSyncerSoundCloudFreeDLUsesBrowserFallbackForHypeddit(t *testing.T) {
 		}
 		return downloadedPath, nil
 	}
-	moveDownloadedMediaToTargetFn = moveDownloadedMediaToTarget
 
 	runner := &freeDownloadRunner{}
 	syncer := NewSyncer(
@@ -2496,7 +2499,6 @@ func TestSyncerSoundCloudFreeDLSkipsHypedditTimeoutAndContinues(t *testing.T) {
 	origOpenBrowser := openURLInBrowserFn
 	origDetectBrowserDownload := detectBrowserDownloadedFileFn
 	origBrowserDownloadsDir := browserDownloadsDirFn
-	origMoveBrowserDownload := moveDownloadedMediaToTargetFn
 	t.Cleanup(func() {
 		enumerateSoundCloudTracksFn = origEnumerate
 		fetchSoundCloudFreeDownloadMetadataFn = origFetchFree
@@ -2504,7 +2506,6 @@ func TestSyncerSoundCloudFreeDLSkipsHypedditTimeoutAndContinues(t *testing.T) {
 		openURLInBrowserFn = origOpenBrowser
 		detectBrowserDownloadedFileFn = origDetectBrowserDownload
 		browserDownloadsDirFn = origBrowserDownloadsDir
-		moveDownloadedMediaToTargetFn = origMoveBrowserDownload
 	})
 
 	enumerateSoundCloudTracksFn = func(ctx context.Context, source config.Source) ([]soundCloudRemoteTrack, error) {
@@ -2541,7 +2542,6 @@ func TestSyncerSoundCloudFreeDLSkipsHypedditTimeoutAndContinues(t *testing.T) {
 		}
 		return path, nil
 	}
-	moveDownloadedMediaToTargetFn = moveDownloadedMediaToTarget
 
 	runner := &freeDownloadRunner{}
 	syncer := NewSyncer(

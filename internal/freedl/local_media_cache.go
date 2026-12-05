@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 const (
-	localMediaCacheSchema  = 1
+	localMediaCacheSchema  = 2
 	localMediaProbeWorkers = 4
 )
 
@@ -202,6 +204,9 @@ func discoverLocalMedia(root string) ([]localMediaCandidate, map[string]int, err
 	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if path != root && entry.IsDir() && fileops.IsStagingDirName(entry.Name()) {
+			return filepath.SkipDir
 		}
 		if entry.IsDir() || !isMediaExt(filepath.Ext(entry.Name())) {
 			return nil

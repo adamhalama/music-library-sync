@@ -52,6 +52,13 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		return engine.ExecSpec{}, err
 	}
 
+	if source.DownloadStageDir != "" {
+		if err := validateStagingArgs(source.Adapter.ExtraArgs); err != nil {
+			return engine.ExecSpec{}, err
+		}
+		targetDir = source.DownloadStageDir
+	}
+
 	if _, err := config.ResolveStateFile(defaults.StateDir, source.StateFile); err != nil {
 		return engine.ExecSpec{}, err
 	}
@@ -127,4 +134,27 @@ func containsArg(args []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// Keep the portable runtime and download destination under the engine's control.
+func validateStagingArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		name, value, inline := strings.Cut(args[i], "=")
+		switch name {
+		case "--portable":
+			if !inline {
+				continue
+			}
+		case "--bitrate", "-b":
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if value != "" && !strings.HasPrefix(value, "-") {
+				continue
+			}
+		}
+		return fmt.Errorf("deemix staging cannot safely use adapter.extra_args %q", name)
+	}
+	return nil
 }

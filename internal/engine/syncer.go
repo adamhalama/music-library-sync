@@ -241,97 +241,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			continue
 		}
 
-		sourceForExec := source
-		stateSwap := soundCloudStateSwap{}
-		var sourcePreflight *SoundCloudPreflight
-		plannedSoundCloudTracks := []soundCloudRemoteTrack{}
-		var spotifyDeemixPlan *spotifyDeemixExecutionPlan
-		downloadOrder := DownloadOrderNewestFirst
-		if opts.Plan {
-			sourcePlan, planErr := s.prepareSourcePlan(ctx, cfg, source, opts)
-			if planErr != nil {
-				if errors.Is(planErr, ErrInterrupted) {
-					result.Interrupted = true
-					break
-				}
-				result.Failed++
-				result.Attempted++
-				if errors.Is(planErr, exec.ErrNotFound) ||
-					errors.Is(planErr, auth.ErrSpotifyCredentialsNotFound) ||
-					errors.Is(planErr, auth.ErrDeemixARLNotFound) {
-					result.DependencyFailures++
-				}
-				_ = s.Emitter.Emit(output.Event{
-					Timestamp: s.Now(),
-					Level:     output.LevelError,
-					Event:     output.EventSourceFailed,
-					SourceID:  source.ID,
-					Message:   fmt.Sprintf("[%s] plan preflight failed: %v", source.ID, planErr),
-				})
-				if !cfg.Defaults.ContinueOnError {
-					break
-				}
-				continue
-			}
-			sourceForExec = sourcePlan.SourceForExec
-			stateSwap = sourcePlan.StateSwap
-			sourcePreflight = sourcePlan.SourcePreflight
-			plannedSoundCloudTracks = append([]soundCloudRemoteTrack{}, sourcePlan.PlannedSoundCloudTracks...)
-			spotifyDeemixPlan = sourcePlan.SpotifyDeemixPlan
-			downloadOrder = sourcePlan.DownloadOrder
-		} else if source.Type == config.SourceTypeSoundCloud {
-			plan, planErr := s.prepareSoundCloudExecutionPlan(ctx, cfg, source, opts)
-			if planErr != nil {
-				if errors.Is(planErr, ErrInterrupted) || ctx.Err() != nil {
-					result.Interrupted = true
-					break
-				}
-				result.Failed++
-				result.Attempted++
-				if errors.Is(planErr, exec.ErrNotFound) {
-					result.DependencyFailures++
-				}
-				_ = s.Emitter.Emit(output.Event{
-					Timestamp: s.Now(),
-					Level:     output.LevelError,
-					Event:     output.EventSourceFailed,
-					SourceID:  source.ID,
-					Message:   fmt.Sprintf("[%s] soundcloud preflight failed: %v", source.ID, planErr),
-				})
-				if !cfg.Defaults.ContinueOnError {
-					break
-				}
-				continue
-			}
-			sourceForExec = plan.Source
-			stateSwap = plan.StateSwap
-			sourcePreflight = plan.Preflight
-			plannedSoundCloudTracks = append([]soundCloudRemoteTrack{}, plan.PlannedTracks...)
-			downloadOrder = plan.DownloadOrder
-		}
-
-		if sourcePreflight != nil {
-			s.emitSourcePreflightSummary(source, sourcePreflight, downloadOrder)
-			for _, track := range sourcePreflight.SkippedLongTracks {
-				track.SourceID = source.ID
-				result.SkippedLongTracks = append(result.SkippedLongTracks, track)
-				s.emitSoundCloudLongTrack(track, false)
-			}
-		}
-
-		flowOutcome := s.runSource(
-			ctx,
-			cfg,
-			source,
-			adapter,
-			sourceForExec,
-			sourcePreflight,
-			plannedSoundCloudTracks,
-			spotifyDeemixPlan,
-			stateSwap,
-			downloadOrder,
-			opts,
-		)
+		flowOutcome := s.planAndRunSource(ctx, cfg, source, adapter, opts)
 		applySourceOutcome(&result, flowOutcome)
 		if flowOutcome.Stop {
 			break
@@ -365,6 +275,108 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 	}
 
 	return result, nil
+}
+
+func (s *Syncer) planAndRunSource(ctx context.Context, cfg config.Config, source config.Source, adapter Adapter, opts SyncOptions) sourceRunOutcome {
+	switch source.Adapter.Kind {
+	case "scdl", "scdl-freedl", "deemix":
+		statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
+		if err != nil {
+			return s.sourceSetupFailure(cfg, source.ID, "resolve lock path", err)
+		}
+		lockPath := statePath + ".lock"
+		lock, busy, err := trySourceLock(lockPath)
+		if busy {
+			return s.sourceSetupFailure(cfg, source.ID, "", fmt.Errorf("source %s is already syncing in another udl process (lock %s)", source.ID, lockPath))
+		}
+		if err != nil {
+			return s.sourceSetupFailure(cfg, source.ID, "lock source state", err)
+		}
+		defer lock.release()
+		if lock.inherited != nil {
+			ctx = context.WithValue(ctx, sourceLockContextKey{}, lock.inherited)
+		}
+		if err := s.recoverDownloadStages(cfg.Defaults, source, !opts.DryRun); err != nil {
+			return s.sourceSetupFailure(cfg, source.ID, "recover download stages", err)
+		}
+	}
+
+	sourceForExec := source
+	stateSwap := soundCloudStateSwap{}
+	var sourcePreflight *SoundCloudPreflight
+	plannedSoundCloudTracks := []soundCloudRemoteTrack{}
+	var spotifyDeemixPlan *spotifyDeemixExecutionPlan
+	downloadOrder := DownloadOrderNewestFirst
+	if opts.Plan {
+		sourcePlan, planErr := s.prepareSourcePlan(ctx, cfg, source, opts)
+		if planErr != nil {
+			if errors.Is(planErr, ErrInterrupted) {
+				return sourceRunOutcome{Interrupted: true, Stop: true}
+			}
+			return s.sourceSetupFailure(cfg, source.ID, "plan preflight failed", planErr)
+		}
+		sourceForExec = sourcePlan.SourceForExec
+		stateSwap = sourcePlan.StateSwap
+		sourcePreflight = sourcePlan.SourcePreflight
+		plannedSoundCloudTracks = append([]soundCloudRemoteTrack{}, sourcePlan.PlannedSoundCloudTracks...)
+		spotifyDeemixPlan = sourcePlan.SpotifyDeemixPlan
+		downloadOrder = sourcePlan.DownloadOrder
+	} else if source.Type == config.SourceTypeSoundCloud {
+		plan, planErr := s.prepareSoundCloudExecutionPlan(ctx, cfg, source, opts)
+		if planErr != nil {
+			if errors.Is(planErr, ErrInterrupted) || ctx.Err() != nil {
+				return sourceRunOutcome{Interrupted: true, Stop: true}
+			}
+			return s.sourceSetupFailure(cfg, source.ID, "soundcloud preflight failed", planErr)
+		}
+		sourceForExec = plan.Source
+		stateSwap = plan.StateSwap
+		sourcePreflight = plan.Preflight
+		plannedSoundCloudTracks = append([]soundCloudRemoteTrack{}, plan.PlannedTracks...)
+		downloadOrder = plan.DownloadOrder
+	}
+
+	var preflightSkips []SoundCloudLongTrack
+	if sourcePreflight != nil {
+		s.emitSourcePreflightSummary(source, sourcePreflight, downloadOrder)
+		for _, track := range sourcePreflight.SkippedLongTracks {
+			track.SourceID = source.ID
+			preflightSkips = append(preflightSkips, track)
+			s.emitSoundCloudLongTrack(track, false)
+		}
+	}
+
+	outcome := s.runSource(
+		ctx,
+		cfg,
+		source,
+		adapter,
+		sourceForExec,
+		sourcePreflight,
+		plannedSoundCloudTracks,
+		spotifyDeemixPlan,
+		stateSwap,
+		downloadOrder,
+		opts,
+	)
+	outcome.SkippedLongTracks = append(preflightSkips, outcome.SkippedLongTracks...)
+	return outcome
+}
+
+func (s *Syncer) sourceSetupFailure(cfg config.Config, sourceID, action string, err error) sourceRunOutcome {
+	message := err.Error()
+	if action != "" {
+		message = fmt.Sprintf("[%s] %s: %v", sourceID, action, err)
+	}
+	outcome := sourceRunOutcome{Attempted: 1, Failed: 1, Stop: !cfg.Defaults.ContinueOnError}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, auth.ErrSpotifyCredentialsNotFound) || errors.Is(err, auth.ErrDeemixARLNotFound) {
+		outcome.DependencyFailures++
+	}
+	_ = s.Emitter.Emit(output.Event{
+		Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed,
+		SourceID: sourceID, Message: message,
+	})
+	return outcome
 }
 
 func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) PlanProvider {
@@ -669,8 +681,30 @@ func (s *Syncer) runGenericAdapter(
 		timeout = opts.TimeoutOverride
 	}
 
+	var stage *scdlDownloadStage
+	if source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly && !opts.DryRun &&
+		(sourcePreflight == nil || sourcePreflight.PlannedDownloadCount > 0) {
+		var err error
+		stage, err = openSCDLDownloadStage(sourceForExec, cfg.Defaults)
+		if err != nil {
+			_ = cleanupTempStateFiles(stateSwap)
+			return s.sourceSetupFailure(cfg, source.ID, "prepare scdl staging", err)
+		}
+		defer s.cleanupDownloadStage(source.ID, stage.downloadStage)
+		if stateSwap.TempSyncPath == "" && stateSwap.TempArchivePath == "" {
+			if err := stage.saveArchiveBaseline(); err != nil {
+				return s.sourceSetupFailure(cfg, source.ID, "prepare scdl recovery", err)
+			}
+		}
+		sourceForExec.DownloadStageDir = stage.dir
+		sourceForExec.StateFile = stage.statePath
+		sourceForExec.DownloadArchivePath = stage.archivePath
+	}
 	spec, err := adapter.BuildExecSpec(sourceForExec, cfg.Defaults, timeout)
 	if err != nil {
+		if stage != nil {
+			_ = cleanupTempStateFiles(stateSwap)
+		}
 		outcome.Failed++
 		outcome.Attempted++
 		_ = s.Emitter.Emit(output.Event{
@@ -754,6 +788,9 @@ func (s *Syncer) runGenericAdapter(
 	})
 
 	cleanupSuffixes := artifactSuffixesForAdapter(source.Adapter.Kind)
+	if stage != nil || source.Sync.AppendOnly {
+		cleanupSuffixes = nil
+	}
 	preArtifacts := map[string]struct{}{}
 	if len(cleanupSuffixes) > 0 {
 		preArtifacts, err = snapshotArtifacts(spec.Dir, cleanupSuffixes)
@@ -793,9 +830,15 @@ func (s *Syncer) runGenericAdapter(
 		return outcome
 	}
 
-	execResult := s.Runner.Run(ctx, spec)
-	s.flushFlowParser(&flow, source)
-	if execResult.Interrupted {
+	finishStage := func(publish bool) error {
+		err := stage.finish(s, source.ID, publish)
+		if err != nil {
+			s.stageWarning(source.ID, fmt.Errorf("finalize scdl staging: %w", err))
+		}
+		return err
+	}
+	interruptDownload := func(execResult ExecResult) sourceRunOutcome {
+		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -817,6 +860,11 @@ func (s *Syncer) runGenericAdapter(
 			Details:   buildExecFailureDetails(source, spec, execResult),
 		})
 		return outcome
+	}
+	execResult := s.Runner.Run(ctx, spec)
+	s.flushFlowParser(&flow, source)
+	if execResult.Interrupted || (stage != nil || source.Sync.AppendOnly) && ctx.Err() != nil {
+		return interruptDownload(execResult)
 	}
 
 	if shouldRetrySpotifyWithUserAuth(sourceForExec, execResult, opts) {
@@ -915,6 +963,9 @@ func (s *Syncer) runGenericAdapter(
 		}
 		outcome.DurationFiltered = len(outcome.SkippedLongTracks) > 0 || flow.DurationFiltered
 		if sourcePreflight != nil && ctx.Err() != nil {
+			if stage != nil {
+				return interruptDownload(execResult)
+			}
 			outcome.Interrupted = true
 			outcome.Stop = true
 			if sourceForExec.AppendOnlyStaging {
@@ -932,6 +983,7 @@ func (s *Syncer) runGenericAdapter(
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
 		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
+		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -1018,6 +1070,10 @@ func (s *Syncer) runGenericAdapter(
 
 	if execResult.ExitCode != 0 {
 		if gracefulBreak {
+			if err := finishStage(true); err != nil {
+				_ = cleanupTempStateFiles(stateSwap)
+				return s.sourceSetupFailure(cfg, source.ID, "finalize scdl staging", err)
+			}
 			if err := commitTempStateFiles(stateSwap); err != nil {
 				outcome.Failed++
 				_ = s.Emitter.Emit(output.Event{
@@ -1052,6 +1108,7 @@ func (s *Syncer) runGenericAdapter(
 			return outcome
 		}
 
+		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -1073,6 +1130,11 @@ func (s *Syncer) runGenericAdapter(
 		})
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome
+	}
+
+	if err := finishStage(true); err != nil {
+		_ = cleanupTempStateFiles(stateSwap)
+		return s.sourceSetupFailure(cfg, source.ID, "finalize scdl staging", err)
 	}
 
 	if err := commitTempStateFiles(stateSwap); err != nil {
