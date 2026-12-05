@@ -280,16 +280,3 @@ func (stage downloadStage) stagedFiles() ([]string, error) {
 	})
 	return files, err
 }
-
-func (s *Syncer) publishDownloadFiles(sourceID string, stage downloadStage, files []string) map[string]string {
-	published := make(map[string]string, len(files))
-	for _, rel := range files {
-		path, err := stage.publish(rel, rel)
-		if err != nil {
-			s.stageWarning(sourceID, fmt.Errorf("staged file %s: %w", rel, err))
-			continue
-		}
-		published[rel] = path
-	}
-	return published
-}
