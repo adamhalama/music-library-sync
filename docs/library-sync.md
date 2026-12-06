@@ -1,0 +1,268 @@
+# Two-machine music library sync
+
+```text
+Mac $HOME/Music/downloaded  ←── Syncthing udl-music ──→  Linux /srv/udl-mirror/library
+  append-only folders       ←── udl over SSH ────────→    Navidrome read-only bind mount
+```
+
+Each machine uses its own absolute root. For example, `sets/demo.mp3` maps to `$HOME/Music/downloaded/sets/demo.mp3` on the Mac and `/srv/udl-mirror/library/sets/demo.mp3` on the server. Syncthing shares one `sendreceive` folder with `ignoreDelete: true` and `ignorePerms: true` on both devices, a two-second filesystem watcher delay, and staggered versioning in `.stversions` for up to 30 days. Syncthing versions files replaced by a remote device. A local unlink through `udl library delete` bypasses versioning. [File versioning](https://docs.syncthing.net/users/versioning.html)
+
+## UDL configuration
+
+Add this block to the Mac's UDL config. On the server, set `root` to `/srv/udl-mirror/library`, set `peer.root` to the Mac's full absolute path, and use the Mac's SSH alias for `peer.ssh_host`. `ssh_host: ""` selects a local peer for a test. Source `target_dir` values on each machine use that machine's own root. Run the Navidrome scan command and timer on the server, where the example lock path is available.
+
+```yaml
+library_sync:
+  root: ~/Music/downloaded
+  peer:
+    ssh_host: server
+    root: /srv/udl-mirror/library
+  syncthing:
+    folder_id: udl-music
+    api_url: http://127.0.0.1:8384
+    api_key_file: ~/.config/udl/syncthing-api-key  # or UDL_SYNCTHING_API_KEY
+  navidrome:
+    url: http://127.0.0.1:4533
+    username: admin
+    password_file: ~/.config/udl/navidrome-password  # or UDL_NAVIDROME_PASSWORD
+    scan_lock: /srv/udl-mirror/.navidrome-scan.lock
+    settle_seconds: 60
+    scan_after_sync: false
+```
+
+Set the key and password files to mode `0600` and keep them outside the music root. Use key-only SSH with `BatchMode yes`, a pinned host key and the intended account. The account must have the access needed to compare, transfer and delete files under the peer root. The old rsync forced-command key is for the old mirror workflow. Use a separate SSH identity for the new commands. Bind Syncthing's GUI and REST API to `127.0.0.1` with a GUI password. Keep Rekordbox, UDL state/archive files, Navidrome's database and service credentials outside both roots.
+
+The local `.stignore` excludes `.udl-*` anywhere, including staging paths and locks, plus `*.part`, `*.partial`, `*.tmp`, `*.ytdl`, `(?d).DS_Store` and `(?d)._*`. The `(?d)` prefix lets Syncthing clear that metadata when removing an otherwise empty directory. Every append-only source target has an anchored root-relative entry such as `/append-only-source`. Install the ignore file on both machines because Syncthing keeps it local. Only use `--replace-ignore` after reviewing the existing file and preserving a copy outside the music root. Update and check both devices whenever an append-only source is added. [Ignore patterns](https://docs.syncthing.net/users/ignoring.html)
+
+### Compare, delete and recover
+
+- `udl library status` lists files present on only one side, size mismatches in the regular share, case and Unicode variants, and Syncthing conflict copies. Exit `0` means no reported differences. Exit `5` means there are differences. A hand delete shows under the side that still has the file. Compare checksums separately to detect same-size byte differences.
+- `udl library delete <path>...` shows the local and peer paths and asks `[y/N]`. It deletes each approved path where present on both machines using the SSH peer mapping. Use the same command after a hand delete to finish the deletion, or restore the file from the remaining side if the deletion was accidental. `--no-input` declines deletion.
+- A `.sync-conflict-*` file preserves one of two concurrent edits. Compare both copies and keep the desired version. Use `udl library delete` on the unwanted copy. Recover a previous remote replacement from `.stversions` using the Syncthing GUI if needed.
+- `udl library append-only sync` copies missing append-only files both ways, checking provider IDs where available and SHA-256, staging before a no-clobber hard link. It reports name or content collisions and leaves existing files intact. It never deletes or renames tracks. A manual deletion in an append-only folder can be filled from the surviving copy at the next append-only sync.
+
+### Navidrome
+
+Mount `/srv/udl-mirror/library` read-only at the Mac's **absolute** path inside the Navidrome container. Fill `MAC_LIBRARY_PATH` with the expanded Mac root in the Compose environment. Set the same path for Navidrome's music folder so the CDJ companion can match the paths it already knows. Keep the existing data volume and put the following keys into the existing service definition.
+
+```yaml
+volumes:
+  - /srv/udl-mirror/library:${MAC_LIBRARY_PATH}:ro
+environment:
+  ND_MUSICFOLDER: ${MAC_LIBRARY_PATH}
+  ND_SCANNER_SCHEDULE: "0"
+  ND_SCANNER_WATCHERWAIT: "0"
+  ND_SUBSONIC_DEFAULTREPORTREALPATH: "true"
+```
+
+`udl library scan --wait-settled --if-changed` takes a shared `flock` at `library_sync.navidrome.scan_lock`, outside the root. It waits for the Syncthing folder to be idle and unchanged for `settle_seconds`, skips an unchanged folder, and waits for Navidrome's scan to finish. A server `udl sync` can request a scan after publishing with `scan_after_sync: true`. Give either trigger the same lock path. The current change marker is the Syncthing sequence. After an append-only transfer that should appear immediately in Navidrome, run `udl library scan --wait-settled` on the server to scan even if that sequence stayed the same. [Navidrome options](https://www.navidrome.org/docs/usage/configuration/options/)
+
+## Cutover
+
+Run in order. In the examples, `server` is the Linux SSH alias, `apt` is assumed for package installation on Linux, and the Syncthing service runs as the library account. Fill in the device IDs, actual state and Rekordbox directories, and the root-relative append-only path before setup. Repeat `--append-only` for every append-only directory. If there are none, omit those arguments on both configure and check.
+
+### 1. Retire the one-way writer
+
+The old Navidrome remote build runs `udl navidrome push` from a LaunchAgent every 15 minutes and at load. A successful `udl sync` can also call the mirror push. The push uses rsync `--delete-delay` and can remove server-only tracks. Retire both paths before enabling Syncthing. Pause any other scheduled UDL sync jobs while reconciling and cutting over.
+
+Find the jobs and read their exact `Label`, `ProgramArguments`, and config paths with `plutil -p`. Use the push job's exact file and label in the commands.
+
+```sh
+launchctl list | grep -i navidrome
+ls "$HOME/Library/LaunchAgents" | grep -i navidrome
+plutil -p "$HOME/Library/LaunchAgents/$push_plist"
+plutil -p "$HOME/Library/LaunchAgents/$export_plist"
+retired="$HOME/Library/RetiredLaunchAgents"
+mkdir -p "$retired"
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$push_plist" &&
+  mv -i "$HOME/Library/LaunchAgents/$push_plist" "$retired/" &&
+  ! launchctl print "gui/$(id -u)/$push_label"
+pgrep -fl 'udl.*navidrome push|rsync.*delete-delay'
+```
+
+Confirm the push job is absent and no push process remains. The old hook runs for a successful, non-dry sync when the standalone Navidrome feature config has top-level `enabled: true` and `mode: remote`. `internal/app/navidrome_postsync.go` gates the hook on sync success. `internal/navidrome/manager.go` checks `enabled` and chooses `SyncMirror` in remote mode. Set `enabled: false` in the old config used by normal sync jobs, or remove `enabled: true` from all applicable layers. The old default is `enabled: false`. Check `--navidrome-config` and `UDL_NAVIDROME_CONFIG` first. They select an explicit file. Otherwise the old build merges `$XDG_CONFIG_HOME/udl/navidrome.yaml` (default `$HOME/.config/udl/navidrome.yaml`) with `udl.navidrome.yaml` in its working directory.
+
+```sh
+old_navidrome_config="${XDG_CONFIG_HOME:-$HOME/.config}/udl/navidrome.yaml"
+# If the old job used an explicit file, set old_navidrome_config to it instead.
+cp -p "$old_navidrome_config" "$retired/navidrome.yaml.before-library-sync"
+"${EDITOR:-vi}" "$old_navidrome_config"
+grep -E '^(enabled|mode):' "$old_navidrome_config"
+```
+
+**Owner decision on the weekly export.** `udl navidrome export-db` is the only off-server copy of the database with stars, plays and playlists. The branch's client requests `udl-mirror export-db` over SSH, verifies the streamed SQLite payload, and writes under the Mac Navidrome `<data_dir>/server-db-exports` by default. Client state and the lock also live under `<data_dir>`. Check the actual `<data_dir>`, any `--out`, and the separately deployed server-side export handler before keeping the old job. The branch contains the client and no deployed handler. To keep the backup, pin the export job to an explicit old binary and a separate remote-mode config outside the music root. Keep its arguments limited to `navidrome export-db` and verify the resulting backup location. Alternatively, arrange a replacement off-server database backup and boot out the export job before replacing the old binary.
+
+```sh
+# If retiring the export, run after confirming the replacement backup.
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$export_plist" &&
+  mv -i "$HOME/Library/LaunchAgents/$export_plist" "$retired/" &&
+  ! launchctl print "gui/$(id -u)/$export_label"
+```
+
+Replace the ordinary Mac binary and update any jobs that used a different binary path. Install the same build at `/usr/local/bin/udl` on the server for the supplied scan unit. Build from this checkout, which has no legacy push hook. A dry run is a smoke check. The legacy build also skipped the hook during dry runs, so check the binary path and the source of the build as well.
+
+```sh
+type -a udl
+# Set udl_install to the exact ordinary executable path identified above.
+stage=$(mktemp -d)
+go build -o "$stage/udl" ./cmd/udl && "$stage/udl" library status --help &&
+  install -m 755 "$stage/udl" "$udl_install"
+rm -rf "$stage"
+command -v udl
+udl library status --help
+udl --config "$HOME/.config/udl/config.yaml" sync --dry-run
+```
+
+### 2. Compare the seed trees
+
+Add `library_sync` on both machines, test key-only SSH, and compare the trees before enabling Syncthing. Use the existing server mirror as a seed after both checks agree. The initial Syncthing scan hashes the whole library on each machine, so allow time and disk space for the index and retained versions.
+
+```sh
+ssh -o BatchMode=yes server 'test -d /srv/udl-mirror/library'
+udl library status
+shasum -a 256 "$HOME/Music/downloaded/sets/sample.mp3"
+ssh -o BatchMode=yes server 'sha256sum /srv/udl-mirror/library/sets/sample.mp3'
+```
+
+Repeat checksum comparisons for a sample across source folders. If status exits `5` or checksums differ, reconcile each difference while the old push is disabled. Preview unequal append-only folders with `udl library append-only sync --dry-run`, then use the append-only command to bring over missing files. Repeat `udl library status` and require exit `0` before proceeding.
+
+### 3. Configure the paused Syncthing folder on both devices
+
+The scripts target Syncthing v2.0.15 and require Bash, Python 3 and `jq`. Install Syncthing and confirm the version on each machine. For another Linux distribution, use its package manager or install the targeted release from Syncthing. The generated default GUI binds to `127.0.0.1:8384`. Set credentials before starting the service and verify the listen address afterward. For an existing service, stop it before using `generate` or set the GUI credentials in its settings. Keep the same Syncthing home when running CLI commands. [Syncthing CLI](https://docs.syncthing.net/users/syncthing.html) · [Folder settings](https://docs.syncthing.net/users/config.html) · [Ignore deletes](https://docs.syncthing.net/advanced/folder-ignoredelete.html)
+
+```sh
+# Mac
+brew install syncthing jq
+# Linux
+sudo apt install syncthing jq python3
+# Both, as the library account. Run the password commands in Bash.
+syncthing --version
+read -r -s -p 'Syncthing GUI password: ' syncthing_password
+printf '\n'
+test -n "$syncthing_password" &&
+  printf '%s\n' "$syncthing_password" | syncthing generate --gui-user admin --gui-password -
+unset syncthing_password
+# Mac
+brew services start syncthing
+# Linux
+systemctl --user enable --now syncthing.service
+# Both
+syncthing cli config gui dump-json | jq -e '.address == "127.0.0.1:8384" and (.user | length > 0) and (.password | length > 0)'
+syncthing cli show system | jq -r .myID
+```
+
+If the package lacks a user unit or `syncthing --version` lacks the v2 CLI shown here, install v2.0.15 with the package or release instructions before continuing. Use the peer device ID printed on the other machine. `--peer-address tcp://server:22000` can be used on the Mac if the peer has a reachable fixed address. Run the following separately from the checkout on each machine, with the local root and protected path arguments set for that machine.
+
+```sh
+# Mac
+root="$HOME/Music/downloaded"
+# Linux
+root=/srv/udl-mirror/library
+# Both. Use the value in UDL defaults.state_dir for state_dir, and the actual
+# Rekordbox directory or a designated external directory if unused.
+./deploy/syncthing/configure-folder.sh --root "$root" --peer-device "$peer_id" \
+  --state-dir "$state_dir" --rekordbox-dir "$rekordbox_dir" --append-only "$append_relative" &&
+./deploy/syncthing/check-folder.sh --append-only "$append_relative" &&
+test "$(syncthing cli config folders udl-music paused get)" = true
+```
+
+Verify both sets of checks pass before running the following on either machine. The checker verifies the exact local ignore file against the template and the supplied append-only paths. For a nondefault Syncthing home, pass `--home` to both scripts and to the CLI. For an explicitly addressed GUI/API, the checker accepts `--api-key-file` and `--gui-address`.
+
+```sh
+syncthing cli config folders udl-music paused set false
+syncthing cli config folders udl-music ignore-delete get
+syncthing cli show connections
+```
+
+Watch both localhost GUIs until their initial scans finish and the folder reports `Up to Date`. Confirm `ignoreDelete` prints `true` on both and `udl library status` still exits `0`. If a fresh Syncthing installation created a default share, remove that share in settings. Keep `udl-music` as the only shared music folder.
+
+### 4. Enable the scan timer and append-only agent
+
+Apply the Navidrome mount and scanner settings above in the server's Compose project. Check the effective mount and scanner environment, then test one guarded scan. The supplied systemd service is a user unit for the dedicated library account, so it reads that account's UDL config and uses its root access. The timer checks every two minutes. Run `sudo loginctl enable-linger "$(id -un)"` as that account if its user manager must run while logged out.
+
+```sh
+docker compose up -d navidrome
+docker inspect "$(docker compose ps -q navidrome)" --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}'
+docker compose exec -T navidrome printenv ND_MUSICFOLDER ND_SCANNER_SCHEDULE ND_SCANNER_WATCHERWAIT
+udl library scan --wait-settled --if-changed
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 deploy/server/systemd/udl-library-scan.{service,timer} "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now udl-library-scan.timer
+systemctl --user list-timers udl-library-scan.timer
+```
+
+On the Mac, change the example LaunchAgent label to one you own. Render the template with the absolute UDL executable, config, and log paths. `plistlib` handles XML escaping. The agent runs at load and every 15 minutes.
+
+```sh
+label=com.example.udl.append-only-sync  # change before installing
+udl_bin=$(command -v udl)
+udl_config="$HOME/.config/udl/config.yaml"
+log_dir="$HOME/Library/Logs/udl"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+mkdir -p "$log_dir" "$(dirname "$plist")"
+python3 - "$label" "$udl_bin" "$udl_config" "$log_dir" "$plist" <<'PY'
+import plistlib
+import sys
+
+label, udl, config, logs, output = sys.argv[1:]
+with open('deploy/macos/append-only-sync.plist.template', 'rb') as template:
+    job = plistlib.load(template)
+job['Label'] = label
+job['ProgramArguments'][0] = udl
+job['ProgramArguments'][2] = config
+for key in ('StandardOutPath', 'StandardErrorPath'):
+    job[key] = job[key].replace('__LOG_DIR__', logs)
+with open(output, 'xb') as destination:
+    plistlib.dump(job, destination)
+PY
+plutil -lint "$plist" && launchctl bootstrap "gui/$(id -u)" "$plist"
+launchctl print "gui/$(id -u)/$label"
+```
+
+### 5. Smoke-test on both machines
+
+Pick an expendable MP3 and use spare filenames. First test Mac-to-server replication. Run the checksum on the server only after the new file arrives. Then create a separate file on the server and wait for it on the Mac. Remove only the test file locally to demonstrate the retained peer copy.
+
+```sh
+mac_root="$HOME/Music/downloaded"
+test ! -e "$mac_root/cutover-from-mac.mp3" &&
+  cp "$mac_root/sets/sample.mp3" "$mac_root/cutover-from-mac.mp3"
+shasum -a 256 "$mac_root/cutover-from-mac.mp3"
+ssh -o BatchMode=yes server 'sha256sum /srv/udl-mirror/library/cutover-from-mac.mp3'
+ssh -o BatchMode=yes server 'cd /srv/udl-mirror/library && test ! -e cutover-from-server.mp3 && cp sets/sample.mp3 cutover-from-server.mp3 && sha256sum cutover-from-server.mp3'
+shasum -a 256 "$mac_root/cutover-from-server.mp3"
+udl library status
+rm "$mac_root/cutover-from-mac.mp3"
+status_code=0
+udl library status || status_code=$?
+test "$status_code" -eq 5
+ssh -o BatchMode=yes server 'test -f /srv/udl-mirror/library/cutover-from-mac.mp3'
+udl library delete "$mac_root/cutover-from-mac.mp3" "$mac_root/cutover-from-server.mp3"
+udl library status
+```
+
+Confirm the hand-delete status actually exits `5` and names `cutover-from-mac.mp3` as present only on the peer. The final status should exit `0` after confirming the two-path UDL delete. Check the scan timer's log after a scan cycle with `journalctl --user -u udl-library-scan.service -n 25`.
+
+### 6. Roll back
+
+Pause Syncthing on **both** devices, stop the server timer and any in-flight scan service, and boot out the Mac append-only job. Keep existing files, `.stversions` and independent state. Keep the legacy push disabled while the Syncthing folder exists, including when paused. A future unpause could share a tree whose server-only tracks were removed by the old push.
+
+```sh
+# Both
+syncthing cli config folders udl-music paused set true
+test "$(syncthing cli config folders udl-music paused get)" = true
+# Linux
+systemctl --user disable --now udl-library-scan.timer
+systemctl --user stop udl-library-scan.service
+systemctl --user is-active udl-library-scan.timer udl-library-scan.service
+# Mac
+launchctl bootout "gui/$(id -u)" "$plist"
+! launchctl print "gui/$(id -u)/$label"
+```
+
+## Limitations
+
+Each machine keeps its own download state. `ignoreDelete` can leave Syncthing showing an out-of-sync state after a one-sided delete until the trees converge. A delete racing with an edit can leave a conflict copy. Case-only macOS renames can need a temporary intermediate name in the regular share. Append-only paths must retain their existing names.
+
+The opt-in test `scripts/library-sync/two-folder-test.sh` downloads a pinned Syncthing release, checks its SHA-256 against the release checksum list, and uses throwaway local roots. It needs Go, Python 3, Bash, `curl`, `jq`, `shasum`, and `script`. Set `SYNCTHING_VERSION` to test another release.
