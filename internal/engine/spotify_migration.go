@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -379,19 +380,23 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 		p.source.ID, len(p.tracks), counts["ID"], counts["ISRC"], counts["tags"], len(p.newIDs)-p.ambiguous-p.unclassified, len(unmatched))
 	for _, track := range p.tracks {
 		if label, ok := labels[track.ID]; ok {
-			fmt.Fprintf(out, "  %s %q (%s)\n", label, spotifyTrackLocalTitle(track.spotifyRemoteTrack), track.ID)
+			fmt.Fprintf(out, "  %s %s (%s)\n", label, quoteMigrationDisplay(spotifyTrackLocalTitle(track.spotifyRemoteTrack)), track.ID)
 		}
 	}
 	for _, file := range unmatched {
-		fmt.Fprintf(out, "  Unmatched %q\n", file)
+		fmt.Fprintf(out, "  Unmatched %s\n", quoteMigrationDisplay(file))
 	}
 	for _, file := range duplicate {
-		fmt.Fprintf(out, "  Duplicate local copy %q\n", file)
+		fmt.Fprintf(out, "  Duplicate local copy %s\n", quoteMigrationDisplay(file))
 	}
 	if len(p.newIDs) > 0 && p.untagged > 0 {
 		fmt.Fprintf(out, "  %d unmatched local files lack enough tags to verify the new candidates\n", p.untagged)
 	}
 	return nil
+}
+
+func quoteMigrationDisplay(value string) string {
+	return strconv.Quote(strings.ReplaceAll(value, "\u00a0", " "))
 }
 
 func mergeLegacyMigrationState(remote []spotifyRemoteTrack, payload []byte) ([]spotifyMigrationTrack, error) {
@@ -449,7 +454,7 @@ func (p spotifyMigrationPlan) verify(state spotifySyncState, out io.Writer) erro
 		fmt.Fprintf(out, "[%s] post-apply deemix dry run (--scan-gaps): %d would download\n", p.source.ID, len(planned))
 		for _, track := range remote {
 			if slices.Contains(planned, track.ID) {
-				fmt.Fprintf(out, "  Would download %q (%s)\n", spotifyTrackLocalTitle(track), track.ID)
+				fmt.Fprintf(out, "  Would download %s (%s)\n", quoteMigrationDisplay(spotifyTrackLocalTitle(track)), track.ID)
 			}
 		}
 	}

@@ -81,8 +81,8 @@ sources:
 				t.Fatalf("enumerated unexpected playlist %s", id)
 			}
 			return []spotifyRemoteTrack{
-				{ID: migrationOldTrack, Title: "Already here", Artist: "Artist", Duration: time.Minute},
-				{ID: migrationNewTrack, Title: "New arrival", Artist: "Artist", Duration: time.Minute},
+				{ID: migrationOldTrack, Title: "Already\u00a0here", Artist: "Artist", Duration: time.Minute},
+				{ID: migrationNewTrack, Title: "Nouvelle\u00a0arrivée", Artist: "Artist", Duration: time.Minute},
 			}, nil
 		},
 		lookup: func(_ context.Context, id string) spotifyMigrationTags {
@@ -142,7 +142,7 @@ func TestSpotifyMigrationDryRunWritesNothing(t *testing.T) {
 		t.Fatalf("dry run changed files: before %+v after %+v", before, after)
 	}
 	if !strings.Contains(output.String(), "remote=2 matched by ID=1 ISRC=0 tags=0 new=1 unmatched local=0") ||
-		!strings.Contains(output.String(), `New "Artist - New arrival"`) {
+		!strings.Contains(output.String(), `New "Artist - Nouvelle arrivée"`) {
 		t.Fatalf("unexpected dry run: %s", &output)
 	}
 }
@@ -155,7 +155,7 @@ func TestSpotifyMigrationApplySeedsStateAndPreservesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotState := readMigrationTestFile(t, f.newPath)
-	if want := migrationOldTrack + "\ttitle=Artist+-+Already+here\tpath=A+%2B+B.mp3\n"; gotState != want {
+	if want := migrationOldTrack + "\ttitle=Artist+-+Already%C2%A0here\tpath=A+%2B+B.mp3\n"; gotState != want {
 		t.Fatalf("seeded state %q, want %q", gotState, want)
 	}
 	edited := readMigrationTestFile(t, f.configPath)
@@ -193,7 +193,7 @@ func TestSpotifyMigrationApplySeedsStateAndPreservesConfig(t *testing.T) {
 		t.Fatal("backup or original file contents changed")
 	}
 	if !strings.Contains(output.String(), "post-apply deemix dry run (--scan-gaps): 1 would download") ||
-		!strings.Contains(output.String(), `Would download "Artist - New arrival"`) ||
+		!strings.Contains(output.String(), `Would download "Artist - Nouvelle arrivée"`) ||
 		strings.Contains(output.String(), `Would download "Artist - Already here"`) {
 		t.Fatalf("unexpected post-apply plan: %s", &output)
 	}

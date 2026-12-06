@@ -170,7 +170,7 @@ func applySpotifyMigration(original migrationFile, updated []byte, plans []spoti
 		if err := publishMigrationState(backup); err != nil {
 			return fmt.Errorf("backup failed: %w", err)
 		}
-		fmt.Fprintf(out, "Backup %q\n", backup.path)
+		fmt.Fprintf(out, "Backup %s\n", quoteMigrationDisplay(backup.path))
 	}
 
 	var published []string
