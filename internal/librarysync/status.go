@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -26,6 +27,7 @@ type Status struct {
 	LocalConflicts  []string       `json:"local_conflicts"`
 	PeerConflicts   []string       `json:"peer_conflicts"`
 	Variants        []PathVariants `json:"path_variants"`
+	AppendFolders   []string       `json:"append_only_folders"`
 	AppendLocalOnly []string       `json:"append_only_local_only"`
 	AppendPeerOnly  []string       `json:"append_only_peer_only"`
 }
@@ -45,7 +47,12 @@ func (l *Library) Status(ctx context.Context) (Status, error) {
 	}
 	sort.Slice(local, func(i, j int) bool { return local[i].Path < local[j].Path })
 	sort.Slice(peer, func(i, j int) bool { return peer[i].Path < peer[j].Path })
-	var status Status
+	status := Status{AppendFolders: make([]string, 0, len(l.folders))}
+	for _, folder := range l.folders {
+		status.AppendFolders = append(status.AppendFolders, folder.Path)
+	}
+	slices.Sort(status.AppendFolders)
+	status.AppendFolders = slices.Compact(status.AppendFolders)
 	localFiles := make(map[string]File)
 	peerFiles := make(map[string]File)
 	for _, f := range local {

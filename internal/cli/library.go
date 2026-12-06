@@ -110,8 +110,11 @@ func libraryStatusText(status librarysync.Status) string {
 	for _, variants := range status.Variants {
 		lines = append(lines, fmt.Sprintf("Case or Unicode variants (local %q, peer %q)", variants.Local, variants.Peer))
 	}
-	if len(lines) == 0 {
-		return "No library differences"
+	if !status.Changed() {
+		lines = append(lines, "No library differences")
+	}
+	if len(status.AppendFolders) > 0 {
+		lines = append(lines, fmt.Sprintf("Append-only folders: %q", status.AppendFolders))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -276,7 +279,7 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 			}
 			message := "Navidrome scan complete"
 			if result.Skipped {
-				message = "Navidrome scan skipped because the Syncthing sequence is unchanged"
+				message = "Navidrome scan skipped because the Syncthing sequence and append-only files are unchanged"
 			}
 			if result.Warning != "" && !app.Opts.JSON {
 				fmt.Fprintln(app.IO.ErrOut, "WARN:", result.Warning)
@@ -285,7 +288,7 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&options.WaitSettled, "wait-settled", false, "Wait for the Syncthing folder and local staging to settle")
-	cmd.Flags().BoolVar(&options.IfChanged, "if-changed", false, "Skip if the Syncthing sequence matches the last successful scan")
+	cmd.Flags().BoolVar(&options.IfChanged, "if-changed", false, "Skip if the Syncthing sequence and append-only files match the last successful scan")
 	cmd.Flags().DurationVar(&options.Timeout, "timeout", librarysync.DefaultScanTimeout, "Total time allowed for lock, settle wait, and scan")
 	return cmd
 }

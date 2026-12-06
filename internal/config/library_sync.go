@@ -96,8 +96,14 @@ func librarySyncProblems(cfg Config) []string {
 		{"syncthing.api_key_file", library.Syncthing.APIKeyFile},
 		{"navidrome.password_file", library.Navidrome.PasswordFile},
 	} {
-		if path, err := ExpandPath(raw.path); err != nil {
+		path, err := ExpandPath(raw.path)
+		if err == nil && path != "" {
+			path, err = filepath.Abs(path)
+		}
+		if err != nil {
 			problems = append(problems, "library_sync."+raw.name+" is invalid")
+		} else if withinPath(root, path) {
+			problems = append(problems, "library_sync."+raw.name+" must be outside the local library root")
 		} else if info, err := os.Stat(path); err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
 			problems = append(problems, "library_sync."+raw.name+" must be a regular file with no group or world permissions (use chmod 600)")
 		}

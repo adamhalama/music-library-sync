@@ -135,7 +135,7 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 }
 
 func (l *Library) providerIDs(folder appendFolder) (map[string]string, error) {
-	recorded, err := engine.SoundCloudStatePaths(folder.State)
+	recorded, err := engine.LoadSoundCloudStatePaths(folder.State)
 	if err != nil {
 		return nil, err
 	}

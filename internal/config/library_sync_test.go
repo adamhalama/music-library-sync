@@ -115,3 +115,34 @@ func TestLibrarySyncValidatesPathsAndSecretPermissions(t *testing.T) {
 		})
 	}
 }
+
+func TestLibrarySyncRejectsCredentialsInsideRoot(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	localKey := filepath.Join(root, "key")
+	outerKey := filepath.Join(outside, "key")
+	for _, path := range []string{localKey, outerKey} {
+		if err := os.WriteFile(path, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliasToInside := filepath.Join(outside, "alias")
+	aliasToOutside := filepath.Join(root, "alias")
+	if err := os.Symlink(localKey, aliasToInside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outerKey, aliasToOutside); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{localKey, aliasToInside, aliasToOutside} {
+		cfg := DefaultConfig()
+		cfg.Defaults.StateDir = outside
+		cfg.LibrarySync = &LibrarySyncConfig{Root: root}
+		cfg.LibrarySync.Syncthing.APIKeyFile = path
+		cfg.LibrarySync.Navidrome.PasswordFile = path
+		_, err := ResolveLibrarySync(cfg)
+		if err == nil || !strings.Contains(err.Error(), "syncthing.api_key_file must be outside") ||
+			!strings.Contains(err.Error(), "navidrome.password_file must be outside") {
+			t.Errorf("%q: expected both credential paths to be rejected, got %v", path, err)
+		}
+	}
+}
