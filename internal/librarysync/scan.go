@@ -2,7 +2,9 @@ package librarysync
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,9 +30,10 @@ type ScanResult struct {
 }
 
 type Scanner struct {
-	settings config.LibrarySyncConfig
-	poll     time.Duration
-	settle   time.Duration
+	settings      config.LibrarySyncConfig
+	appendFolders []string
+	poll          time.Duration
+	settle        time.Duration
 }
 
 func NewScanner(cfg config.Config, options ScanOptions) (Scanner, error) {
@@ -52,7 +55,17 @@ func NewScanner(cfg config.Config, options ScanOptions) (Scanner, error) {
 	if settle == 0 {
 		settle = time.Minute
 	}
-	return Scanner{settings: settings, poll: time.Second, settle: settle}, nil
+	scanner := Scanner{settings: settings, poll: time.Second, settle: settle}
+	for _, source := range cfg.Sources {
+		folder, err := appendOnlyPath(settings.Root, source)
+		if err != nil {
+			return Scanner{}, err
+		}
+		if folder != "" {
+			scanner.appendFolders = append(scanner.appendFolders, folder)
+		}
+	}
+	return scanner, nil
 }
 
 func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, error) {
@@ -97,12 +110,19 @@ func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, erro
 		return result, err
 	}
 	marker := lockPath + ".sequence"
+	var stamp string
+	if current != nil {
+		stamp, err = s.scanStamp(ctx, *current.Sequence)
+		if err != nil {
+			return result, fmt.Errorf("fingerprint append-only folders: %w", err)
+		}
+	}
 	if options.IfChanged {
 		payload, err := os.ReadFile(marker)
 		if err != nil && !os.IsNotExist(err) {
-			return result, fmt.Errorf("read scan sequence: %w", err)
+			return result, fmt.Errorf("read scan change marker: %w", err)
 		}
-		if strings.TrimSpace(string(payload)) == strconv.FormatInt(*current.Sequence, 10) {
+		if strings.TrimSpace(string(payload)) == stamp {
 			result.Skipped = true
 			return result, nil
 		}
@@ -111,22 +131,76 @@ func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, erro
 		return result, err
 	}
 	if current != nil {
-		// Record the sequence sampled before scanning. A change during the
+		// Record the marker sampled before scanning. A change during the
 		// scan must remain eligible for the next run.
-		if err := recordSequence(marker, *current.Sequence); err != nil {
-			return result, fmt.Errorf("record scan sequence: %w", err)
+		if err := recordScanStamp(marker, stamp); err != nil {
+			return result, fmt.Errorf("record scan change marker: %w", err)
 		}
 	}
 	return result, nil
 }
 
-func recordSequence(marker string, sequence int64) error {
+func (s Scanner) scanStamp(ctx context.Context, sequence int64) (string, error) {
+	if len(s.appendFolders) == 0 {
+		return strconv.FormatInt(sequence, 10), nil
+	}
+	var count, size int64
+	var newest time.Time
+	local := localFS{s.settings.Root}
+	for _, folder := range s.appendFolders {
+		start, err := local.path(folder)
+		if err != nil {
+			return "", err
+		}
+		err = filepath.WalkDir(start, func(_ string, entry fs.DirEntry, err error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(comparisonKey(entry.Name()), ".udl-") {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				count++
+				size += info.Size()
+				if info.ModTime().After(newest) {
+					newest = info.ModTime()
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("%d %d %d %s", sequence, count, size, newest.UTC().Format(time.RFC3339Nano)), nil
+}
+
+func recordScanStamp(marker string, stamp string) error {
 	file, err := os.CreateTemp(filepath.Dir(marker), ".udl-scan-sequence-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	_, writeErr := fmt.Fprintln(file, sequence)
+	_, writeErr := fmt.Fprintln(file, stamp)
 	closeErr := file.Close()
 	if writeErr != nil {
 		return writeErr

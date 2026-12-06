@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -73,11 +74,11 @@ func (l *Library) PlanDelete(ctx context.Context, paths []string) ([]DeleteItem,
 	for i := range plan {
 		item := &plan[i]
 		var err error
-		item.Local, err = l.local.Stat(ctx, item.Path)
+		item.Local, err = l.local.DeleteStat(ctx, item.Path)
 		if err != nil {
 			return nil, deletePlanError("local", item.Path, err)
 		}
-		item.Peer, err = l.peer.Stat(ctx, item.Path)
+		item.Peer, err = l.peer.DeleteStat(ctx, item.Path)
 		if err != nil {
 			return nil, deletePlanError("peer", item.Path, err)
 		}
@@ -110,11 +111,11 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 			err = unchanged(ctx, l.peer, item.Path, item.Peer)
 		}
 		if err == nil && item.Peer != nil {
-			err = l.peer.Delete(ctx, item.Path)
+			err = l.peer.Delete(ctx, item.Path, item.Peer)
 			result.PeerDeleted = err == nil
 		}
 		if err == nil && item.Local != nil {
-			err = l.local.Delete(ctx, item.Path)
+			err = l.local.Delete(ctx, item.Path, item.Local)
 			result.LocalDeleted = err == nil
 		}
 		if err != nil {
@@ -130,13 +131,18 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 }
 
 func unchanged(ctx context.Context, fs filesystem, path string, planned *File) error {
-	current, err := fs.Stat(ctx, path)
+	current, err := fs.DeleteStat(ctx, path)
 	if err != nil {
 		return err
 	}
 	if (planned == nil) != (current == nil) ||
-		(planned != nil && (planned.Size != current.Size || !planned.ModTime.Equal(current.ModTime))) {
+		(planned != nil && !sameDeleteFile(planned, current)) {
 		return fmt.Errorf("%q changed after the delete plan was shown", path)
 	}
 	return nil
+}
+
+func sameDeleteFile(planned, current *File) bool {
+	return planned.Size == current.Size && planned.ModTime.Equal(current.ModTime) &&
+		(planned.info == nil || os.SameFile(planned.info, current.info))
 }

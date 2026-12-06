@@ -730,16 +730,3 @@ func LoadSoundCloudStatePaths(path string) (map[string]string, error) {
 	}
 	return paths, nil
 }
-
-// SoundCloudStatePaths reads the recorded absolute or source-relative path for each provider ID.
-func SoundCloudStatePaths(path string) (map[string]string, error) {
-	state, err := parseSoundCloudSyncState(path)
-	if err != nil {
-		return nil, err
-	}
-	paths := make(map[string]string, len(state.ByID))
-	for id, entry := range state.ByID {
-		paths[id] = entry.FilePath
-	}
-	return paths, nil
-}

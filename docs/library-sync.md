@@ -9,7 +9,9 @@ Each machine uses its own absolute root. For example, `sets/demo.mp3` maps to `$
 
 ## UDL configuration
 
-Add this block to the Mac's UDL config. On the server, set `root` to `/srv/udl-mirror/library`, set `peer.root` to the Mac's full absolute path, and use the Mac's SSH alias for `peer.ssh_host`. `ssh_host: ""` selects a local peer for a test. Source `target_dir` values on each machine use that machine's own root. Run the Navidrome scan command and timer on the server, where the example lock path is available.
+Run `udl library status`, `delete`, and `append-only sync` on the Mac with the Linux server as the SSH peer. The peer must provide GNU `realpath`, `find`, `sha256sum`, and `ln`. Use the `root` and `peer` settings below for the Mac. `ssh_host: ""` selects a local peer for a test.
+
+Run the Navidrome scan command and timer on the server. Its `library_sync` block only needs `root` (set to `/srv/udl-mirror/library`), `syncthing`, and `navidrome`. To detect append-only transfers in scheduled scans, configure the same append-only sources on the server with `target_dir` values under the server's root.
 
 ```yaml
 library_sync:
@@ -55,11 +57,11 @@ environment:
   ND_SUBSONIC_DEFAULTREPORTREALPATH: "true"
 ```
 
-`udl library scan --wait-settled --if-changed` takes a shared `flock` at `library_sync.navidrome.scan_lock`, outside the root. It waits for the Syncthing folder to be idle and unchanged for `settle_seconds`, skips an unchanged folder, and waits for Navidrome's scan to finish. A server `udl sync` can request a scan after publishing with `scan_after_sync: true`. Give either trigger the same lock path. The current change marker is the Syncthing sequence. After an append-only transfer that should appear immediately in Navidrome, run `udl library scan --wait-settled` on the server to scan even if that sequence stayed the same. [Navidrome options](https://www.navidrome.org/docs/usage/configuration/options/)
+`udl library scan --wait-settled --if-changed` takes a shared `flock` at `library_sync.navidrome.scan_lock`, outside the root. It waits for the Syncthing folder to be idle and unchanged for `settle_seconds`, then scans if the Syncthing sequence or the file count, total size, or newest modification time in the configured append-only folders has changed. It waits for Navidrome's scan to finish before saving the marker. A server `udl sync` can request a scan after publishing with `scan_after_sync: true`. Give either trigger the same lock path. [Navidrome options](https://www.navidrome.org/docs/usage/configuration/options/)
 
 ## Cutover
 
-Run in order. In the examples, `server` is the Linux SSH alias, `apt` is assumed for package installation on Linux, and the Syncthing service runs as the library account. Fill in the device IDs, actual state and Rekordbox directories, and the root-relative append-only path before setup. Repeat `--append-only` for every append-only directory. If there are none, omit those arguments on both configure and check.
+Run in order. In the examples, `server` is the Linux SSH alias, `apt` is assumed for package installation on Linux, and the Syncthing service runs as the library account. Fill in the device IDs and actual state and Rekordbox directories. On the Mac, take each resolved root-relative path from the `Append-only folders` line in `udl library status` (`append_only_folders` in JSON). Pass the same path to both devices, repeating `--append-only` for each entry with both scripts. The scripts reject symlink aliases. If a source uses the entire library root, give it a dedicated subfolder before configuring Syncthing. If there are no append-only folders, omit those arguments.
 
 ### 1. Retire the one-way writer
 
@@ -222,27 +224,49 @@ launchctl print "gui/$(id -u)/$label"
 
 ### 5. Smoke-test on both machines
 
-Pick an expendable MP3 and use spare filenames. First test Mac-to-server replication. Run the checksum on the server only after the new file arrives. Then create a separate file on the server and wait for it on the Mac. Remove only the test file locally to demonstrate the retained peer copy.
+Pick an expendable MP3. Run this from an interactive shell on the Mac. It reserves a new test directory on both machines, verifies replication in both directions, and then demonstrates that a hand delete keeps the peer copy. Confirm the final UDL delete when prompted.
 
 ```sh
+(
+set -e
 mac_root="$HOME/Music/downloaded"
-test ! -e "$mac_root/cutover-from-mac.mp3" &&
-  cp "$mac_root/sets/sample.mp3" "$mac_root/cutover-from-mac.mp3"
-shasum -a 256 "$mac_root/cutover-from-mac.mp3"
-ssh -o BatchMode=yes server 'sha256sum /srv/udl-mirror/library/cutover-from-mac.mp3'
-ssh -o BatchMode=yes server 'cd /srv/udl-mirror/library && test ! -e cutover-from-server.mp3 && cp sets/sample.mp3 cutover-from-server.mp3 && sha256sum cutover-from-server.mp3'
-shasum -a 256 "$mac_root/cutover-from-server.mp3"
+mac_test=$(mktemp -d "$mac_root/udl-smoke-XXXXXXXX")
+server_root=/srv/udl-mirror/library
+server_test="$server_root/${mac_test##*/}"
+remote() { ssh -o BatchMode=yes server "$@"; }
+wait_for() {
+  attempts=30
+  until "$@"; do
+    attempts=$((attempts - 1))
+    [ "$attempts" -gt 0 ] || return 1
+    sleep 2
+  done
+}
+remote "mkdir '$server_test'"
+cp "$mac_root/sets/sample.mp3" "$mac_test/from-mac.mp3"
+wait_for remote "test -f '$server_test/from-mac.mp3'"
+mac_hash=$(shasum -a 256 "$mac_test/from-mac.mp3")
+server_hash=$(remote "sha256sum '$server_test/from-mac.mp3'")
+test "${mac_hash%% *}" = "${server_hash%% *}"
+remote "cp '$server_root/sets/sample.mp3' '$server_test/from-server.mp3'"
+wait_for test -f "$mac_test/from-server.mp3"
+server_hash=$(remote "sha256sum '$server_test/from-server.mp3'")
+mac_hash=$(shasum -a 256 "$mac_test/from-server.mp3")
+test "${mac_hash%% *}" = "${server_hash%% *}"
 udl library status
-rm "$mac_root/cutover-from-mac.mp3"
+rm "$mac_test/from-mac.mp3"
 status_code=0
 udl library status || status_code=$?
 test "$status_code" -eq 5
-ssh -o BatchMode=yes server 'test -f /srv/udl-mirror/library/cutover-from-mac.mp3'
-udl library delete "$mac_root/cutover-from-mac.mp3" "$mac_root/cutover-from-server.mp3"
+remote "test -f '$server_test/from-mac.mp3'"
+udl library delete "$mac_test/from-mac.mp3" "$mac_test/from-server.mp3"
 udl library status
+rmdir "$mac_test"
+remote "rmdir '$server_test'"
+)
 ```
 
-Confirm the hand-delete status actually exits `5` and names `cutover-from-mac.mp3` as present only on the peer. The final status should exit `0` after confirming the two-path UDL delete. Check the scan timer's log after a scan cycle with `journalctl --user -u udl-library-scan.service -n 25`.
+The hand-delete status should list `from-mac.mp3` under the peer-only files. The final status should exit `0`. Check the scan timer's log after a scan cycle with `journalctl --user -u udl-library-scan.service -n 25`.
 
 ### 6. Roll back
 
