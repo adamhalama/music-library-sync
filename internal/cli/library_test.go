@@ -84,6 +84,50 @@ func TestLibraryCLIStatusExitCodesAndJSON(t *testing.T) {
 	}
 }
 
+func TestLibraryCLIStatusListsResolvedAppendOnlyFolders(t *testing.T) {
+	cfg, file := libraryCLIFixture(t)
+	makeLibraryCLIFile(t, cfg.LibrarySync.Root, "resolved/track.mp3")
+	if err := os.Symlink("resolved", cfg.Sources[0].TargetDir); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err := runLibraryCLI(file, "", "status")
+	if code != exitcode.PartialSuccess || !strings.Contains(out, `Append-only folders: ["resolved"]`) {
+		t.Fatalf("status = %d, %q, %v", code, out, err)
+	}
+	code, out, _, err = runLibraryCLI(file, "", "status", "--json")
+	if code != exitcode.PartialSuccess || !strings.Contains(out, `"append_only_folders":["resolved"]`) {
+		t.Fatalf("JSON status = %d, %q, %v", code, out, err)
+	}
+}
+
+func TestLibraryCLIScanWithNoPeerOrSources(t *testing.T) {
+	file := makeLibraryCLIFile(t, t.TempDir(), "config.yaml")
+	cfg := fmt.Sprintf(`version: 1
+defaults:
+  state_dir: %q
+library_sync:
+  root: %q
+  navidrome:
+    url: http://127.0.0.1:4533
+    username: scan
+    scan_lock: %q
+  syncthing:
+    folder_id: music
+    api_url: http://127.0.0.1:8384
+`, t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "scan.lock"))
+	if err := os.WriteFile(file, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err := runLibraryCLI(file, "", "scan", "--if-changed", "--dry-run")
+	if code != exitcode.Success || !strings.Contains(out, "Would run a locked Navidrome scan") {
+		t.Fatalf("scan dry run = %d, %q, %v", code, out, err)
+	}
+	code, _, _, err = runLibraryCLI(file, "", "status")
+	if code != exitcode.InvalidConfig || err == nil || !strings.Contains(err.Error(), "library_sync.peer.root") {
+		t.Fatalf("status without peer = %d, %v", code, err)
+	}
+}
+
 func TestLibraryDeletePromptsOnceAndDefaultsToNo(t *testing.T) {
 	for _, test := range []struct {
 		name, input string

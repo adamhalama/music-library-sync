@@ -52,7 +52,8 @@ type subsonicResponse struct {
 	Response struct {
 		Status     string `json:"status"`
 		ScanStatus *struct {
-			Scanning *bool `json:"scanning"`
+			Scanning *bool  `json:"scanning"`
+			Error    string `json:"error"`
 		} `json:"scanStatus"`
 	} `json:"subsonic-response"`
 }
@@ -94,10 +95,14 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if response.Response.ScanStatus == nil || response.Response.ScanStatus.Scanning == nil {
+		status := response.Response.ScanStatus
+		if status != nil && status.Error != "" {
+			return fmt.Errorf("Navidrome getScanStatus reported a scan error")
+		}
+		if status == nil || status.Scanning == nil {
 			return fmt.Errorf("Navidrome getScanStatus response is missing the scanning state")
 		}
-		if !*response.Response.ScanStatus.Scanning {
+		if !*status.Scanning {
 			return nil
 		}
 		if err := pause(ctx, s.poll); err != nil {

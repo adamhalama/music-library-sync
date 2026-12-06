@@ -21,6 +21,7 @@ state_dir=${XDG_STATE_HOME:-"$HOME/.local/state"}/udl
 rekordbox_dir="$HOME/Library/Pioneer/rekordbox"
 home_args=()
 append_patterns=
+append_folders=()
 replace_ignore=false
 dry_run=false
 while [ "$#" -gt 0 ]; do
@@ -70,6 +71,7 @@ for name, raw in zip(("UDL state", "Rekordbox"), sys.argv[2:]):
 print(os.fspath(root))
 PY
 )
+validate_append_folders
 ignore="$root/.stignore"
 if [ -L "$ignore" ] || { [ -e "$ignore" ] && [ ! -f "$ignore" ]; }; then
     die "expected a regular .stignore file: $ignore"

@@ -10,6 +10,7 @@ home_args=()
 api_key_file=
 gui_address=${STGUIADDRESS:-}
 append_patterns=
+append_folders=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --home|--api-key-file|--gui-address|--append-only)
@@ -58,6 +59,9 @@ if ! folder=$(st_cli config folders udl-music dump-json); then
     printf 'FAIL read live config for udl-music\n'
     exit 1
 fi
+root=$(jq -er '.path | select(type == "string" and length > 0)' <<<"$folder")
+validate_append_folders
+
 matches_config() {
     jq -e "$1" <<<"$folder" >/dev/null
 }
@@ -74,6 +78,5 @@ check 'filesystem watcher on with a 2 second delay' matches_config '.fsWatcherEn
 check 'staggered versioning for 30 days in .stversions' matches_config '
     .versioning.type == "staggered" and .versioning.params.maxAge == "2592000"
     and .versioning.fsPath == ".stversions" and .versioning.fsType == "basic"'
-root=$(jq -r '.path // empty' <<<"$folder")
 check '.stignore matches the template and supplied append-only folders' matches_ignore
 exit "$failed"

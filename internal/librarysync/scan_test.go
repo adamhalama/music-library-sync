@@ -18,6 +18,8 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
+const testScanSettle = 45 * time.Millisecond
+
 func scannerFixture(t *testing.T, syncthing, navidrome http.HandlerFunc, options ScanOptions) (config.Config, Scanner) {
 	t.Helper()
 	cfg, _ := libraryFixture(t)
@@ -41,7 +43,7 @@ func scannerFixture(t *testing.T, syncthing, navidrome http.HandlerFunc, options
 		t.Fatal(err)
 	}
 	scanner.poll = 10 * time.Millisecond
-	scanner.settle = 45 * time.Millisecond
+	scanner.settle = testScanSettle
 	return cfg, scanner
 }
 
@@ -68,6 +70,7 @@ func assertAuth(t *testing.T, r *http.Request) {
 func TestScanSettlesAndSkipsUnchangedSequence(t *testing.T) {
 	var syncthingCalls, starts, polls atomic.Int32
 	var sequence atomic.Int64
+	var lastChange atomic.Value
 	sequence.Store(12)
 	opts := ScanOptions{WaitSettled: true, IfChanged: true, Timeout: 3 * time.Second}
 	cfg, scanner := scannerFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +88,9 @@ func TestScanSettlesAndSkipsUnchangedSequence(t *testing.T) {
 			writeSyncthing(w, "idle", 0, 1, 3, 10)
 		case 5:
 			writeSyncthing(w, "idle", 0, 2, 3, 10)
+		case 6:
+			lastChange.Store(time.Now())
+			writeSyncthing(w, "idle", 0, 2, 3, sequence.Load())
 		default:
 			writeSyncthing(w, "idle", 0, 2, 3, sequence.Load())
 		}
@@ -92,10 +98,12 @@ func TestScanSettlesAndSkipsUnchangedSequence(t *testing.T) {
 		assertAuth(t, r)
 		switch r.URL.Path {
 		case "/rest/startScan":
-			if syncthingCalls.Load() < 9 {
-				t.Errorf("scan skipped settling after %d calls", syncthingCalls.Load())
+			if starts.Add(1) == 1 {
+				changed, ok := lastChange.Load().(time.Time)
+				if !ok || time.Since(changed) < testScanSettle {
+					t.Error("scan started before the last changed sample had settled")
+				}
 			}
-			starts.Add(1)
 			writeNavidrome(w, true)
 		case "/rest/getScanStatus":
 			n := polls.Add(1)
@@ -113,7 +121,7 @@ func TestScanSettlesAndSkipsUnchangedSequence(t *testing.T) {
 	if err != nil || first.Skipped || starts.Load() != 1 || polls.Load() != 2 {
 		t.Fatalf("scan = %+v, %v, starts = %d, polls = %d", first, err, starts.Load(), polls.Load())
 	}
-	if got := readFile(t, cfg.LibrarySync.Navidrome.ScanLock+".sequence"); got != "12\n" {
+	if got := readFile(t, cfg.LibrarySync.Navidrome.ScanLock+".sequence"); !strings.HasPrefix(got, "12 ") {
 		t.Fatalf("first sequence = %q", got)
 	}
 	second, err := scanner.Run(context.Background(), ScanOptions{IfChanged: true})
@@ -124,6 +132,33 @@ func TestScanSettlesAndSkipsUnchangedSequence(t *testing.T) {
 	if err != nil || !third.Skipped || starts.Load() != 2 {
 		t.Fatalf("unchanged scan = %+v, %v, starts = %d", third, err, starts.Load())
 	}
+}
+
+func TestScanIfChangedDetectsAppendOnlyTransfers(t *testing.T) {
+	var starts atomic.Int32
+	opts := ScanOptions{IfChanged: true}
+	cfg, scanner := scannerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSyncthing(w, "idle", 0, 1, 1, 12)
+	}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rest/startScan" {
+			starts.Add(1)
+		}
+		writeNavidrome(w, false)
+	}, opts)
+	run := func(wantStarts int32, skipped bool) {
+		t.Helper()
+		result, err := scanner.Run(context.Background(), opts)
+		if err != nil || result.Skipped != skipped || starts.Load() != wantStarts {
+			t.Fatalf("scan = %+v, %v, starts = %d", result, err, starts.Load())
+		}
+	}
+	run(1, false)
+	putFile(t, cfg.LibrarySync.Root, "archive/.udl-stage-write/payload", "staging")
+	putFile(t, cfg.LibrarySync.Root, "archive/.udl-temp.mp3", "staging")
+	run(1, true)
+	putFile(t, cfg.LibrarySync.Root, "archive/new.mp3", "new track")
+	run(2, false)
+	run(2, true)
 }
 
 func TestChangingStagePreventsSettle(t *testing.T) {
@@ -191,6 +226,30 @@ func TestScanFailureRedactsSecretsAndDoesNotAdvanceMarker(t *testing.T) {
 	_, err := scanner.Run(context.Background(), ScanOptions{IfChanged: true, Timeout: time.Second})
 	if received, _ := token.Load().(string); err == nil || received == "" || strings.Contains(err.Error(), received) || strings.Contains(err.Error(), "private-") {
 		t.Fatalf("expected redacted failure, got %v", err)
+	}
+	if got := readFile(t, marker); got != "12\n" {
+		t.Fatalf("marker advanced after failed scan: %q", got)
+	}
+}
+
+func TestScanStatusErrorPreservesMarker(t *testing.T) {
+	opts := ScanOptions{IfChanged: true}
+	cfg, scanner := scannerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSyncthing(w, "idle", 0, 2, 2, 99)
+	}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rest/startScan" {
+			writeNavidrome(w, true)
+			return
+		}
+		fmt.Fprint(w, `{"subsonic-response":{"status":"ok","scanStatus":{"scanning":false,"error":"scan failed"}}}`)
+	}, opts)
+	marker := cfg.LibrarySync.Navidrome.ScanLock + ".sequence"
+	if err := os.WriteFile(marker, []byte("12\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := scanner.Run(context.Background(), opts)
+	if err == nil || !strings.Contains(err.Error(), "reported a scan error") {
+		t.Fatalf("expected Navidrome scan failure, got %v", err)
 	}
 	if got := readFile(t, marker); got != "12\n" {
 		t.Fatalf("marker advanced after failed scan: %q", got)

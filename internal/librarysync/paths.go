@@ -81,7 +81,7 @@ func containsPath(folder, path string) bool {
 
 func hiddenPath(path string) bool {
 	for _, part := range strings.Split(comparisonKey(path), "/") {
-		if strings.HasPrefix(part, ".udl-") || part == ".stversions" {
+		if strings.HasPrefix(part, ".udl-") || part == ".stversions" || part == ".stfolder" || part == ".stignore" {
 			return true
 		}
 	}
@@ -93,7 +93,7 @@ func ignoredPath(path string) bool {
 		return true
 	}
 	for _, part := range strings.Split(comparisonKey(path), "/") {
-		if part == ".stfolder" || part == ".stignore" || part == ".ds_store" || strings.HasPrefix(part, "._") {
+		if part == ".ds_store" || strings.HasPrefix(part, "._") {
 			return true
 		}
 		for _, suffix := range []string{".part", ".partial", ".tmp", ".ytdl"} {

@@ -64,20 +64,11 @@ func New(cfg config.Config) (*Library, error) {
 				library.state[comparisonKey(rel)] = true
 			}
 		}
-		if !source.Sync.AppendOnly {
-			continue
-		}
-		target, err := config.ResolveTargetDir(source.TargetDir)
+		relative, err := appendOnlyPath(root, source)
 		if err != nil {
-			return nil, fmt.Errorf("source %q target_dir: %w", source.ID, err)
+			return nil, err
 		}
-		if target != root {
-			if _, err := RelativePath(target, root); err == nil {
-				return nil, fmt.Errorf("library root is inside append-only source %q", source.ID)
-			}
-		}
-		relative, err := RelativePath(root, target)
-		if err == nil {
+		if relative != "" {
 			library.folders = append(library.folders, appendFolder{source.ID, relative, state})
 		}
 	}
@@ -87,6 +78,25 @@ func New(cfg config.Config) (*Library, error) {
 		return len(library.folders[i].Path) > len(library.folders[j].Path)
 	})
 	return library, nil
+}
+
+// appendOnlyPath returns the resolved library-relative source folder, or an
+// empty path for sources outside the library and sources that allow deletion.
+func appendOnlyPath(root string, source config.Source) (string, error) {
+	if !source.Sync.AppendOnly {
+		return "", nil
+	}
+	target, err := config.ResolveTargetDir(source.TargetDir)
+	if err != nil {
+		return "", fmt.Errorf("source %q target_dir: %w", source.ID, err)
+	}
+	if target != root {
+		if _, err := RelativePath(target, root); err == nil {
+			return "", fmt.Errorf("library root is inside append-only source %q", source.ID)
+		}
+	}
+	relative, _ := RelativePath(root, target)
+	return relative, nil
 }
 
 func (l *Library) appendOnly(path string) bool {

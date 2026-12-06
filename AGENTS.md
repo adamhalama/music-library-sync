@@ -67,3 +67,4 @@ We are building this together. When you learn something non-obvious, add it here
 - Python adds an executable yt-dlp zip to its module search path after sitecustomize runs. The sign-in bootstrap makes the selected launcher archive importable before installing the transport guard.
 - GNU `ln` treats an existing directory as a destination directory even without `-f`. The SSH transfer uses `ln -T` so a destination that becomes a directory cannot redirect publication into it.
 - The two-folder harness must wait for the CLI confirmation prompt before sending input on its pseudo-terminal. The CLI's startup terminal query can consume a prewritten answer.
+- On case-insensitive macOS volumes, a successful stat does not establish a path's spelling. Library deletion compares every component below the root with the bytes returned by directory enumeration.

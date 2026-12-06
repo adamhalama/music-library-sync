@@ -188,7 +188,11 @@ func (s sshFS) Read(ctx context.Context, path string, dst io.Writer) error {
 	return s.command(ctx, `resolve "$1" && p=$resolved && regular "$p" && cat -- "$p"`, nil, dst, path)
 }
 
-func (s sshFS) Delete(ctx context.Context, path string) error {
+func (s sshFS) DeleteStat(ctx context.Context, path string) (*File, error) {
+	return s.Stat(ctx, path)
+}
+
+func (s sshFS) Delete(ctx context.Context, path string, _ *File) error {
 	return s.command(ctx, `resolve "$1" && p=$resolved && regular "$p" && rm -- "$p"`, nil, io.Discard, path)
 }
 

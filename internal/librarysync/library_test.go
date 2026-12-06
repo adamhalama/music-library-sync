@@ -159,11 +159,11 @@ func (f recordedFS) Check(ctx context.Context) error {
 	return f.filesystem.Check(ctx)
 }
 
-func (f recordedFS) Delete(ctx context.Context, path string) error {
+func (f recordedFS) Delete(ctx context.Context, path string, planned *File) error {
 	if err := f.beforeDelete(path); err != nil {
 		return err
 	}
-	return f.filesystem.Delete(ctx, path)
+	return f.filesystem.Delete(ctx, path, planned)
 }
 
 func TestDeleteOrderAndPartialFailure(t *testing.T) {
@@ -252,6 +252,90 @@ func TestDeleteRefusesProtectedPathsAndChangedFiles(t *testing.T) {
 	outcomes, err := library.ApplyDelete(ctx, plan)
 	if err == nil || outcomes[0].PeerDeleted || outcomes[0].LocalDeleted {
 		t.Fatalf("modified file was not preserved: %+v %v", outcomes, err)
+	}
+}
+
+func TestDeleteRequiresExactLocalSpelling(t *testing.T) {
+	for _, peerName := range []string{"music/Song.mp3", "Music/song.mp3"} {
+		t.Run(peerName, func(t *testing.T) {
+			cfg, library := libraryFixture(t)
+			local, peer := cfg.LibrarySync.Root, cfg.LibrarySync.Peer.Root
+			original := putFile(t, local, "music/song.mp3", "local")
+			if _, err := os.Stat(filepath.Join(local, peerName)); errors.Is(err, os.ErrNotExist) {
+				t.Skip("fixture filesystem is case-sensitive")
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			peerFile := putFile(t, peer, peerName, "peer")
+			ctx := context.Background()
+			plan, err := library.PlanDelete(ctx, []string{peerName})
+			if err != nil || len(plan) != 1 || plan[0].Local != nil || plan[0].Peer == nil {
+				t.Fatalf("plan = %+v, %v", plan, err)
+			}
+			outcomes, err := library.ApplyDelete(ctx, plan)
+			if err != nil || outcomes[0].LocalDeleted || !outcomes[0].PeerDeleted {
+				t.Fatalf("outcomes = %+v, %v", outcomes, err)
+			}
+			assertMissing(t, peerFile)
+			if got := readFile(t, original); got != "local" {
+				t.Fatalf("local bytes = %q", got)
+			}
+		})
+	}
+}
+
+func TestDeletePreservesReplacementDuringPeerDelete(t *testing.T) {
+	cfg, library := libraryFixture(t)
+	const name = "song.mp3"
+	local := putFile(t, cfg.LibrarySync.Root, name, "original")
+	peer := putFile(t, cfg.LibrarySync.Peer.Root, name, "peer")
+	replacement := putFile(t, cfg.LibrarySync.Root, "replacement.mp3", "replaced")
+	stamp := time.Unix(1_700_000_000, 0)
+	for _, path := range []string{local, replacement} {
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	library.peer = recordedFS{filesystem: library.peer, beforeDelete: func(string) error {
+		return os.Rename(replacement, local)
+	}}
+	ctx := context.Background()
+	plan, err := library.PlanDelete(ctx, []string{name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes, err := library.ApplyDelete(ctx, plan)
+	if err == nil || outcomes[0].LocalDeleted || !outcomes[0].PeerDeleted || !strings.Contains(outcomes[0].Error, "changed") {
+		t.Fatalf("outcomes = %+v, %v", outcomes, err)
+	}
+	assertMissing(t, peer)
+	if got := readFile(t, local); got != "replaced" {
+		t.Fatalf("replacement bytes = %q", got)
+	}
+}
+
+func TestDeleteProtectsSyncthingMetadata(t *testing.T) {
+	_, library := libraryFixture(t)
+	for _, name := range []string{".stignore", ".stignore/file", ".stfolder", ".stfolder/file",
+		".stversions", ".stversions/file", "nested/.STFOLDER/file", "nested/.stversions/file"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := library.PlanDelete(context.Background(), []string{name})
+			var invalid *InvalidPathError
+			if !errors.As(err, &invalid) || !strings.Contains(err.Error(), "protected library path") {
+				t.Fatalf("expected protected path error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAppendOnlyProviderIDsUseRecordedPaths(t *testing.T) {
+	cfg, library := libraryFixture(t)
+	absolute := filepath.Join(cfg.LibrarySync.Root, "archive", "absolute.mp3")
+	putFile(t, cfg.Defaults.StateDir, "archive.sync.scdl", fmt.Sprintf("soundcloud 101 %s\nsoundcloud 102 relative.mp3\n", absolute))
+	got, err := library.providerIDs(library.folders[0])
+	want := map[string]string{"archive/absolute.mp3": "101", "archive/relative.mp3": "102"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("provider IDs = %v, %v", got, err)
 	}
 }
 
@@ -485,10 +569,10 @@ func TestSSHFileOperationsWithGNUCoreutils(t *testing.T) {
 	if err := s.RemoveStage(ctx, stage); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(ctx, "folder"); err == nil {
+	if err := s.Delete(ctx, "folder", nil); err == nil {
 		t.Fatal("deleted directory")
 	}
-	if err := s.Delete(ctx, final); err != nil {
+	if err := s.Delete(ctx, final, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertMissing(t, filepath.Join(root, final))

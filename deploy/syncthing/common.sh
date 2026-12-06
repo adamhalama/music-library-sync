@@ -15,9 +15,24 @@ append_ignore_pattern() {
     case "/$relative/" in
         */./*|*/../*) die "append-only folder must not contain . or ..: $relative" ;;
     esac
+    append_folders+=("$relative")
     # Escape glob metacharacters for Syncthing's macOS/Linux ignore parser.
     relative=$(printf '%s\n' "$relative" | sed 's/[][?*{}\\]/\\&/g')
     append_patterns="$append_patterns/$relative"$'\n'
+}
+
+validate_append_folders() {
+    [ -n "$append_patterns" ] || return 0
+    python3 - "$root" "${append_folders[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]).resolve(strict=True)
+for relative in sys.argv[2:]:
+    path = root / relative
+    if path.resolve() != path:
+        sys.exit(f"Append-only folder must be a resolved path under the library root: {relative}")
+PY
 }
 
 render_ignore() {
