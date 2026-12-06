@@ -1,0 +1,8 @@
+// Install separately on both devices. Append-only paths go below this block.
+.udl-*
+*.part
+*.partial
+*.tmp
+*.ytdl
+(?d).DS_Store
+(?d)._*

@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+set -eu
+set -o pipefail
+
+version=${SYNCTHING_VERSION:-v2.0.15}
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || {
+    printf 'Invalid SYNCTHING_VERSION: %s\n' "$version" >&2
+    exit 2
+}
+repo=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
+work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
+pid_a=
+pid_b=
+cleanup() {
+    local rc=$?
+    set +e
+    for pid in "$pid_a" "$pid_b"; do
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
+        for log in "$work"/st-*.log; do
+            if [ -f "$log" ]; then tail -n 25 "$log" >&2; fi
+        done
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+umask 077
+
+os=$(uname -s)
+case "$os:$(uname -m)" in
+    Darwin:arm64) platform=macos-arm64; extension=zip ;;
+    Darwin:x86_64) platform=macos-amd64; extension=zip ;;
+    Linux:x86_64) platform=linux-amd64; extension=tar.gz ;;
+    Linux:aarch64|Linux:arm64) platform=linux-arm64; extension=tar.gz ;;
+    *) printf 'Unsupported OS/architecture\n' >&2; exit 2 ;;
+esac
+asset="syncthing-$platform-$version.$extension"
+release="https://github.com/syncthing/syncthing/releases/download/$version"
+mkdir -p "$work"/{download,home,tmp,st-a,st-b,state-a,state-b,rekordbox,a/append,b/append}
+cd "$work"
+isolated() {
+    env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" "$@"
+}
+curl --disable -fsSL "$release/$asset" -o "download/$asset"
+curl --disable -fsSL "$release/sha256sum.txt.asc" -o download/sha256sum.txt.asc
+(
+    cd download
+    awk -v asset="$asset" '$2 == asset { line=$0; count++ } END { if (count != 1) exit 1; print line }' \
+        sha256sum.txt.asc | shasum -a 256 -c
+    case "$extension" in
+        zip) unzip -q "$asset" ;;
+        tar.gz) tar -xzf "$asset" ;;
+    esac
+)
+st="$work/download/syncthing-$platform-$version/syncthing"
+export SYNCTHING_BIN="$st"
+
+start_configs() {
+    for side in a b; do
+        isolated "$st" generate --home "$work/st-$side" --no-port-probing >"generate-$side.log" 2>&1 || {
+            cat "generate-$side.log" >&2
+            return 1
+        }
+    done
+    python3 - <<'PY'
+import json
+from pathlib import Path
+import socket
+import xml.etree.ElementTree as ET
+
+root = Path.cwd()
+ports = [socket.socket() for _ in range(4)]
+for port in ports:
+    port.bind(("127.0.0.1", 0))
+numbers = [port.getsockname()[1] for port in ports]
+
+def set_value(parent, tag, value):
+    element = parent.find(tag)
+    if element is None:
+        element = ET.SubElement(parent, tag)
+    element.text = value
+
+for side, other, gui_port, sync_port in (("a", "b", *numbers[:2]), ("b", "a", *numbers[2:])):
+    home = root / f"st-{side}"
+    path = home / "config.xml"
+    tree = ET.parse(path)
+    config = tree.getroot()
+    for folder in config.findall("folder"):
+        config.remove(folder)
+    options = config.find("options")
+    for option in ("globalAnnounceEnabled", "localAnnounceEnabled", "relaysEnabled",
+                   "natEnabled", "crashReportingEnabled"):
+        set_value(options, option, "false")
+    set_value(options, "urAccepted", "-1")
+    for listen in options.findall("listenAddress"):
+        options.remove(listen)
+    set_value(options, "listenAddress", f"tcp://127.0.0.1:{sync_port}")
+    gui = config.find("gui")
+    set_value(gui, "address", f"127.0.0.1:{gui_port}")
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+
+    key = root / f"api-{side}"
+    key.write_text(gui.findtext("apikey"))
+    key.chmod(0o600)
+    (root / f"gui-{side}").write_text(f"http://127.0.0.1:{gui_port}")
+    (root / f"listen-{side}").write_text(f"tcp://127.0.0.1:{sync_port}")
+    (root / f"config-{side}.yaml").write_text(json.dumps({
+        "version": 1,
+        "defaults": {"state_dir": str(root / f"state-{side}"), "archive_file": "archive.txt"},
+        "sources": [{
+            "id": "append-fixture", "type": "soundcloud", "enabled": True,
+            "url": "https://soundcloud.com/example/sets/fixture",
+            "target_dir": str(root / side / "append"), "state_file": "append.sync.scdl",
+            "sync": {"append_only": True}, "adapter": {"kind": "scdl"},
+        }],
+        "library_sync": {
+            "root": str(root / side),
+            "peer": {"root": str(root / other), "ssh_host": ""},
+            "syncthing": {"folder_id": "udl-music", "api_url": f"http://127.0.0.1:{gui_port}",
+                          "api_key_file": str(key)},
+        },
+    }))
+PY
+}
+
+api() {
+    local side=$1
+    shift
+    local endpoint=$1
+    shift
+    isolated curl --disable -fsS --noproxy '*' --max-time 10 \
+        -H "X-API-Key: $(cat "api-$side")" "$(cat "gui-$side")/rest/$endpoint" "$@"
+}
+
+wait_for() {
+    local deadline=$((SECONDS + 45))
+    until "$@"; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            printf 'Timed out waiting for %s\n' "$*" >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+st_cli() {
+    local side=$1
+    shift
+    isolated "$st" cli --home "$work/st-$side" "$@"
+}
+
+configure_side() {
+    local side=$1 peer_id=$2 other=$3
+    isolated env SYNCTHING_BIN="$st" "$repo/deploy/syncthing/configure-folder.sh" \
+        --root "$work/$side" --home "$work/st-$side" --peer-device "$peer_id" \
+        --peer-address "$(cat "listen-$other")" --append-only append \
+        --state-dir "$work/state-$side" --rekordbox-dir "$work/rekordbox" >"configure-$side.log" ||
+        { cat "configure-$side.log" >&2; return 1; }
+    isolated env SYNCTHING_BIN="$st" "$repo/deploy/syncthing/check-folder.sh" \
+        --home "$work/st-$side" --append-only append >&2
+    [ "$(st_cli "$side" config folders udl-music paused get)" = true ]
+}
+
+ready() { api "$1" system/ping >/dev/null 2>&1; }
+start_configs
+# exec lets the cleanup trap signal the actual Syncthing processes.
+env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" "$st" serve --home "$work/st-a" \
+    --no-browser --no-port-probing --no-restart --no-upgrade >st-a.log 2>&1 &
+pid_a=$!
+env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" "$st" serve --home "$work/st-b" \
+    --no-browser --no-port-probing --no-restart --no-upgrade >st-b.log 2>&1 &
+pid_b=$!
+wait_for ready a
+wait_for ready b
+id_a=$(api a system/status | jq -er .myID)
+id_b=$(api b system/status | jq -er .myID)
+configure_side a "$id_b" b
+configure_side b "$id_a" a
+st_cli a config folders udl-music paused set false
+st_cli b config folders udl-music paused set false
+
+(
+    cd "$repo"
+    isolated env GOCACHE="$work/go-cache" GOMODCACHE="$work/go-mod" GOPATH="$work/go" \
+        GOTOOLCHAIN=local go build -o "$work/udl" ./cmd/udl
+)
+udl() { isolated "$work/udl" --config "$work/config-a.yaml" "$@"; }
+
+printf '| step | action | expected | result |\n|---|---|---|---|\n'
+for capability in status delete 'append-only sync'; do
+    case "$capability" in
+        'append-only sync') args=(append-only sync) ;;
+        *) args=("$capability") ;;
+    esac
+    if ! udl library "${args[@]}" --help >cli-help.log 2>&1; then
+        printf '| setup | udl library %s | command available | FAIL |\n' "$capability"
+        cat cli-help.log >&2
+        exit 1
+    fi
+done
+
+same_file() { cmp -s "$1" "$2"; }
+scan() { api "$1" 'db/scan?folder=udl-music' -X POST >/dev/null; }
+sha() { shasum -a 256 "$1" | awk '{ print $1 }'; }
+inode() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_ino)' "$1"; }
+expect_exit() {
+    local expected=$1 rc=0
+    shift
+    "$@" || rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+        printf 'Expected exit %s, got %s from %s\n' "$expected" "$rc" "$*" >&2
+        return 1
+    fi
+}
+
+step_1() {
+    printf 'from A\n' >a/from-a.mp3 &&
+        scan a && wait_for same_file a/from-a.mp3 b/from-a.mp3
+}
+step_2() {
+    printf 'from B\n' >b/from-b.mp3 &&
+        scan b && wait_for same_file a/from-b.mp3 b/from-b.mp3
+}
+step_3() {
+    rm a/from-a.mp3 && scan a && sleep 4 &&
+        [ ! -e a/from-a.mp3 ] && [ -f b/from-a.mp3 ] &&
+        expect_exit 5 udl library status >status.log 2>&1 && grep -F 'from-a.mp3' status.log
+}
+confirm_delete() {
+    if [ "$os" = Darwin ]; then
+        # BSD script can deliver EOF first if the pipe closes immediately.
+        { printf 'y\n'; sleep 1; } | isolated script -q /dev/null "$work/udl" --config "$work/config-a.yaml" \
+            library delete "$work/a/from-a.mp3"
+    else
+        printf 'y\n' | isolated env FIXTURE="$work" script -q -e -c \
+            '"$FIXTURE/udl" --config "$FIXTURE/config-a.yaml" library delete "$FIXTURE/a/from-a.mp3"' /dev/null
+    fi
+}
+step_4() {
+    confirm_delete && [ ! -e a/from-a.mp3 ] && [ ! -e b/from-a.mp3 ] &&
+        scan b && udl library status
+}
+step_5() {
+    expect_exit 5 udl --no-input library delete "$work/a/from-b.mp3" &&
+        same_file a/from-b.mp3 b/from-b.mp3
+}
+has_conflict() {
+    compgen -G 'a/*.sync-conflict-*.mp3' >/dev/null || compgen -G 'b/*.sync-conflict-*.mp3' >/dev/null
+}
+step_6() {
+    printf 'original\n' >a/conflict.mp3 && scan a &&
+        wait_for same_file a/conflict.mp3 b/conflict.mp3 &&
+        # Pause B's connection to A so both local scanners can record their edit.
+        st_cli b config devices "$id_a" paused set true &&
+        wait_for peer_disconnected &&
+        printf 'edit on A\n' >a/conflict.mp3 && printf 'different edit on B\n' >b/conflict.mp3 &&
+        scan a && scan b &&
+        st_cli b config devices "$id_a" paused set false &&
+        wait_for has_conflict &&
+        expect_exit 5 udl library status >status.log 2>&1 && grep -F '.sync-conflict-' status.log
+}
+peer_disconnected() {
+    api b system/connections | jq -e --arg id "$id_a" '.connections[$id].connected != true' >/dev/null
+}
+append_run() {
+    udl library append-only sync
+}
+step_7() {
+    local before after rc=0
+    printf 'append from A\n' >a/append/new.mp3 &&
+        printf 'append from B\n' >b/append/peer.mp3 &&
+        printf 'soundcloud 101 %s/a/append/new.mp3\n' "$work" >state-a/append.sync.scdl &&
+        printf 'soundcloud 102 %s/b/append/peer.mp3\n' "$work" >state-b/append.sync.scdl &&
+        scan a && scan b && sleep 4 &&
+        [ ! -e b/append/new.mp3 ] && [ ! -e a/append/peer.mp3 ] &&
+        append_run &&
+        same_file a/append/new.mp3 b/append/new.mp3 &&
+        same_file a/append/peer.mp3 b/append/peer.mp3 || return 1
+
+    printf 'A collision candidate\n' >a/append/same.mp3 &&
+        printf 'B original bytes\n' >b/append/same.mp3 &&
+        printf 'soundcloud 103 %s/a/append/same.mp3\n' "$work" >>state-a/append.sync.scdl &&
+        printf 'soundcloud 103 %s/b/append/same.mp3\n' "$work" >>state-b/append.sync.scdl || return 1
+    before="$(sha b/append/same.mp3) $(inode b/append/same.mp3)"
+    append_run >collision.log 2>&1 || rc=$?
+    cat collision.log
+    [ "$rc" -eq 5 ] || return 1
+    after="$(sha b/append/same.mp3) $(inode b/append/same.mp3)"
+    [ "$before" = "$after" ] && grep -qi '^collision ' collision.log &&
+        rm a/append/new.mp3 && scan a && sleep 4 && [ -f b/append/new.mp3 ]
+}
+step_8() {
+    mkdir a/.udl-stage-x &&
+        printf 'partial' >a/.udl-stage-x/publish.mp3 &&
+        scan a && sleep 4 && [ ! -e b/.udl-stage-x ] && [ ! -e b/publish.mp3 ] &&
+        printf ' complete\n' >>a/.udl-stage-x/publish.mp3 &&
+        ln a/.udl-stage-x/publish.mp3 a/publish.mp3 &&
+        scan a && wait_for same_file a/publish.mp3 b/publish.mp3 &&
+        [ "$(sha a/publish.mp3)" = "$(sha b/publish.mp3)" ]
+}
+
+run_step() {
+    local step=$1 action=$2 expected=$3
+    rm -f status.log
+    if "step_$step" >step.log 2>&1; then
+        printf '| %s | %s | %s | PASS |\n' "$step" "$action" "$expected"
+    else
+        printf '| %s | %s | %s | FAIL |\n' "$step" "$action" "$expected"
+        cat step.log >&2
+        if [ -f status.log ]; then cat status.log >&2; fi
+        exit 1
+    fi
+}
+run_step 1 'New file A → B' 'Matching bytes arrive on B'
+run_step 2 'New file B → A' 'Matching bytes arrive on A'
+run_step 3 'Hand delete on A' 'B retains file and status exits 5'
+run_step 4 'Confirm delete through a pseudo-TTY' 'File absent on both and status exits 0'
+run_step 5 'Delete with --no-input' 'Files retained and exit 5'
+run_step 6 'Edit both copies with the peer paused' 'Conflict copy appears and status exits 5'
+run_step 7 'Append-only sync' 'Syncthing ignores files, both ways copy missing tracks, collision preserves inode and bytes, hand delete stays local'
+run_step 8 'Publish a staged file with a hard link' 'Only the complete file arrives, with matching SHA-256'
