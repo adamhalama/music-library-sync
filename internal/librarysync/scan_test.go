@@ -256,6 +256,25 @@ func TestScanStatusErrorPreservesMarker(t *testing.T) {
 	}
 }
 
+func TestScanIgnoresPreviousErrorWhileRunning(t *testing.T) {
+	var polls atomic.Int32
+	_, scanner := scannerFixture(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rest/startScan" {
+			writeNavidrome(w, true)
+			return
+		}
+		if polls.Add(1) == 1 {
+			fmt.Fprint(w, `{"subsonic-response":{"status":"ok","scanStatus":{"scanning":true,"error":"previous scan failed"}}}`)
+			return
+		}
+		writeNavidrome(w, false)
+	}, ScanOptions{})
+	_, err := scanner.Run(context.Background(), ScanOptions{Timeout: time.Second})
+	if err != nil || polls.Load() != 2 {
+		t.Fatalf("scan error = %v, polls = %d, want success after 2 polls", err, polls.Load())
+	}
+}
+
 func TestScanDoesNotFollowCredentialedRedirects(t *testing.T) {
 	var forwarded atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forwarded.Add(1) }))

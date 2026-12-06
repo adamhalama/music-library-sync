@@ -255,6 +255,34 @@ func TestDeleteRefusesProtectedPathsAndChangedFiles(t *testing.T) {
 	}
 }
 
+func TestAppendOnlyTargetUsesDiskSpelling(t *testing.T) {
+	cfg, _ := libraryFixture(t)
+	parent := cfg.LibrarySync.Root
+	cfg.LibrarySync.Root = filepath.Join(parent, "Music")
+	const track = "Archive/Live/track.mp3"
+	putFile(t, cfg.LibrarySync.Root, track, "local")
+	target := filepath.Join(parent, "music", "archive", "live")
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		t.Skip("fixture filesystem is case-sensitive")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources[0].TargetDir = target
+	library, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	status, err := library.Status(ctx)
+	if err != nil || !reflect.DeepEqual(status.AppendFolders, []string{"Archive/Live"}) ||
+		!reflect.DeepEqual(status.AppendLocalOnly, []string{track}) {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+	if _, err := library.PlanDelete(ctx, []string{track}); err == nil || !strings.Contains(err.Error(), "protected library path") {
+		t.Fatalf("delete plan must protect the append-only track, got %v", err)
+	}
+}
+
 func TestDeleteRequiresExactLocalSpelling(t *testing.T) {
 	for _, peerName := range []string{"music/Song.mp3", "Music/song.mp3"} {
 		t.Run(peerName, func(t *testing.T) {

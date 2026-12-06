@@ -90,12 +90,20 @@ func appendOnlyPath(root string, source config.Source) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("source %q target_dir: %w", source.ID, err)
 	}
-	if target != root {
-		if _, err := RelativePath(target, root); err == nil {
+	relative, err := sourceRelativePath(root, target)
+	if err == nil && relative != "" && relative != "." {
+		relative, err = appendPathSpelling(root, relative)
+	}
+	if err == nil && relative == "" {
+		var rootRelative string
+		rootRelative, err = sourceRelativePath(target, root)
+		if err == nil && rootRelative != "" {
 			return "", fmt.Errorf("library root is inside append-only source %q", source.ID)
 		}
 	}
-	relative, _ := RelativePath(root, target)
+	if err != nil {
+		return "", fmt.Errorf("append-only source %q target_dir: %w", source.ID, err)
+	}
 	return relative, nil
 }
 
