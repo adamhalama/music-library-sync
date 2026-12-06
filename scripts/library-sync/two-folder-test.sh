@@ -26,7 +26,7 @@ cleanup() {
             if [ -f "$log" ]; then tail -n 25 "$log" >&2; fi
         done
     fi
-    rm -rf -- "$work"
+    rm -rf -- "$work" || exit 1
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -188,8 +188,9 @@ st_cli b config folders udl-music paused set false
 
 (
     cd "$repo"
+    # Keep module directories writable so the exit trap can remove the cache.
     isolated env GOCACHE="$work/go-cache" GOMODCACHE="$work/go-mod" GOPATH="$work/go" \
-        GOTOOLCHAIN=local go build -o "$work/udl" ./cmd/udl
+        GOTOOLCHAIN=local go build -modcacherw -o "$work/udl" ./cmd/udl
 )
 udl() { isolated "$work/udl" --config "$work/config-a.yaml" "$@"; }
 
@@ -234,14 +235,55 @@ step_3() {
         expect_exit 5 udl library status >status.log 2>&1 && grep -F 'from-a.mp3' status.log
 }
 confirm_delete() {
-    if [ "$os" = Darwin ]; then
-        # BSD script can deliver EOF first if the pipe closes immediately.
-        { printf 'y\n'; sleep 1; } | isolated script -q /dev/null "$work/udl" --config "$work/config-a.yaml" \
-            library delete "$work/a/from-a.mp3"
-    else
-        printf 'y\n' | isolated env FIXTURE="$work" script -q -e -c \
-            '"$FIXTURE/udl" --config "$FIXTURE/config-a.yaml" library delete "$FIXTURE/a/from-a.mp3"' /dev/null
-    fi
+    isolated python3 - "$work/udl" --config "$work/config-a.yaml" \
+        library delete "$work/a/from-a.mp3" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+
+deadline = time.monotonic() + 30
+prompt = b"[y/N]: "
+tail = b""
+answered = False
+reaped = False
+try:
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        if not select.select([terminal], [], [], remaining)[0]:
+            raise SystemExit("Timed out waiting for interactive delete")
+        try:
+            data = os.read(terminal, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        if not answered and prompt in tail + data:
+            os.write(terminal, b"y\n")
+            answered = True
+        tail = (tail + data)[-len(prompt):]
+    _, status = os.waitpid(pid, 0)
+    reaped = True
+    if not answered or not os.WIFEXITED(status):
+        raise SystemExit("Interactive delete ended before completing confirmation")
+    sys.exit(os.WEXITSTATUS(status))
+finally:
+    os.close(terminal)
+    if not reaped and os.waitpid(pid, os.WNOHANG) == (0, 0):
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+PY
 }
 step_4() {
     confirm_delete && [ ! -e a/from-a.mp3 ] && [ ! -e b/from-a.mp3 ] &&
