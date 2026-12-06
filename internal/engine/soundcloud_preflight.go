@@ -214,6 +214,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 	args := []string{
 		"--ignore-config",
 		"--no-plugin-dirs",
+		"--no-cache-dir",
 		"--flat-playlist",
 		"--print",
 		template,
@@ -270,6 +271,7 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 	args := []string{
 		"--ignore-config",
 		"--no-plugin-dirs",
+		"--no-cache-dir",
 		"--flat-playlist",
 		"--print",
 		"%(id)s\t%(title)s\t%(webpage_url)s",

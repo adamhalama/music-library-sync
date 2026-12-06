@@ -316,8 +316,16 @@ func (s *Syncer) runSpotifyDeemix(
 			}
 		}
 
+		spec.AbortOnOutput = deemixARLPrompt
 		execResult := s.Runner.Run(ctx, spec)
 		s.flushFlowParser(&flow, source)
+		if arlErr := deemixARLFailure(execResult); arlErr != nil {
+			sourceFailed = true
+			sourceFailureMessage = fmt.Sprintf("[%s] %v", source.ID, arlErr)
+			sourceFailureDetails = buildExecFailureDetails(source, spec, execResult)
+			s.emitSpotifyDeemixTrackFailure(flow, source, trackID, trackLabel, idx+1, len(plannedTrackIDs), "invalid-arl")
+			break
+		}
 		if execResult.Interrupted || ctx.Err() != nil {
 			_ = cleanupRuntimeDir(runtimeDir)
 			outcome.Interrupted = true
@@ -795,6 +803,22 @@ func withoutSpotDLHeadless(source config.Source) config.Source {
 func isSpotDLHeadlessArg(candidate string) bool {
 	trimmed := strings.TrimSpace(candidate)
 	return trimmed == "--headless" || strings.HasPrefix(trimmed, "--headless=")
+}
+
+var errDeemixARLRejected = errors.New("needs attention: Deezer ARL invalid or expired")
+
+func deemixARLPrompt(output string) error {
+	if strings.Contains(strings.ToLower(output), "enter your arl:") {
+		return errDeemixARLRejected
+	}
+	return nil
+}
+
+func deemixARLFailure(result ExecResult) error {
+	if errors.Is(result.Err, errDeemixARLRejected) {
+		return errDeemixARLRejected
+	}
+	return deemixARLPrompt(result.StdoutTail + "\n" + result.StderrTail)
 }
 
 func deemixReportedFailure(execResult ExecResult) (bool, string) {

@@ -36,7 +36,7 @@ func lookupSoundCloudTrackDuration(ctx context.Context, track soundCloudRemoteTr
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	args := []string{"--ignore-config", "--skip-download", "--no-playlist", "--playlist-items", "1",
+	args := []string{"--ignore-config", "--no-cache-dir", "--skip-download", "--no-playlist", "--playlist-items", "1",
 		"--print", "%(id)s\t%(duration)s\t%(title)s", "--", track.URL}
 	var output []byte
 	var err error

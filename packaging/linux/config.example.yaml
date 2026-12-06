@@ -1,0 +1,28 @@
+version: 1
+defaults:
+  state_dir: /var/lib/udl
+  archive_file: archive.txt
+  threads: 1
+  continue_on_error: false
+  command_timeout_seconds: 900
+
+sources:
+  - id: soundcloud-public
+    type: soundcloud
+    enabled: true
+    url: https://soundcloud.com/pipe-choir-2/pc1-shhhame
+    target_dir: /srv/udl-scratch/soundcloud-public
+    state_file: soundcloud-public.sync.scdl
+    sync:
+      append_only: true
+    adapter:
+      kind: scdl
+
+  - id: spotify-deemix
+    type: spotify
+    enabled: true
+    url: https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT
+    target_dir: /srv/udl-scratch/spotify-deemix
+    state_file: spotify-deemix.sync.spotify
+    adapter:
+      kind: deemix

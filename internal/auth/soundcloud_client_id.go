@@ -44,6 +44,9 @@ func (r SoundCloudClientIDResolver) ResolveWithSource() (string, CredentialStora
 	if value := strings.TrimSpace(getenv("SCDL_CLIENT_ID")); value != "" {
 		return value, CredentialStorageSourceEnv, nil
 	}
+	if value := readSystemdCredential(getenv, "soundcloud-client-id"); value != "" {
+		return value, CredentialStorageSourceSystemd, nil
+	}
 
 	command := r.Command
 	if command == nil {

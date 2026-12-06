@@ -1,0 +1,30 @@
+[Unit]
+Description=Sync udl source %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=udl
+Group=udl
+UMask=0077
+WorkingDirectory=/var/lib/udl
+Environment=HOME=/var/lib/udl
+Environment=PATH=/opt/udl/bin:/opt/udl/venv/bin:/usr/local/bin:/usr/bin:/bin
+LoadCredential=soundcloud-client-id:/etc/udl/credentials/soundcloud-client-id
+LoadCredential=deezer-arl:/etc/udl/credentials/deezer-arl
+LoadCredential=spotify-client-id:/etc/udl/credentials/spotify-client-id
+LoadCredential=spotify-client-secret:/etc/udl/credentials/spotify-client-secret
+ExecStart=/opt/udl/bin/udl --config /etc/udl/config.yaml --no-input sync --source %i
+StandardInput=null
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/udl /srv/udl-scratch
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

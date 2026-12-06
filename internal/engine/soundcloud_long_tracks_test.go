@@ -229,7 +229,7 @@ func TestSoundCloudLongTrackFilterKeepsBoundaryAndUnknownDurations(t *testing.T)
 	t.Setenv("PATH", bin)
 	t.Setenv("LOOKUP_LOG", callsPath)
 	script := `#!/bin/sh
-[ "$1" = "--ignore-config" ] && [ "$2" = "--skip-download" ] || exit 99
+[ "$1" = "--ignore-config" ] && [ "$2" = "--no-cache-dir" ] && [ "$3" = "--skip-download" ] || exit 99
 for arg do url="$arg"; done
 id="${url##*/}"
 printf '%s\n' "$id" >> "$LOOKUP_LOG"
