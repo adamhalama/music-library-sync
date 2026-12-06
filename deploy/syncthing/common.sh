@@ -24,6 +24,7 @@ append_ignore_pattern() {
 validate_append_folders() {
     [ -n "$append_patterns" ] || return 0
     python3 - "$root" "${append_folders[@]}" <<'PY'
+import os
 from pathlib import Path
 import sys
 
@@ -32,6 +33,11 @@ for relative in sys.argv[2:]:
     path = root / relative
     if path.resolve() != path:
         sys.exit(f"Append-only folder must be a resolved path under the library root: {relative}")
+    parent = root
+    for name in Path(relative).parts:
+        if os.fsencode(name) not in os.listdir(os.fsencode(parent)):
+            sys.exit(f"Append-only folder must use the exact spelling on disk: {relative}")
+        parent /= name
 PY
 }
 
