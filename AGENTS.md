@@ -65,3 +65,4 @@ We are building this together. When you learn something non-obvious, add it here
 - A completed SoundCloud stage may already be missing its staged links or some journal files. Keep the root cleanup marker until the other stage entries are gone so recovery can discard the remainder without replaying it.
 - scdl can swallow yt-dlp's selection error and exit successfully. The private stage marker records a mismatch independently of the process exit code and the completion report.
 - Python adds an executable yt-dlp zip to its module search path after sitecustomize runs. The sign-in bootstrap makes the selected launcher archive importable before installing the transport guard.
+- GNU `ln` treats an existing directory as a destination directory even without `-f`. The SSH transfer uses `ln -T` so a destination that becomes a directory cannot redirect publication into it.

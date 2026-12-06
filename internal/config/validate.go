@@ -173,6 +173,8 @@ func validate(cfg Config, scope validateScope) error {
 		problems = append(problems, validateRekordboxConfig(cfg.Rekordbox)...)
 	}
 
+	problems = append(problems, librarySyncProblems(cfg)...)
+
 	if len(problems) > 0 {
 		return &ValidationError{Problems: problems}
 	}

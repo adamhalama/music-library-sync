@@ -8,10 +8,11 @@ const (
 )
 
 type Config struct {
-	Version   int              `yaml:"version"`
-	Defaults  Defaults         `yaml:"defaults"`
-	Sources   []Source         `yaml:"sources"`
-	Rekordbox *RekordboxConfig `yaml:"rekordbox,omitempty"`
+	Version     int                `yaml:"version"`
+	Defaults    Defaults           `yaml:"defaults"`
+	Sources     []Source           `yaml:"sources"`
+	Rekordbox   *RekordboxConfig   `yaml:"rekordbox,omitempty"`
+	LibrarySync *LibrarySyncConfig `yaml:"library_sync,omitempty"`
 }
 
 type Defaults struct {

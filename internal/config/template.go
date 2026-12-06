@@ -68,6 +68,26 @@ sources:
   #     kind: "spotdl"
   #     extra_args: ["--headless", "--print-errors"]
 
+# Optional two-machine music library:
+# library_sync:
+#   root: "~/Music/downloaded"
+#   peer:
+#     ssh_host: "server"
+#     root: "/srv/music"
+#   syncthing:
+#     folder_id: "udl-music"
+#     api_url: "http://127.0.0.1:8384"
+#     # Alternatively set UDL_SYNCTHING_API_KEY.
+#     api_key_file: "~/.config/udl/syncthing-api-key"
+#   navidrome:
+#     url: "http://127.0.0.1:4533"
+#     username: "admin"
+#     # Alternatively set UDL_NAVIDROME_PASSWORD.
+#     password_file: "~/.config/udl/navidrome-password"
+#     scan_lock: "/srv/.navidrome-scan.lock"
+#     settle_seconds: 60
+#     scan_after_sync: false
+
 # Optional Rekordbox playlist sync from Music.app:
 # rekordbox:
 #   db_dir: "~/Library/Pioneer/rekordbox"

@@ -1,0 +1,8 @@
+[Unit]
+Description=Scan the Navidrome library after Syncthing settles
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/udl --config %h/.config/udl/config.yaml library scan --wait-settled --if-changed
+Nice=10
+IOSchedulingClass=idle
