@@ -176,11 +176,10 @@ func (m tuiFreeDLModel) shellBody(layout tuiShellLayout) string {
 			renderPlanSection("Tracks", m.planRowLines(width), width),
 		}, "\n")
 	case tuiFreeDLPhaseCapturing:
-		lines := []string{
+		return renderPlanSection("Capturing", []string{
 			fmt.Sprintf("Downloading selected Free DL tracks into %s", shortPath(m.plan.BufferRoot)),
 			"Library files are not touched during capture.",
-		}
-		return renderPlanSection("Capturing", append(lines, tuiLongTrackRunLines(m.captureResult)...), width)
+		}, width)
 	case tuiFreeDLPhasePromote:
 		return strings.Join([]string{
 			renderPlanSection("Promotion Plan", append(tuiLongTrackRunLines(m.captureResult), m.promotionSummaryLines()...), width),

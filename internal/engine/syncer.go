@@ -338,30 +338,28 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		}
 	}
 
-	message := fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped)
-	level := output.LevelInfo
-	if result.Interrupted {
-		message = "sync interrupted"
-		level = output.LevelError
+	event := output.Event{
+		Timestamp: s.Now(),
+		Level:     output.LevelInfo,
+		Event:     output.EventSyncFinished,
+		Message:   fmt.Sprintf("sync finished: attempted=%d succeeded=%d failed=%d skipped=%d", result.Attempted, result.Succeeded, result.Failed, result.Skipped),
+		Details: map[string]any{
+			"total":     result.Total,
+			"attempted": result.Attempted,
+			"succeeded": result.Succeeded,
+			"failed":    result.Failed,
+			"skipped":   result.Skipped,
+		},
 	}
-	details := map[string]any{
-		"total":     result.Total,
-		"attempted": result.Attempted,
-		"succeeded": result.Succeeded,
-		"failed":    result.Failed,
-		"skipped":   result.Skipped,
+	if result.Interrupted {
+		event.Level = output.LevelError
+		event.Message = "sync interrupted"
 	}
 	if len(result.SkippedLongTracks) > 0 {
-		message += "\n" + strings.Join(result.LongTrackSummaryLines(), "\n")
-		details["skipped_long_tracks"] = result.SkippedLongTracks
+		event.Message += "\n" + strings.Join(result.LongTrackSummaryLines(), "\n")
+		event.Details["skipped_long_tracks"] = result.SkippedLongTracks
 	}
-	_ = s.Emitter.Emit(output.Event{
-		Timestamp: s.Now(),
-		Level:     level,
-		Event:     output.EventSyncFinished,
-		Message:   message,
-		Details:   details,
-	})
+	_ = s.Emitter.Emit(event)
 	if result.Interrupted {
 		return result, ErrInterrupted
 	}
@@ -371,6 +369,9 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 
 func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) PlanProvider {
 	if !SupportsPlan(source) && !(opts.FreeDLCapture && source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl-freedl") {
+		return nil
+	}
+	if s.PlanRegistry == nil {
 		return nil
 	}
 	return s.PlanRegistry.ProviderFor(source.Adapter.Kind)
@@ -632,7 +633,25 @@ func (s *Syncer) runSource(
 			opts,
 		)
 	}
-	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedSoundCloudTracks, stateSwap, downloadOrder, opts)
+	if source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl" {
+		return s.runSoundCloudSCDL(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedSoundCloudTracks, stateSwap, downloadOrder, opts)
+	}
+	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, nil, stateSwap, downloadOrder, opts)
+}
+
+func (s *Syncer) runSoundCloudSCDL(
+	ctx context.Context,
+	cfg config.Config,
+	source config.Source,
+	adapter Adapter,
+	sourceForExec config.Source,
+	sourcePreflight *SoundCloudPreflight,
+	plannedTracks []soundCloudRemoteTrack,
+	stateSwap soundCloudStateSwap,
+	downloadOrder DownloadOrder,
+	opts SyncOptions,
+) sourceRunOutcome {
+	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
 }
 
 func (s *Syncer) runGenericAdapter(
@@ -648,6 +667,29 @@ func (s *Syncer) runGenericAdapter(
 	opts SyncOptions,
 ) sourceRunOutcome {
 	outcome := sourceRunOutcome{}
+	flow := s.buildSourceFlowContext(source)
+
+	timeout := time.Duration(cfg.Defaults.CommandTimeoutSeconds) * time.Second
+	if opts.TimeoutOverride > 0 {
+		timeout = opts.TimeoutOverride
+	}
+
+	spec, err := adapter.BuildExecSpec(sourceForExec, cfg.Defaults, timeout)
+	if err != nil {
+		outcome.Failed++
+		outcome.Attempted++
+		_ = s.Emitter.Emit(output.Event{
+			Timestamp: s.Now(),
+			Level:     output.LevelError,
+			Event:     output.EventSourceFailed,
+			SourceID:  source.ID,
+			Message:   fmt.Sprintf("cannot build command: %v", err),
+		})
+		outcome.Stop = !cfg.Defaults.ContinueOnError
+		return outcome
+	}
+	spec = s.applyFlowObservers(spec, &flow, source)
+
 	// A full scdl sync still reconciles remote removals when yt-dlp filters
 	// out every new track.
 	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
@@ -690,29 +732,6 @@ func (s *Syncer) runGenericAdapter(
 		})
 		return outcome
 	}
-
-	flow := s.buildSourceFlowContext(source)
-
-	timeout := time.Duration(cfg.Defaults.CommandTimeoutSeconds) * time.Second
-	if opts.TimeoutOverride > 0 {
-		timeout = opts.TimeoutOverride
-	}
-
-	spec, err := adapter.BuildExecSpec(sourceForExec, cfg.Defaults, timeout)
-	if err != nil {
-		outcome.Failed++
-		outcome.Attempted++
-		_ = s.Emitter.Emit(output.Event{
-			Timestamp: s.Now(),
-			Level:     output.LevelError,
-			Event:     output.EventSourceFailed,
-			SourceID:  source.ID,
-			Message:   fmt.Sprintf("cannot build command: %v", err),
-		})
-		outcome.Stop = !cfg.Defaults.ContinueOnError
-		return outcome
-	}
-	spec = s.applyFlowObservers(spec, &flow, source)
 
 	_ = s.Emitter.Emit(output.Event{
 		Timestamp: s.Now(),
@@ -1048,7 +1067,7 @@ func (s *Syncer) runGenericAdapter(
 	}
 
 	outcome.Succeeded++
-	if sourceForExec.Type == config.SourceTypeSoundCloud && sourceForExec.Adapter.Kind == "scdl" && !outcome.DurationFiltered {
+	if sourceForExec.Type == config.SourceTypeSoundCloud && sourceForExec.Adapter.Kind == "scdl" {
 		_ = clearCredentialFailureFn(cfg.Defaults.StateDir, auth.CredentialKindSoundCloudClientID)
 	}
 	_ = s.Emitter.Emit(output.Event{

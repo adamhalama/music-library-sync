@@ -70,7 +70,6 @@ type tuiFreeDLModel struct {
 	promoPlan          *freedl.PromotionPlan
 	result             *freedl.PromotionResult
 	captureResult      engine.SyncResult
-	captureEvents      <-chan tea.Msg
 	longTrackList      tuiLongTrackList
 	err                error
 	cancel             context.CancelFunc
@@ -208,15 +207,9 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 		m.rowCursor = 0
 	case tuiFreeDLPlanEventMsg:
 		return m.updatePlanEvent(typed)
-	case tuiSyncEventMsg:
-		if track, ok := typed.Event.Details["track"].(engine.SoundCloudLongTrack); ok {
-			m.captureResult.SkippedLongTracks = append(m.captureResult.SkippedLongTracks, track)
-		}
-		return m, waitFreeDLCaptureEvent(m.captureEvents)
 	case tuiFreeDLCaptureMsg:
 		m.cancel = nil
 		m.captureResult = typed.Result
-		m.captureEvents = nil
 		m.err = typed.Err
 		if m.err == nil && typed.Result.Failed > 0 {
 			m.err = fmt.Errorf("Free DL capture failed for %d source(s)", typed.Result.Failed)
@@ -529,36 +522,10 @@ func (m tuiFreeDLModel) startCapture() (tuiFreeDLModel, tea.Cmd) {
 	m.phase = tuiFreeDLPhaseCapturing
 	m.captureResult = engine.SyncResult{}
 	m.longTrackList = tuiLongTrackList{}
-	events := make(chan tea.Msg, 16)
-	m.captureEvents = events
-	run := func() tea.Msg {
-		result, err := runFreeDLCapture(ctx, m.app, m.mainConfig, *m.plan, selected, freeDLCaptureEmitter{ctx, events})
-		events <- tuiFreeDLCaptureMsg{Result: result, Err: err}
-		return nil
+	return m, func() tea.Msg {
+		result, err := runFreeDLCapture(ctx, m.app, m.mainConfig, *m.plan, selected)
+		return tuiFreeDLCaptureMsg{Result: result, Err: err}
 	}
-	return m, tea.Batch(run, waitFreeDLCaptureEvent(events))
-}
-
-func waitFreeDLCaptureEvent(events <-chan tea.Msg) tea.Cmd {
-	if events == nil {
-		return nil
-	}
-	return func() tea.Msg { return <-events }
-}
-
-type freeDLCaptureEmitter struct {
-	ctx    context.Context
-	events chan<- tea.Msg
-}
-
-func (e freeDLCaptureEmitter) Emit(event output.Event) error {
-	if event.Event == output.EventSoundCloudLongTrack {
-		select {
-		case e.events <- tuiSyncEventMsg{Event: event}:
-		case <-e.ctx.Done():
-		}
-	}
-	return nil
 }
 
 func (m tuiFreeDLModel) buildPromotionPlanCmd() tea.Cmd {
@@ -614,7 +581,7 @@ func freeDLDownloadOrder(value string) engine.DownloadOrder {
 	}
 }
 
-func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, plan freedl.CapturePlan, selected map[string]struct{}, emitter output.EventEmitter) (engine.SyncResult, error) {
+func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, plan freedl.CapturePlan, selected map[string]struct{}) (engine.SyncResult, error) {
 	downloadsDir := filepath.Join(plan.BufferRoot, "downloads")
 	if err := osMkdirAll(downloadsDir, 0o755); err != nil {
 		return engine.SyncResult{}, err
@@ -636,6 +603,7 @@ func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, 
 			LocalIndexCache: boolPtr(false),
 		},
 	}}
+	emitter := output.NewHumanEmitter(io.Discard, io.Discard, true, false)
 	useCase := workflows.SyncUseCase{
 		Registry: map[string]engine.Adapter{
 			"deemix":      deemix.New(),

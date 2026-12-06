@@ -297,10 +297,18 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 				t.Fatal("duration lookup ran without preflight")
 			}
 			if tc.appendOnly {
-				for _, dir := range []string{cfg.Defaults.StateDir, cfg.Sources[0].TargetDir} {
-					files, err := os.ReadDir(dir)
-					if err != nil || len(files) != 0 {
-						t.Fatalf("guard skip left files in %s: %v, %v", dir, files, err)
+				source := cfg.Sources[0]
+				files, err := os.ReadDir(source.TargetDir)
+				if err != nil || len(files) != 0 {
+					t.Fatalf("guard skip left files in %s: %v, %v", source.TargetDir, files, err)
+				}
+				archivePath, err := resolveSoundCloudArchivePath(source, cfg.Defaults)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{archivePath, filepath.Join(cfg.Defaults.StateDir, source.StateFile)} {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Fatalf("guard skip should leave %s absent: %v", path, err)
 					}
 				}
 			}
