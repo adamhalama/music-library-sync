@@ -35,7 +35,10 @@ for relative in sys.argv[2:]:
         sys.exit(f"Append-only folder must be a resolved path under the library root: {relative}")
     parent = root
     for name in Path(relative).parts:
-        if os.fsencode(name) not in os.listdir(os.fsencode(parent)):
+        entries = os.listdir(os.fsencode(parent))
+        if os.fsencode(name) not in entries:
+            if not (parent / name).exists():
+                sys.exit(f"Append-only folder does not exist yet; create it under the library root first: {relative}")
             sys.exit(f"Append-only folder must use the exact spelling on disk: {relative}")
         parent /= name
 PY
