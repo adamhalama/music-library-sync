@@ -18,6 +18,7 @@ func newValidateCommand(app *AppContext) *cobra.Command {
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}
+			warnDeprecatedSpotDL(app, cfg)
 
 			if err := (workflows.ValidateUseCase{}).Run(cfg); err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)

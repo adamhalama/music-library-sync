@@ -77,6 +77,7 @@ Start here:
 	root.AddCommand(newDoctorCommand(app))
 	root.AddCommand(newSyncCommand(app))
 	root.AddCommand(newValidateCommand(app))
+	root.AddCommand(newMigrateCommand(app))
 	root.AddCommand(newInitCommand(app))
 	root.AddCommand(newPromoteFreeDLCommand(app))
 	root.AddCommand(newRekordboxCommand(app))

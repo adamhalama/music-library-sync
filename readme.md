@@ -23,7 +23,7 @@ The legacy script remains available during migration: `bin/update-downloads`.
 
 Runtime tools:
 - SoundCloud sync requires external `scdl` + `yt-dlp`
-- Spotify still relies on external `deemix` or `spotdl` plus credentials
+- Spotify relies on external `deemix` plus credentials. Existing `spotdl` sources are supported but deprecated.
 - Rekordbox sync uses a private Python environment managed by `udl rekordbox deps`; Homebrew supplies `python@3.12`
 
 Dependency policy:
@@ -102,6 +102,7 @@ Commands:
   doctor
   sync
   validate
+  migrate
   init
   promote-freedl
   playlist
@@ -312,7 +313,7 @@ sources:
       kind: "deemix"
       extra_args: []
 
-  # Optional legacy Spotify source using spotdl:
+  # Deprecated Spotify source using spotdl:
   # - id: "spotify-groove-legacy"
   #   type: "spotify"
   #   enabled: false
@@ -328,7 +329,7 @@ Notes:
 - Spotify sources must explicitly set `adapter.kind` (`deemix` or `spotdl`); there is no silent default for Spotify.
 - SoundCloud sources support `adapter.kind: scdl` (default stream-rip flow) and `adapter.kind: scdl-freedl` (separate free-download-link flow).
 - `rekordbox_import.new_only` defaults to `true` for Spotify and SoundCloud `scdl` sources. To allow full reordering, set `new_only: false` under `rekordbox_import` on the source. `udl validate` rejects this value when the source has `sync.append_only: true`.
-- Recommended Spotify path is `adapter.kind: deemix`; `spotdl` remains available as fallback/legacy.
+- Use `adapter.kind: deemix` for Spotify. The deprecated `spotdl` adapter remains available for existing configurations.
 - Spotify+`deemix` supports the same preflight planning controls as SoundCloud (`break_on_existing`, `ask_on_existing`, `--scan-gaps`, `--no-preflight`) and tracks known Spotify IDs in the source state file.
 - Interactive `--plan` supports SoundCloud+`scdl` and Spotify+`deemix`. Spotify plans default to the latest remote window; use `--plan-window first` to inspect playlist order from the beginning.
 - Spotify's `latest` plan window sorts by Spotify `added_at` before applying `--plan-limit`. When no added times are available, it uses the playlist tail in reverse order as the deterministic fallback.
@@ -449,6 +450,32 @@ make smoke-all SMOKE_MAIN_ARGS="--scdl-url https://soundcloud.com/<user>/<track>
 - Homebrew formula template: `packaging/homebrew/udl.rb`
 
 ## Migration Notes
+
+### Move Spotify sources from spotDL to deemix
+
+Install `ffprobe` (included with FFmpeg) and specify the config file that owns
+the source. Without `--config`, the command uses the user config. Repeat
+`--source` to migrate several Spotify playlists in one operation.
+
+```shell
+udl --config ~/.config/udl/config.yaml migrate spotdl-to-deemix --source spotify-legacy
+udl --config ~/.config/udl/config.yaml migrate spotdl-to-deemix --source spotify-legacy --apply
+```
+
+The first command reads the complete playlist, the spotDL state, and audio
+tags. Review the counts and the new and unmatched lists before applying.
+Matching prefers Spotify IDs, then ISRCs, then normalized artist and title
+with durations within three seconds. The command reports duplicate local
+copies linked to a matched recording and leaves all audio files in place.
+
+Apply makes timestamped backups of the config and existing legacy state files.
+It seeds a new deemix state with paths to the matched local files, switches
+the selected sources to deemix, and removes `--headless` and `--print-errors`
+from their adapter arguments. It then prints the deemix gap-scan plan using
+the saved state. The migration itself runs no downloads.
+A migrated source is ineligible for a second migration.
+
+### Move from the legacy script
 
 Dual-run transition is supported:
 1. Keep using `bin/update-downloads` while configuring `udl`.

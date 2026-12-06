@@ -104,6 +104,7 @@ Operational notes:
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}
+			warnDeprecatedSpotDL(app, cfg)
 			if err := config.Validate(cfg); err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}

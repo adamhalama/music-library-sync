@@ -22,6 +22,7 @@ func newDoctorCommand(app *AppContext) *cobra.Command {
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}
+			warnDeprecatedSpotDL(app, cfg)
 
 			if len(cfg.Sources) > 0 {
 				if err := config.Validate(cfg); err != nil {

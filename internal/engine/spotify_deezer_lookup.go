@@ -70,17 +70,36 @@ func (l *spotifyDeezerLookup) accessToken(ctx context.Context) (string, error) {
 }
 
 func (l *spotifyDeezerLookup) spotifyISRC(ctx context.Context, trackID string) (string, error) {
-	var decoded struct {
-		ExternalIDs struct {
-			ISRC string `json:"isrc"`
-		} `json:"external_ids"`
+	track, err := l.spotifyTrack(ctx, trackID)
+	if err != nil {
+		return "", err
 	}
+	isrc := strings.ToUpper(strings.TrimSpace(track.ExternalIDs.ISRC))
+	if isrc == "" {
+		return "", fmt.Errorf("spotify track %s has no ISRC", trackID)
+	}
+	return isrc, nil
+}
+
+type spotifyWebTrack struct {
+	Name       string `json:"name"`
+	DurationMS int64  `json:"duration_ms"`
+	Artists    []struct {
+		Name string `json:"name"`
+	} `json:"artists"`
+	ExternalIDs struct {
+		ISRC string `json:"isrc"`
+	} `json:"external_ids"`
+}
+
+func (l *spotifyDeezerLookup) spotifyTrack(ctx context.Context, trackID string) (spotifyWebTrack, error) {
+	var decoded spotifyWebTrack
 	trackURL := "https://api.spotify.com/v1/tracks/" + url.PathEscape(trackID)
 	// Client-credentials tokens expire after about an hour; refresh once on 401.
 	for attempt := 0; ; attempt++ {
 		token, err := l.accessToken(ctx)
 		if err != nil {
-			return "", err
+			return decoded, err
 		}
 		err = l.getJSON(ctx, trackURL, map[string]string{"Authorization": "Bearer " + token}, &decoded)
 		var statusErr httpStatusError
@@ -89,15 +108,11 @@ func (l *spotifyDeezerLookup) spotifyISRC(ctx context.Context, trackID string) (
 			continue
 		}
 		if err != nil {
-			return "", fmt.Errorf("spotify track lookup: %w", err)
+			return decoded, fmt.Errorf("spotify track lookup: %w", err)
 		}
 		break
 	}
-	isrc := strings.ToUpper(strings.TrimSpace(decoded.ExternalIDs.ISRC))
-	if isrc == "" {
-		return "", fmt.Errorf("spotify track %s has no ISRC", trackID)
-	}
-	return isrc, nil
+	return decoded, nil
 }
 
 func (l *spotifyDeezerLookup) deezerTrackByISRC(ctx context.Context, isrc string) (string, bool, error) {

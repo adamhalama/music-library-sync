@@ -34,17 +34,17 @@ type spotifyStateBackfillEntry struct {
 }
 
 func parseSpotifySyncState(path string) (spotifySyncState, error) {
+	payload, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return spotifySyncState{}, err
+	}
+	return decodeSpotifySyncState(payload)
+}
+
+func decodeSpotifySyncState(payload []byte) (spotifySyncState, error) {
 	state := spotifySyncState{
 		KnownIDs: map[string]struct{}{},
 		Entries:  map[string]spotifyStateEntry{},
-	}
-
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return state, nil
-		}
-		return state, err
 	}
 
 	if bytes.HasPrefix(bytes.TrimSpace(payload), []byte("{")) {
@@ -134,10 +134,13 @@ type spotDLSyncStateFile struct {
 }
 
 type spotDLSyncSong struct {
-	SongID  string          `json:"song_id"`
-	Name    string          `json:"name"`
-	Artist  string          `json:"artist"`
-	Artists json.RawMessage `json:"artists"`
+	SongID   string          `json:"song_id"`
+	URL      string          `json:"url"`
+	ISRC     string          `json:"isrc"`
+	Duration float64         `json:"duration"`
+	Name     string          `json:"name"`
+	Artist   string          `json:"artist"`
+	Artists  json.RawMessage `json:"artists"`
 }
 
 func parseSpotDLJSONState(payload []byte, state *spotifySyncState) (int64, bool, error) {
