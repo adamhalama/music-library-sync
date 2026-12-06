@@ -96,13 +96,14 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 			return err
 		}
 		status := response.Response.ScanStatus
-		if status != nil && status.Error != "" {
-			return fmt.Errorf("Navidrome getScanStatus reported a scan error")
-		}
 		if status == nil || status.Scanning == nil {
 			return fmt.Errorf("Navidrome getScanStatus response is missing the scanning state")
 		}
 		if !*status.Scanning {
+			// A running scan can still report the previous scan's error.
+			if status.Error != "" {
+				return fmt.Errorf("Navidrome getScanStatus reported a scan error")
+			}
 			return nil
 		}
 		if err := pause(ctx, s.poll); err != nil {
