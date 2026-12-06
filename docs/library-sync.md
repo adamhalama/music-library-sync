@@ -61,7 +61,7 @@ environment:
 
 ## Cutover
 
-Run in order. In the examples, `server` is the Linux SSH alias, `apt` is assumed for package installation on Linux, and the Syncthing service runs as the library account. Fill in the device IDs and actual state and Rekordbox directories. On the Mac, take each resolved root-relative path from the `Append-only folders` line in `udl library status` (`append_only_folders` in JSON). Pass the same path to both devices, repeating `--append-only` for each entry with both scripts. The scripts reject symlink aliases. If a source uses the entire library root, give it a dedicated subfolder before configuring Syncthing. If there are no append-only folders, omit those arguments.
+Run in order. In the examples, `server` is the Linux SSH alias, `apt` is assumed for package installation on Linux, and the Syncthing service runs as the library account. Fill in the device IDs and actual state and Rekordbox directories. On the Mac, take each resolved root-relative path from the `Append-only folders` line in `udl library status` (`append_only_folders` in JSON). Pass the same path to both devices, repeating `--append-only` for each entry with both scripts. The scripts reject symlink aliases and folders that do not exist yet, so create an empty append-only folder (`mkdir`, with the exact spelling, on both machines) before configuring Syncthing. If a source uses the entire library root, give it a dedicated subfolder before configuring Syncthing. If there are no append-only folders, omit those arguments.
 
 ### 1. Retire the one-way writer
 
