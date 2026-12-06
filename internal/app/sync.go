@@ -15,6 +15,7 @@ type SyncRequest struct {
 	DryRun             bool
 	TimeoutOverride    time.Duration
 	Plan               bool
+	FreeDLCapture      bool
 	PlanLimit          int
 	PlanWindow         engine.PlanWindow
 	PlanWindowBySource map[string]engine.PlanWindow
@@ -42,6 +43,7 @@ func (u SyncUseCase) Run(ctx context.Context, cfg config.Config, req SyncRequest
 		DryRun:             req.DryRun,
 		TimeoutOverride:    req.TimeoutOverride,
 		Plan:               req.Plan,
+		FreeDLCapture:      req.FreeDLCapture,
 		PlanLimit:          req.PlanLimit,
 		PlanWindow:         req.PlanWindow,
 		PlanWindowBySource: req.PlanWindowBySource,

@@ -46,6 +46,7 @@ type tuiSyncModel struct {
 	runCancel             context.CancelFunc
 	done                  bool
 	result                engine.SyncResult
+	longTrackList         tuiLongTrackList
 	runErr                error
 	validationErr         string
 	events                []string

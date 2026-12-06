@@ -44,6 +44,15 @@ if [ "$UDL_TEST_SC_FAIL" = 1 ]; then
  printf 'partial' > "$dir/vanished.m4a.part"
  exit 1
 fi
+if [ "$UDL_TEST_SC_LONG_ONLY" = 1 ]; then
+ case "$yargs" in *--playlist-items*) exit 92;; esac
+ case "$yargs" in *'duration<=?1200'*) ;; *) exit 93;; esac
+ [ "$state" = "$UDL_TEST_SC_STATE" ] || exit 94
+ rm -f "$dir/vanished.m4a" || exit 95
+ sed '/^soundcloud 101 /d' "$state" > "$state.tmp" && mv "$state.tmp" "$state" || exit 96
+ echo '[download] Extended Mix does not pass filter (duration<=?1200), skipping ..'
+ exit 0
+fi
 # Model scdl 3.0.4: remove sync files not visited remotely, truncate the state,
 # and leave previously recorded yt-dlp archive IDs in place.
 if [ -f "$state" ]; then
@@ -231,6 +240,46 @@ func TestSyncSoundCloudDefaultStillRemovesVanishedTracks(t *testing.T) {
 	}
 	if !bytes.HasPrefix(policyRead(t, f.archive), f.archiveBefore) {
 		t.Fatal("archive entries changed")
+	}
+}
+
+func TestSyncSoundCloudLongTrackKeepsFullReconciliation(t *testing.T) {
+	f := newPolicyFixture(t, false, "")
+	ytDLP := filepath.Join(filepath.Dir(os.Getenv("UDL_SCDL_BIN")), "yt-dlp")
+	script := `#!/bin/sh
+if [ "$1" = --ignore-config ]; then
+ printf '301\t1201\tExtended Mix\n'
+else
+ printf '301\tExtended Mix\thttps://soundcloud.com/example/301\n303\tExisting\thttps://soundcloud.com/example/303\n'
+fi
+`
+	existing := filepath.Join(f.target, "Existing.m4a")
+	existingRow := "soundcloud 303 " + existing + "\n"
+	for path, content := range map[string]string{
+		ytDLP: script, existing: "original audio",
+		f.state:  string(f.stateBefore) + existingRow,
+		f.config: strings.Replace(string(policyRead(t, f.config)), "sync:\n", "sync:\n      break_on_existing: false\n", 1),
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("UDL_TEST_SC_LONG_ONLY", "1")
+	t.Setenv("UDL_TEST_SC_STATE", f.state)
+	for run := 1; run <= 2; run++ {
+		if output := runPolicySync(t); !strings.Contains(output, "Skipped 1 SoundCloud track(s) over 20 minutes") ||
+			!strings.Contains(output, "[sample] completed") {
+			t.Fatalf("run %d: expected reconciliation and a skip summary:\n%s", run, output)
+		}
+		for _, name := range []string{"vanished.m4a", "301.m4a"} {
+			if _, err := os.Stat(filepath.Join(f.target, name)); !os.IsNotExist(err) {
+				t.Fatalf("run %d: unexpected %s: %v", run, name, err)
+			}
+		}
+		if string(policyRead(t, existing)) != "original audio" || string(policyRead(t, f.state)) != existingRow ||
+			!bytes.Equal(policyRead(t, f.archive), f.archiveBefore) {
+			t.Fatalf("run %d: expected only the vanished file and its state entry to be removed", run)
+		}
 	}
 }
 

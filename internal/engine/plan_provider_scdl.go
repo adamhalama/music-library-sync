@@ -21,6 +21,7 @@ type scdlSourcePlan struct {
 	state         soundCloudSyncState
 	statePath     string
 	knownGapIDs   map[string]struct{}
+	newIDs        idSet
 	archivePath   string
 }
 
@@ -164,6 +165,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 		state:         stateStage.State,
 		statePath:     stateFilePath,
 		knownGapIDs:   copyStringSet(planStage.KnownGapID),
+		newIDs:        planStage.ArchiveGapID,
 		archivePath:   archiveStage.ArchivePath,
 	}, nil
 }
@@ -187,10 +189,6 @@ func (p *scdlSourcePlan) ApplySelection(manifest ExecutionManifest, opts PlanApp
 		selectedTrackIDs[entry.RemoteID] = struct{}{}
 	}
 
-	orderedSelectedPlaylistIDs := make([]int, 0, len(manifest.Execution))
-	for _, entry := range manifest.Execution {
-		orderedSelectedPlaylistIDs = append(orderedSelectedPlaylistIDs, entry.Index)
-	}
 	downloadOrder := NormalizeDownloadOrder(manifest.DownloadOrder)
 
 	plannedTracks := make([]soundCloudRemoteTrack, 0, len(selectedTrackIDs))
@@ -206,7 +204,24 @@ func (p *scdlSourcePlan) ApplySelection(manifest ExecutionManifest, opts PlanApp
 	}
 	plannedTracks = OrderSoundCloudTracks(p.sourceForExec, plannedTracks, downloadOrder)
 
+	ctx := opts.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	preflight := p.preflight
+	plannedTracks, preflight.SkippedLongTracks = filterLongSoundCloudTracks(ctx, plannedTracks, p.newIDs)
+	if ctx.Err() != nil {
+		return sourcePlanExecution{}, ErrInterrupted
+	}
+	for _, track := range preflight.SkippedLongTracks {
+		delete(selectedTrackIDs, track.ID)
+	}
+	orderedSelectedPlaylistIDs := make([]int, 0, len(manifest.Execution))
+	for _, entry := range manifest.Execution {
+		if _, selected := selectedTrackIDs[entry.RemoteID]; selected {
+			orderedSelectedPlaylistIDs = append(orderedSelectedPlaylistIDs, entry.Index)
+		}
+	}
 	preflight.PlannedDownloadCount = len(orderedSelectedPlaylistIDs)
 
 	sourceForExec := p.sourceForExec

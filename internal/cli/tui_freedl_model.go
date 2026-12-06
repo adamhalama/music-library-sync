@@ -69,7 +69,8 @@ type tuiFreeDLModel struct {
 	plan               *freedl.CapturePlan
 	promoPlan          *freedl.PromotionPlan
 	result             *freedl.PromotionResult
-	captureResult      *engine.SyncResult
+	captureResult      engine.SyncResult
+	longTrackList      tuiLongTrackList
 	err                error
 	cancel             context.CancelFunc
 	limitInput         string
@@ -208,12 +209,15 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 		return m.updatePlanEvent(typed)
 	case tuiFreeDLCaptureMsg:
 		m.cancel = nil
-		if typed.Err != nil {
-			m.err = typed.Err
+		m.captureResult = typed.Result
+		m.err = typed.Err
+		if m.err == nil && typed.Result.Failed > 0 {
+			m.err = fmt.Errorf("Free DL capture failed for %d source(s)", typed.Result.Failed)
+		}
+		if m.err != nil {
 			m.phase = tuiFreeDLPhaseFailed
 			return m, nil
 		}
-		m.captureResult = &typed.Result
 		m.phase = tuiFreeDLPhasePromote
 		return m, m.buildPromotionPlanCmd()
 	case tuiFreeDLPromotionPlanMsg:
@@ -238,6 +242,10 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 func (m tuiFreeDLModel) updateKey(msg tea.KeyMsg) (tuiFreeDLModel, tea.Cmd) {
 	if m.phase == tuiFreeDLPhaseConfig {
 		return m.updateConfigKey(msg)
+	}
+	if !m.limitEditing && m.phase != tuiFreeDLPhaseConfirm &&
+		m.longTrackList.handleKey(msg.String(), len(m.captureResult.SkippedLongTracks)) {
+		return m, nil
 	}
 	if m.limitEditing {
 		switch msg.String() {
@@ -512,6 +520,8 @@ func (m tuiFreeDLModel) startCapture() (tuiFreeDLModel, tea.Cmd) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.phase = tuiFreeDLPhaseCapturing
+	m.captureResult = engine.SyncResult{}
+	m.longTrackList = tuiLongTrackList{}
 	return m, func() tea.Msg {
 		result, err := runFreeDLCapture(ctx, m.app, m.mainConfig, *m.plan, selected)
 		return tuiFreeDLCaptureMsg{Result: result, Err: err}
@@ -549,7 +559,7 @@ func (m tuiFreeDLModel) View() string {
 }
 
 func (m tuiFreeDLModel) allowBack() bool {
-	return !m.limitEditing && m.phase != tuiFreeDLPhasePlanning && m.phase != tuiFreeDLPhaseCapturing && m.phase != tuiFreeDLPhaseApplying && m.phase != tuiFreeDLPhaseConfirm && m.phase != tuiFreeDLPhaseConfig
+	return !m.limitEditing && !m.longTrackList.open && m.phase != tuiFreeDLPhasePlanning && m.phase != tuiFreeDLPhaseCapturing && m.phase != tuiFreeDLPhaseApplying && m.phase != tuiFreeDLPhaseConfirm && m.phase != tuiFreeDLPhaseConfig
 }
 
 func (m tuiFreeDLModel) jobPlanLimit() int {
@@ -606,14 +616,17 @@ func runFreeDLCapture(ctx context.Context, app *AppContext, main config.Config, 
 	}
 	interaction := freeDLCaptureInteraction{selected: selected, order: freeDLDownloadOrder(plan.Job.DownloadOrder)}
 	result, err := useCase.Run(ctx, runCfg, workflows.SyncRequest{
-		SourceIDs:   []string{plan.Job.ID},
-		Plan:        true,
-		PlanLimit:   plan.Job.PlanLimit,
-		AllowPrompt: false,
-		TrackStatus: engine.TrackStatusNone,
+		SourceIDs:     []string{plan.Job.ID},
+		Plan:          true,
+		FreeDLCapture: true,
+		PlanLimit:     plan.Job.PlanLimit,
+		AllowPrompt:   false,
+		TrackStatus:   engine.TrackStatusNone,
 	}, interaction)
 	if err == nil {
-		_ = freedl.WriteJSON(filepath.Join(plan.LogDir, "capture-result.json"), result)
+		captureSummary := result
+		captureSummary.SkippedLongTracks = nil
+		_ = freedl.WriteJSON(filepath.Join(plan.LogDir, "capture-result.json"), captureSummary)
 	}
 	return result, err
 }

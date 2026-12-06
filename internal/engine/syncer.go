@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jaa/update-downloads/internal/auth"
@@ -86,6 +87,8 @@ type sourceFlowContext struct {
 	Progress              progress.Sink
 	Parser                adapterlog.Parser
 	TerminalTrackOutcomes int
+	SCDLItemIndex         int
+	DurationRejections    []progress.TrackEvent
 }
 
 type sourceRunOutcome struct {
@@ -96,6 +99,8 @@ type sourceRunOutcome struct {
 	DependencyFailures int
 	Interrupted        bool
 	Stop               bool
+	DurationFiltered   bool
+	SkippedLongTracks  []SoundCloudLongTrack
 }
 
 func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) (SyncResult, error) {
@@ -147,7 +152,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		}
 
 		if opts.Plan {
-			provider := s.planProviderForSource(source)
+			provider := s.planProviderForSource(source, opts)
 			if provider == nil {
 				result.Skipped++
 				_ = s.Emitter.Emit(output.Event{
@@ -277,6 +282,10 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		} else if source.Type == config.SourceTypeSoundCloud {
 			plan, planErr := s.prepareSoundCloudExecutionPlan(ctx, cfg, source, opts)
 			if planErr != nil {
+				if errors.Is(planErr, ErrInterrupted) || ctx.Err() != nil {
+					result.Interrupted = true
+					break
+				}
 				result.Failed++
 				result.Attempted++
 				if errors.Is(planErr, exec.ErrNotFound) {
@@ -303,6 +312,11 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 
 		if sourcePreflight != nil {
 			s.emitSourcePreflightSummary(source, sourcePreflight, downloadOrder)
+			for _, track := range sourcePreflight.SkippedLongTracks {
+				track.SourceID = source.ID
+				result.SkippedLongTracks = append(result.SkippedLongTracks, track)
+				s.emitSoundCloudLongTrack(track, false)
+			}
 		}
 
 		flowOutcome := s.runSource(
@@ -324,24 +338,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 		}
 	}
 
-	if result.Interrupted {
-		_ = s.Emitter.Emit(output.Event{
-			Timestamp: s.Now(),
-			Level:     output.LevelError,
-			Event:     output.EventSyncFinished,
-			Message:   "sync interrupted",
-			Details: map[string]any{
-				"total":     result.Total,
-				"attempted": result.Attempted,
-				"succeeded": result.Succeeded,
-				"failed":    result.Failed,
-				"skipped":   result.Skipped,
-			},
-		})
-		return result, ErrInterrupted
-	}
-
-	_ = s.Emitter.Emit(output.Event{
+	event := output.Event{
 		Timestamp: s.Now(),
 		Level:     output.LevelInfo,
 		Event:     output.EventSyncFinished,
@@ -353,13 +350,25 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 			"failed":    result.Failed,
 			"skipped":   result.Skipped,
 		},
-	})
+	}
+	if result.Interrupted {
+		event.Level = output.LevelError
+		event.Message = "sync interrupted"
+	}
+	if len(result.SkippedLongTracks) > 0 {
+		event.Message += "\n" + strings.Join(result.LongTrackSummaryLines(), "\n")
+		event.Details["skipped_long_tracks"] = result.SkippedLongTracks
+	}
+	_ = s.Emitter.Emit(event)
+	if result.Interrupted {
+		return result, ErrInterrupted
+	}
 
 	return result, nil
 }
 
-func (s *Syncer) planProviderForSource(source config.Source) PlanProvider {
-	if !SupportsPlan(source) {
+func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) PlanProvider {
+	if !SupportsPlan(source) && !(opts.FreeDLCapture && source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl-freedl") {
 		return nil
 	}
 	if s.PlanRegistry == nil {
@@ -395,7 +404,7 @@ func (s *Syncer) prepareSourcePlan(
 	if opts.SelectPlanRows == nil {
 		return sourcePlanExecution{}, fmt.Errorf("plan mode requires an interactive selector callback")
 	}
-	provider := s.planProviderForSource(source)
+	provider := s.planProviderForSource(source, opts)
 	if provider == nil {
 		return sourcePlanExecution{}, fmt.Errorf("no plan provider registered for adapter %q", source.Adapter.Kind)
 	}
@@ -424,7 +433,7 @@ func (s *Syncer) prepareSourcePlan(
 			opts.PlanWindowBySource[source.ID] = opts.PlanWindow
 			continue
 		}
-		return sourcePlan.ApplySelection(selection.Manifest, PlanApplyOptions{DryRun: opts.DryRun})
+		return sourcePlan.ApplySelection(selection.Manifest, PlanApplyOptions{DryRun: opts.DryRun, ctx: ctx})
 	}
 }
 
@@ -488,6 +497,7 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	result.Failed += outcome.Failed
 	result.Skipped += outcome.Skipped
 	result.DependencyFailures += outcome.DependencyFailures
+	result.SkippedLongTracks = append(result.SkippedLongTracks, outcome.SkippedLongTracks...)
 	if outcome.Interrupted {
 		result.Interrupted = true
 	}
@@ -497,14 +507,25 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 	if flow == nil || flow.Parser == nil {
 		return spec
 	}
-	spec.StdoutObservers = append(spec.StdoutObservers, func(line string) {
-		flow.Parser.OnStdoutLine(line)
-		s.flushFlowParser(flow, source)
-	})
-	spec.StderrObservers = append(spec.StderrObservers, func(line string) {
-		flow.Parser.OnStderrLine(line)
-		s.flushFlowParser(flow, source)
-	})
+	var mu sync.Mutex
+	observe := func(parse func(string)) func(string) {
+		return func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			parse(line)
+			s.flushFlowParser(flow, source)
+			if source.Adapter.Kind == "scdl" {
+				// Combined filters can reject a track for a condition other than duration.
+				if title, filter := soundCloudFilterRejection(line); filter == soundCloudDurationFilter {
+					flow.DurationRejections = append(flow.DurationRejections, progress.TrackEvent{
+						Kind: progress.TrackSkip, Index: flow.SCDLItemIndex, TrackName: title, Reason: "over 20:00",
+					})
+				}
+			}
+		}
+	}
+	spec.StdoutObservers = append(spec.StdoutObservers, observe(flow.Parser.OnStdoutLine))
+	spec.StderrObservers = append(spec.StderrObservers, observe(flow.Parser.OnStderrLine))
 	return spec
 }
 
@@ -521,6 +542,8 @@ func (s *Syncer) flushFlowParser(flow *sourceFlowContext, source config.Source) 
 			event.AdapterKind = source.Adapter.Kind
 		}
 		switch event.Kind {
+		case progress.TrackStarted:
+			flow.SCDLItemIndex = event.Index
 		case progress.TrackDone, progress.TrackSkip, progress.TrackFail:
 			flow.TerminalTrackOutcomes++
 		}
@@ -611,9 +634,9 @@ func (s *Syncer) runSource(
 		)
 	}
 	if source.Type == config.SourceTypeSoundCloud && source.Adapter.Kind == "scdl" {
-		return s.runSoundCloudSCDL(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, stateSwap, downloadOrder, opts)
+		return s.runSoundCloudSCDL(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedSoundCloudTracks, stateSwap, downloadOrder, opts)
 	}
-	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, stateSwap, downloadOrder, opts)
+	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, nil, stateSwap, downloadOrder, opts)
 }
 
 func (s *Syncer) runSoundCloudSCDL(
@@ -623,11 +646,12 @@ func (s *Syncer) runSoundCloudSCDL(
 	adapter Adapter,
 	sourceForExec config.Source,
 	sourcePreflight *SoundCloudPreflight,
+	plannedTracks []soundCloudRemoteTrack,
 	stateSwap soundCloudStateSwap,
 	downloadOrder DownloadOrder,
 	opts SyncOptions,
 ) sourceRunOutcome {
-	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, stateSwap, downloadOrder, opts)
+	return s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
 }
 
 func (s *Syncer) runGenericAdapter(
@@ -637,6 +661,7 @@ func (s *Syncer) runGenericAdapter(
 	adapter Adapter,
 	sourceForExec config.Source,
 	sourcePreflight *SoundCloudPreflight,
+	plannedTracks []soundCloudRemoteTrack,
 	stateSwap soundCloudStateSwap,
 	downloadOrder DownloadOrder,
 	opts SyncOptions,
@@ -665,7 +690,12 @@ func (s *Syncer) runGenericAdapter(
 	}
 	spec = s.applyFlowObservers(spec, &flow, source)
 
-	if sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && (!opts.DryRun || opts.Plan) {
+	// A full scdl sync still reconciles remote removals when yt-dlp filters
+	// out every new track.
+	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
+		source.Adapter.Kind == "scdl" && !opts.Plan && source.Sync.DownloadOrder == "" && len(sourceForExec.SelectedPlaylistIDs) == 0
+	if sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && !reconcileAfterSkips &&
+		(!opts.DryRun || opts.Plan || len(sourcePreflight.SkippedLongTracks) > 0) {
 		outcome.Attempted++
 		outcome.Succeeded++
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
@@ -770,6 +800,10 @@ func (s *Syncer) runGenericAdapter(
 
 	execResult := s.Runner.Run(ctx, spec)
 	s.flushFlowParser(&flow, source)
+	if len(flow.DurationRejections) > 0 {
+		outcome.DurationFiltered = true
+		outcome.SkippedLongTracks = s.reportSoundCloudDurationRejections(source, sourceForExec, plannedTracks, flow.DurationRejections)
+	}
 	if execResult.Interrupted {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
@@ -870,7 +904,12 @@ func (s *Syncer) runGenericAdapter(
 		}
 	}
 
-	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 && opts.Plan && flow.TerminalTrackOutcomes == 0 {
+	if !outcome.DurationFiltered && source.Adapter.Kind == "scdl" && execResult.ExitCode == 0 {
+		outcome.DurationFiltered = soundCloudDurationFilterMatched(execResult.StdoutTail) ||
+			soundCloudDurationFilterMatched(execResult.StderrTail)
+	}
+	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
+		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{

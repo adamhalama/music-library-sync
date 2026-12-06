@@ -452,3 +452,39 @@ func writeFakeSCDLVersion(path string, includeYTDLP bool, version string) error 
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+func TestBuildExecSpecAddsSoundCloudDurationGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		extraArgs  []string
+		appendOnly bool
+		want       []string
+	}{
+		{name: "default", want: []string{"--match-filter 'duration<=?1200'"}},
+		{name: "append only", appendOnly: true, want: []string{"--match-filter 'duration<=?1200'", "--ignore-config"}},
+		{name: "custom filters", extraArgs: []string{
+			"--yt-dlp-args", `--match-filter 'like_count>?100' --match-filters="!is_live"`,
+		}, want: []string{`--match-filter 'like_count>?100'' & duration<=?1200'`, `--match-filters="!is_live"' & duration<=?1200'`}},
+		{name: "scdl no playlist", extraArgs: []string{"--no-playlist"}, want: []string{"--match-filter '!playlist_uploader & duration<=?1200'"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, defaults := setupSCDLTest(t)
+			source.Adapter.ExtraArgs = tc.extraArgs
+			source.Sync.AppendOnly = tc.appendOnly
+			source.AppendOnlyStaging = tc.appendOnly
+			spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ytdlpArgs, found := extractYTDLPArgs(spec.Args)
+			if !found {
+				t.Fatalf("no yt-dlp arguments in %v", spec.Args)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(ytdlpArgs, want) {
+					t.Fatalf("yt-dlp args %q missing %q", ytdlpArgs, want)
+				}
+			}
+		})
+	}
+}
