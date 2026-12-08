@@ -209,7 +209,7 @@ func (p *scdlSourcePlan) ApplySelection(manifest ExecutionManifest, opts PlanApp
 		ctx = context.Background()
 	}
 	preflight := p.preflight
-	plannedTracks, preflight.SkippedLongTracks = filterLongSoundCloudTracks(ctx, plannedTracks, p.newIDs)
+	plannedTracks, preflight.SkippedLongTracks, preflight.unresolvedDurationIDs = filterLongSoundCloudTracks(ctx, plannedTracks, p.newIDs)
 	if ctx.Err() != nil {
 		return sourcePlanExecution{}, ErrInterrupted
 	}

@@ -480,10 +480,6 @@ func TestBuildExecSpecAddsSoundCloudDurationGuard(t *testing.T) {
 			if !found {
 				t.Fatalf("no yt-dlp arguments in %v", spec.Args)
 			}
-			if !strings.HasPrefix(ytdlpArgs, "--no-simulate --no-quiet ") ||
-				!strings.Contains(ytdlpArgs, "--print 'pre_process:") {
-				t.Fatalf("expected pre-filter metadata without changing download mode: %q", ytdlpArgs)
-			}
 			for _, want := range tc.want {
 				if !strings.Contains(ytdlpArgs, want) {
 					t.Fatalf("yt-dlp args %q missing %q", ytdlpArgs, want)

@@ -90,14 +90,15 @@ const (
 )
 
 type SoundCloudPreflight struct {
-	RemoteTotal          int
-	KnownCount           int
-	ArchiveGapCount      int
-	KnownGapCount        int
-	FirstExistingIndex   int
-	PlannedDownloadCount int
-	Mode                 SoundCloudMode
-	SkippedLongTracks    []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
+	RemoteTotal           int
+	KnownCount            int
+	ArchiveGapCount       int
+	KnownGapCount         int
+	FirstExistingIndex    int
+	PlannedDownloadCount  int
+	Mode                  SoundCloudMode
+	SkippedLongTracks     []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
+	unresolvedDurationIDs idSet
 }
 
 type TrackStatusMode string

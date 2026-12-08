@@ -87,9 +87,7 @@ type sourceFlowContext struct {
 	Progress              progress.Sink
 	Parser                adapterlog.Parser
 	TerminalTrackOutcomes int
-	SCDLItemIndex         int
-	DurationRejections    []soundCloudDurationRejection
-	SCDLMetadata          map[soundCloudItem]soundCloudFilterMetadata
+	DurationFiltered      bool
 }
 
 type sourceRunOutcome struct {
@@ -515,18 +513,8 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 			defer mu.Unlock()
 			parse(line)
 			s.flushFlowParser(flow, source)
-			if source.Adapter.Kind == "scdl" {
-				if item, metadata, ok := parseSoundCloudFilterMetadata(line); ok {
-					if flow.SCDLMetadata == nil {
-						flow.SCDLMetadata = make(map[soundCloudItem]soundCloudFilterMetadata)
-					}
-					flow.SCDLMetadata[item] = metadata
-				}
-				if title, filter := soundCloudFilterRejection(line); strings.Contains(filter, soundCloudDurationFilter) {
-					flow.DurationRejections = append(flow.DurationRejections, soundCloudDurationRejection{
-						Item: soundCloudItem{Index: flow.SCDLItemIndex, Title: title}, Filter: filter,
-					})
-				}
+			if !flow.DurationFiltered && source.Adapter.Kind == "scdl" {
+				flow.DurationFiltered = soundCloudDurationFilterMatched(line)
 			}
 		}
 	}
@@ -548,8 +536,6 @@ func (s *Syncer) flushFlowParser(flow *sourceFlowContext, source config.Source) 
 			event.AdapterKind = source.Adapter.Kind
 		}
 		switch event.Kind {
-		case progress.TrackStarted:
-			flow.SCDLItemIndex = event.Index
 		case progress.TrackDone, progress.TrackSkip, progress.TrackFail:
 			flow.TerminalTrackOutcomes++
 		}
@@ -806,10 +792,6 @@ func (s *Syncer) runGenericAdapter(
 
 	execResult := s.Runner.Run(ctx, spec)
 	s.flushFlowParser(&flow, source)
-	if len(flow.DurationRejections) > 0 {
-		outcome.DurationFiltered = true
-		outcome.SkippedLongTracks = s.reportSoundCloudDurationRejections(source, sourceForExec, plannedTracks, flow.DurationRejections, flow.SCDLMetadata)
-	}
 	if execResult.Interrupted {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
@@ -910,9 +892,13 @@ func (s *Syncer) runGenericAdapter(
 		}
 	}
 
-	if !outcome.DurationFiltered && source.Adapter.Kind == "scdl" && execResult.ExitCode == 0 {
-		outcome.DurationFiltered = soundCloudDurationFilterMatched(execResult.StdoutTail) ||
-			soundCloudDurationFilterMatched(execResult.StderrTail)
+	gracefulBreak := isGracefulBreakOnExistingStop(sourceForExec, sourcePreflight, execResult)
+	if source.Adapter.Kind == "scdl" && !execResult.TimedOut && (execResult.ExitCode == 0 || gracefulBreak) {
+		if sourcePreflight != nil {
+			outcome.SkippedLongTracks = s.retrySoundCloudDurations(ctx, sourceForExec, cfg.Defaults, spec.Dir, plannedTracks, sourcePreflight.unresolvedDurationIDs)
+		}
+		outcome.DurationFiltered = len(outcome.SkippedLongTracks) > 0 || flow.DurationFiltered ||
+			soundCloudDurationFilterMatched(execResult.StdoutTail) || soundCloudDurationFilterMatched(execResult.StderrTail)
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
 		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
@@ -1001,7 +987,7 @@ func (s *Syncer) runGenericAdapter(
 	}
 
 	if execResult.ExitCode != 0 {
-		if isGracefulBreakOnExistingStop(sourceForExec, sourcePreflight, execResult) {
+		if gracefulBreak {
 			if err := commitTempStateFiles(stateSwap); err != nil {
 				outcome.Failed++
 				_ = s.Emitter.Emit(output.Event{

@@ -180,7 +180,8 @@ esac
 		t.Fatalf("selected indices %v, want %v", adapter.source.SelectedPlaylistIDs, want)
 	}
 	calls, err := os.ReadFile(callsPath)
-	if err != nil || len(strings.Fields(string(calls))) != 4 || strings.Contains(string(calls), "-gap") {
+	if err != nil || len(strings.Fields(string(calls))) != 6 || strings.Count(string(calls), "unknown\n") != 2 ||
+		strings.Count(string(calls), "error\n") != 2 || strings.Contains(string(calls), "-gap") {
 		t.Fatalf("unexpected lookup calls: %q, %v", calls, err)
 	}
 }
@@ -252,7 +253,7 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 			cfg.Sources[0].Sync.AppendOnly = tc.appendOnly
 			track := soundCloudRemoteTrack{ID: "101", Title: "NA", URL: "https://soundcloud.com/artist/long-track"}
 			stubLongTrackListing(t, []soundCloudRemoteTrack{track})
-			called := make(chan struct{}, 1)
+			called := make(chan struct{}, 2)
 			stubTrackDuration(t, func(context.Context, soundCloudRemoteTrack) (float64, string) {
 				called <- struct{}{}
 				return 0, ""
@@ -271,30 +272,15 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 					return PlanSelectionResult{Manifest: manifest}, err
 				},
 			})
-			var want []SoundCloudLongTrack
-			if !tc.noPreflight {
-				want = []SoundCloudLongTrack{{SourceID: cfg.Sources[0].ID, ID: track.ID, Title: "Long Track", URL: track.URL}}
-			}
-			if err != nil || result.Succeeded != 1 || result.Failed != 0 || !reflect.DeepEqual(result.SkippedLongTracks, want) {
+			if err != nil || result.Succeeded != 1 || result.Failed != 0 || len(result.SkippedLongTracks) != 0 {
 				t.Fatalf("result %+v, error %v", result, err)
 			}
-			if len(want) > 0 && !hasLongTrackEvent(emitter.events, want[0]) {
-				t.Fatal("missing long-track event")
+			wantCalls := 2
+			if tc.noPreflight {
+				wantCalls = 0
 			}
-			var skips int
-			for _, event := range emitter.events {
-				if event.Event == output.EventTrackSkip {
-					skips++
-					if event.Details["reason"] != "over 20:00" || (len(want) > 0 && event.Details["track_id"] != track.ID) {
-						t.Fatalf("wrong track skip: %+v", event)
-					}
-				}
-			}
-			if skips != 1 {
-				t.Fatalf("emitted %d track skips, want 1", skips)
-			}
-			if tc.noPreflight && len(called) != 0 {
-				t.Fatal("duration lookup ran without preflight")
+			if len(called) != wantCalls {
+				t.Fatalf("duration lookup calls %d, want %d", len(called), wantCalls)
 			}
 			if tc.appendOnly {
 				source := cfg.Sources[0]
@@ -316,6 +302,123 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 	}
 }
 
+func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		extraArgs  []string
+		flatTitle  string
+		duration   float64
+		writeTo    string
+		breakRun   bool
+		appendOnly bool
+	}{
+		{name: "no playlist", extraArgs: []string{"--no-playlist"}, flatTitle: "Flat title", duration: 2400},
+		{name: "custom filter", extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count > 100'"}, flatTitle: "Flat title", duration: 2400},
+		{name: "unknown flat title", flatTitle: "NA", duration: 2400},
+		{name: "append only duplicate ID", flatTitle: "Flat title", duration: 2400, appendOnly: true},
+		{name: "retry at limit", duration: 1200},
+		{name: "retry failed"},
+		{name: "downloaded in state", duration: 2400, writeTo: "state"},
+		{name: "downloaded in archive on graceful break", duration: 2400, writeTo: "archive", breakRun: true},
+		{name: "downloaded in custom archive", extraArgs: []string{"--yt-dlp-args", "--download-archive 'custom archive.txt'"}, duration: 2400, writeTo: "custom archive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := longTrackTestConfig(t, "scdl")
+			source := &cfg.Sources[0]
+			source.Adapter.ExtraArgs = tc.extraArgs
+			source.Sync.AppendOnly = tc.appendOnly
+			track := soundCloudRemoteTrack{ID: "101", Title: tc.flatTitle, URL: "https://soundcloud.com/artist/track"}
+			stubLongTrackListing(t, []soundCloudRemoteTrack{track, track})
+			archivePath, err := resolveSoundCloudArchivePath(*source, cfg.Defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.writeTo == "custom archive" {
+				archivePath = filepath.Join(source.TargetDir, "custom archive.txt")
+			}
+			statePath := filepath.Join(cfg.Defaults.StateDir, source.StateFile)
+			wantFiles := map[string]string{statePath: "placeholder state\r\n", archivePath: "placeholder archive\r\n"}
+			for path, content := range wantFiles {
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			calls := 0
+			ran := false
+			stubTrackDuration(t, func(_ context.Context, candidate soundCloudRemoteTrack) (float64, string) {
+				calls++
+				if candidate != track {
+					t.Errorf("looked up %+v, want %+v", candidate, track)
+				}
+				if !ran {
+					return 0, ""
+				}
+				return tc.duration, "Lookup title"
+			})
+			runner := soundCloudDurationTestRunner(func() ExecResult {
+				ran = true
+				switch tc.writeTo {
+				case "state":
+					wantFiles[statePath] += "soundcloud 101 track.m4a\n"
+				case "archive", "custom archive":
+					wantFiles[archivePath] += "soundcloud 101\n"
+				}
+				if tc.writeTo != "" {
+					for path, content := range wantFiles {
+						if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if tc.breakRun {
+					return ExecResult{ExitCode: 1, StderrTail: "ExistingVideoReached"}
+				}
+				return ExecResult{ExitCode: 0}
+			})
+			emitter := &captureEventEmitter{}
+			syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, emitter)
+			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+			if err != nil || result.Succeeded != 1 || result.Failed != 0 || !ran {
+				t.Fatalf("result %+v, error %v, downloader ran %t", result, err, ran)
+			}
+
+			wantCalls := 2
+			if tc.writeTo != "" {
+				wantCalls = 1
+			}
+			if calls != wantCalls {
+				t.Fatalf("duration lookup calls %d, want %d", calls, wantCalls)
+			}
+			var want []SoundCloudLongTrack
+			if tc.duration > SoundCloudMaxTrackSeconds && tc.writeTo == "" {
+				title := tc.flatTitle
+				if title == "NA" {
+					title = "Lookup title"
+				}
+				want = []SoundCloudLongTrack{{SourceID: source.ID, ID: track.ID, Title: title, URL: track.URL, Duration: tc.duration}}
+				if !hasLongTrackEvent(emitter.events, want[0]) {
+					t.Fatal("missing long-track event")
+				}
+			}
+			if !reflect.DeepEqual(result.SkippedLongTracks, want) {
+				t.Fatalf("skipped tracks %+v, want %+v", result.SkippedLongTracks, want)
+			}
+			for path, content := range wantFiles {
+				if got, err := os.ReadFile(path); err != nil || string(got) != content {
+					t.Fatalf("unexpected %s: %q, %v", path, got, err)
+				}
+			}
+		})
+	}
+}
+
+type soundCloudDurationTestRunner func() ExecResult
+
+func (r soundCloudDurationTestRunner) Run(context.Context, ExecSpec) ExecResult {
+	return r()
+}
+
 func hasLongTrackEvent(events []output.Event, want SoundCloudLongTrack) bool {
 	for _, event := range events {
 		if track, ok := event.Details["track"].(SoundCloudLongTrack); event.Event == output.EventSoundCloudLongTrack && ok && track == want {
@@ -323,98 +426,6 @@ func hasLongTrackEvent(events []output.Event, want SoundCloudLongTrack) bool {
 		}
 	}
 	return false
-}
-
-func TestSoundCloudDurationRejectionsAfterFailedLookup(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		filter      string
-		extraArgs   []string
-		flatTitle   string
-		metadata    string
-		wantSeconds float64
-	}{
-		{
-			name: "no-playlist", filter: "!playlist_uploader & duration<=?1200",
-			extraArgs: []string{"--no-playlist"}, flatTitle: "Long Track",
-			metadata: "1500", wantSeconds: 1500,
-		},
-		{
-			name: "custom filter rejects duration", filter: "like_count>?100 & duration<=?1200",
-			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
-			metadata: "1500", wantSeconds: 1500,
-		},
-		{
-			name: "custom filter rejects short track", filter: "like_count>?100 & duration<=?1200",
-			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
-			metadata: "1200",
-		},
-		{
-			name: "custom filter rejects track with unknown duration", filter: "like_count>?100 & duration<=?1200",
-			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
-		},
-		{
-			name: "private playlist position", filter: "duration<=?1200", flatTitle: "NA",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := longTrackTestConfig(t, "scdl")
-			cfg.Sources[0].Adapter.ExtraArgs = tc.extraArgs
-			if tc.flatTitle == "NA" {
-				cfg.Sources[0].URL = "https://soundcloud.com/artist/sets/private"
-			}
-			source := cfg.Sources[0]
-			track := soundCloudRemoteTrack{ID: "101", Title: tc.flatTitle, URL: "https://soundcloud.com/artist/long-track"}
-			stubLongTrackListing(t, []soundCloudRemoteTrack{{ID: "100", Title: "Existing"}, track})
-			stubTrackDuration(t, func(context.Context, soundCloudRemoteTrack) (float64, string) { return 0, "" })
-			archivePath, err := resolveSoundCloudArchivePath(source, cfg.Defaults)
-			if err != nil {
-				t.Fatal(err)
-			}
-			originals := map[string]string{
-				filepath.Join(cfg.Defaults.StateDir, source.StateFile): "soundcloud 100 Existing.m4a\n",
-				archivePath: "soundcloud 100\n",
-				filepath.Join(source.TargetDir, "Existing.m4a"): "existing audio",
-			}
-			for path, content := range originals {
-				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			runner := observerLineRunner{stderrLines: []string{
-				"[download] Downloading item 2 of 2",
-				"[download] Long Track does not pass filter (" + tc.filter + "), skipping ..",
-			}}
-			if tc.metadata != "" {
-				runner.stdoutLines = []string{soundCloudFilterMetadataPrefix + "2\t101\t" + tc.metadata + "\t\"Long Track\""}
-			}
-			emitter := &captureEventEmitter{}
-			syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, emitter)
-			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{ScanGaps: true})
-			if err != nil || result.Succeeded != 1 || result.Failed != 0 {
-				t.Fatalf("result %+v, error %v", result, err)
-			}
-			want := SoundCloudLongTrack{SourceID: source.ID, ID: track.ID, Title: "Long Track", URL: track.URL, Duration: tc.wantSeconds}
-			if tc.wantSeconds > 0 || tc.flatTitle == "NA" {
-				if !reflect.DeepEqual(result.SkippedLongTracks, []SoundCloudLongTrack{want}) ||
-					!hasLongTrackEvent(emitter.events, want) || !strings.Contains(strings.Join(result.LongTrackSummaryLines(), "\n"), want.String()) {
-					t.Fatalf("missing long-track report: %+v", result.SkippedLongTracks)
-				}
-			} else if len(result.LongTrackSummaryLines()) != 0 || hasLongTrackEvent(emitter.events, want) {
-				t.Fatalf("reported a long-track skip: %+v", result.SkippedLongTracks)
-			}
-			for path, content := range originals {
-				got, err := os.ReadFile(path)
-				if err != nil || string(got) != content {
-					t.Fatalf("changed %s: %q, %v", path, got, err)
-				}
-			}
-			files, err := os.ReadDir(source.TargetDir)
-			if err != nil || len(files) != 1 {
-				t.Fatalf("unexpected target contents: %v, %v", files, err)
-			}
-		})
-	}
 }
 
 type captureSoundCloudExecSource struct {

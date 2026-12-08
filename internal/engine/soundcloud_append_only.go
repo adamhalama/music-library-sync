@@ -126,7 +126,12 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	noBreak := false
 	staged.Sync.BreakOnExisting = &noBreak
 	appended := 0
+	seen := idSet{}
 	for i, track := range tracks {
+		if _, duplicate := seen[track.ID]; duplicate {
+			continue
+		}
+		seen[track.ID] = struct{}{}
 		if strings.TrimSpace(track.URL) == "" || track.URL == "NA" {
 			return fail(fmt.Errorf("track %s has no resolved URL; refusing an unsafe playlist download", track.ID))
 		}
