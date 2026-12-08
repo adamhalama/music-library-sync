@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"io"
 	"time"
 
@@ -42,6 +43,7 @@ type SyncOptions struct {
 	DryRun              bool
 	TimeoutOverride     time.Duration
 	Plan                bool
+	FreeDLCapture       bool
 	PlanLimit           int
 	PlanWindow          PlanWindow
 	PlanWindowBySource  map[string]PlanWindow
@@ -66,6 +68,7 @@ type PlanSelectionResult struct {
 
 type PlanApplyOptions struct {
 	DryRun bool
+	ctx    context.Context
 }
 
 type SyncResult struct {
@@ -76,6 +79,7 @@ type SyncResult struct {
 	Skipped            int
 	DependencyFailures int
 	Interrupted        bool
+	SkippedLongTracks  []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
 }
 
 type SoundCloudMode string
@@ -86,13 +90,15 @@ const (
 )
 
 type SoundCloudPreflight struct {
-	RemoteTotal          int
-	KnownCount           int
-	ArchiveGapCount      int
-	KnownGapCount        int
-	FirstExistingIndex   int
-	PlannedDownloadCount int
-	Mode                 SoundCloudMode
+	RemoteTotal           int
+	KnownCount            int
+	ArchiveGapCount       int
+	KnownGapCount         int
+	FirstExistingIndex    int
+	PlannedDownloadCount  int
+	Mode                  SoundCloudMode
+	SkippedLongTracks     []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
+	unresolvedDurationIDs idSet
 }
 
 type TrackStatusMode string

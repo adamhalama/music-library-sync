@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -339,25 +340,24 @@ func extractYTDLPArgs(args []string) (string, bool) {
 	return "", false
 }
 
+var soundCloudYTDLPArgument = regexp.MustCompile(`(?:[^\s'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+`)
+
 func extractDownloadArchiveArg(raw string) (string, bool) {
-	tokens := strings.Fields(strings.TrimSpace(raw))
+	tokens := soundCloudYTDLPArgument.FindAllString(raw, -1)
+	path := ""
 	for i := 0; i < len(tokens); i++ {
-		token := tokens[i]
-		if token == "--download-archive" {
-			if i+1 >= len(tokens) {
-				return "", false
+		switch option, value, _ := strings.Cut(tokens[i], "="); option {
+		case "--no-download-archive":
+			path = ""
+		case "--download-archive":
+			if tokens[i] == option && i+1 < len(tokens) {
+				i++
+				value = tokens[i]
 			}
-			return strings.TrimSpace(tokens[i+1]), true
-		}
-		if strings.HasPrefix(token, "--download-archive=") {
-			value := strings.TrimSpace(strings.TrimPrefix(token, "--download-archive="))
-			if value != "" {
-				return value, true
-			}
-			return "", false
+			path = strings.Trim(value, `"'`)
 		}
 	}
-	return "", false
+	return path, path != ""
 }
 
 func buildSoundCloudPreflight(

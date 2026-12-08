@@ -203,6 +203,15 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 		})
 
 		metadata, metadataErr := fetchSoundCloudFreeDownloadMetadataFn(ctx, track)
+		if metadata.DurationMS > SoundCloudMaxTrackSeconds*1000 {
+			skip := SoundCloudLongTrack{
+				SourceID: source.ID, ID: track.ID, Title: soundCloudTrackDisplayTitle(track, metadata.Title),
+				URL: sanitizeSoundCloudFreeDownloadURL(metadata.SoundCloudURL), Duration: float64(metadata.DurationMS) / 1000,
+			}
+			outcome.SkippedLongTracks = append(outcome.SkippedLongTracks, skip)
+			s.emitSoundCloudLongTrack(skip, false)
+			continue
+		}
 		if errors.Is(metadataErr, errSoundCloudNoFreeDownloadLink) {
 			skippedNoLink++
 			_ = s.Emitter.Emit(output.Event{
@@ -465,7 +474,11 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 		return outcome, errors.New(failureMessage)
 	}
 
-	if err := commitTempStateFiles(stateSwap); err != nil {
+	finalizeState := commitTempStateFiles
+	if len(outcome.SkippedLongTracks) == len(plannedTracks) {
+		finalizeState = cleanupTempStateFiles
+	}
+	if err := finalizeState(stateSwap); err != nil {
 		_ = s.Emitter.Emit(output.Event{
 			Timestamp: s.Now(),
 			Level:     output.LevelError,

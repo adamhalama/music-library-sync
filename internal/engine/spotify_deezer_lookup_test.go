@@ -13,6 +13,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// SoundCloud sync tests inject duration metadata when they need it.
+	lookupSoundCloudTrackDurationFn = func(context.Context, soundCloudRemoteTrack) (float64, string) { return 0, "" }
 	// Keep engine tests offline: the default lookup calls the Spotify and Deezer APIs.
 	lookupDeezerTrackForSpotifyFn = func(context.Context, *spotifyDeezerLookup, string) (string, bool, error) {
 		return "", false, errors.New("deezer lookup disabled in tests")

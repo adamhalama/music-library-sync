@@ -266,7 +266,7 @@ func (m tuiRootModel) canReturnToMenuOnEsc() bool {
 	case tuiScreenCredentials:
 		return m.credentialsModel.allowBack()
 	case tuiScreenInteractiveSync, tuiScreenSync:
-		return !m.syncModel.running &&
+		return !m.syncModel.running && !m.syncModel.longTrackList.open &&
 			!m.syncModel.hasActivePlanPrompt() &&
 			!m.syncModel.hasActiveInteractionPrompt() &&
 			!m.syncModel.hasActivePlanLimitInput() &&

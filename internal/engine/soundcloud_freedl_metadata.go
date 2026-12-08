@@ -32,6 +32,7 @@ type soundCloudHydrationItem struct {
 type soundCloudHydratedSound struct {
 	ID           int64  `json:"id"`
 	Title        string `json:"title"`
+	DurationMS   int64  `json:"duration"`
 	Genre        string `json:"genre"`
 	ArtworkURL   string `json:"artwork_url"`
 	PurchaseURL  string `json:"purchase_url"`
@@ -45,6 +46,7 @@ type soundCloudHydratedSound struct {
 type soundCloudFreeDownloadMetadata struct {
 	ID            string
 	Title         string
+	DurationMS    int64
 	Artist        string
 	Genre         string
 	SoundCloudURL string
@@ -85,6 +87,7 @@ func fetchSoundCloudFreeDownloadMetadata(ctx context.Context, track soundCloudRe
 
 	document := string(body)
 	if hydrated, hydrationErr := parseSoundCloudHydratedSound(document); hydrationErr == nil {
+		metadata.DurationMS = hydrated.DurationMS
 		if hydrated.ID != 0 && metadata.ID == "" {
 			metadata.ID = strconv.FormatInt(hydrated.ID, 10)
 		}

@@ -26,6 +26,8 @@ const (
 	EventTrackFail       EventName = "track_fail"
 )
 
+const EventSoundCloudLongTrack EventName = "soundcloud_long_track"
+
 func IsTrackEventName(name EventName) bool {
 	switch name {
 	case EventTrackStarted, EventTrackProgress, EventTrackDone, EventTrackSkip, EventTrackFail:

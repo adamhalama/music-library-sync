@@ -29,6 +29,7 @@ type soundCloudFreeDownloadOutcome struct {
 	Succeeded         bool
 	DependencyFailure bool
 	Interrupted       bool
+	SkippedLongTracks []SoundCloudLongTrack
 }
 
 func (s *Syncer) runSoundCloudFreeDL(
@@ -54,6 +55,7 @@ func (s *Syncer) runSoundCloudFreeDL(
 		downloadOrder,
 		opts,
 	)
+	outcome.SkippedLongTracks = flowResult.SkippedLongTracks
 	if flowResult.Attempted {
 		outcome.Attempted++
 	}
@@ -176,7 +178,6 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 	preflight := planStage.Preflight
 	knownGapIDs := planStage.KnownGapID
 	plannedIDs := planStage.PlannedID
-	plan.PlannedTracks = OrderSoundCloudTracks(source, orderPlannedSoundCloudTracks(tracks, plannedIDs), plan.DownloadOrder)
 	if askOnExisting &&
 		mode == SoundCloudModeBreak &&
 		preflight.FirstExistingIndex > 0 &&
@@ -200,9 +201,18 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			preflight = planStage.Preflight
 			knownGapIDs = planStage.KnownGapID
 			plannedIDs = planStage.PlannedID
-			plan.PlannedTracks = OrderSoundCloudTracks(source, orderPlannedSoundCloudTracks(tracks, plannedIDs), plan.DownloadOrder)
 		}
 	}
+
+	plan.PlannedTracks = OrderSoundCloudTracks(source, orderPlannedSoundCloudTracks(tracks, plannedIDs), plan.DownloadOrder)
+	plan.PlannedTracks, preflight.SkippedLongTracks, preflight.unresolvedDurationIDs = filterLongSoundCloudTracks(ctx, plan.PlannedTracks, planStage.ArchiveGapID)
+	if ctx.Err() != nil {
+		return plan, ErrInterrupted
+	}
+	for _, track := range preflight.SkippedLongTracks {
+		delete(plannedIDs, track.ID)
+	}
+	preflight.PlannedDownloadCount = len(plannedIDs)
 
 	plan.Preflight = &preflight
 	breakOnExisting = mode == SoundCloudModeBreak
@@ -221,7 +231,7 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			plan.Source.SelectedPlaylistIDs = append(plan.Source.SelectedPlaylistIDs, indexByID[track.ID])
 		}
 	}
-	if opts.DryRun {
+	if opts.DryRun || (orderedSelection && preflight.PlannedDownloadCount == 0 && len(preflight.SkippedLongTracks) > 0) {
 		return plan, nil
 	}
 
@@ -335,7 +345,8 @@ func isGracefulBreakOnExistingStop(
 	if preflight != nil &&
 		preflight.Mode == SoundCloudModeBreak &&
 		preflight.FirstExistingIndex > 0 &&
-		preflight.PlannedDownloadCount == 0 {
+		preflight.PlannedDownloadCount == 0 &&
+		len(preflight.SkippedLongTracks) == 0 {
 		return true
 	}
 

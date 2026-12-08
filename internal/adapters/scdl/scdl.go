@@ -147,6 +147,7 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
 	}
 	ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
+	ytdlpArgs = ensureSoundCloudDurationFilter(ytdlpArgs, containsArg(extraArgs, "--no-playlist"))
 	ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
 	if source.Sync.AppendOnly {
 		ytdlpArgs += " --ignore-config --no-overwrites --no-post-overwrites"
