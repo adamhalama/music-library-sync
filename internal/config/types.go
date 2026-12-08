@@ -83,21 +83,21 @@ const (
 )
 
 // RekordboxAnalysisConfig holds settings for `udl rekordbox analyse` and the
-// analysis after imports. Zero values mean the defaults.
+// analysis after imports. A nil bound means the default.
 type RekordboxAnalysisConfig struct {
-	BPMMin float64 `yaml:"bpm_min,omitempty"`
-	BPMMax float64 `yaml:"bpm_max,omitempty"`
+	BPMMin *float64 `yaml:"bpm_min,omitempty"`
+	BPMMax *float64 `yaml:"bpm_max,omitempty"`
 }
 
 // AnalysisBPMRange returns the configured BPM range, filling in defaults.
 func (c Config) AnalysisBPMRange() (float64, float64) {
 	min, max := DefaultAnalysisBPMMin, DefaultAnalysisBPMMax
 	if c.Rekordbox != nil {
-		if c.Rekordbox.Analysis.BPMMin != 0 {
-			min = c.Rekordbox.Analysis.BPMMin
+		if v := c.Rekordbox.Analysis.BPMMin; v != nil {
+			min = *v
 		}
-		if c.Rekordbox.Analysis.BPMMax != 0 {
-			max = c.Rekordbox.Analysis.BPMMax
+		if v := c.Rekordbox.Analysis.BPMMax; v != nil {
+			max = *v
 		}
 	}
 	return min, max

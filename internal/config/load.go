@@ -224,12 +224,8 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 			PythonPath: strings.TrimSpace(fc.Rekordbox.PythonPath),
 			BackupDir:  strings.TrimSpace(fc.Rekordbox.BackupDir),
 		}
-		if v := fc.Rekordbox.Analysis.BPMMin; v != nil {
-			rb.Analysis.BPMMin = *v
-		}
-		if v := fc.Rekordbox.Analysis.BPMMax; v != nil {
-			rb.Analysis.BPMMax = *v
-		}
+		rb.Analysis.BPMMin = fc.Rekordbox.Analysis.BPMMin
+		rb.Analysis.BPMMax = fc.Rekordbox.Analysis.BPMMax
 		if len(fc.Rekordbox.PlaylistSync.Jobs) > 0 {
 			rb.PlaylistSync.Jobs = make([]RekordboxPlaylistSyncJob, 0, len(fc.Rekordbox.PlaylistSync.Jobs))
 			for _, fj := range fc.Rekordbox.PlaylistSync.Jobs {

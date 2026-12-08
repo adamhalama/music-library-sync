@@ -8,7 +8,7 @@ import (
 )
 
 func TestRekordboxSyncDefaultsKeepAnalysisRange(t *testing.T) {
-	base := config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: 70, BPMMax: 180}}}
+	base := config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: bpmPtr(70), BPMMax: bpmPtr(180)}}}
 	var rb syncconfig.Config
 	rb.Defaults.DBDir = "/tmp/rb"
 	merged := configWithRekordboxSyncDefaults(base, rb)
@@ -22,3 +22,5 @@ func TestRekordboxSyncDefaultsKeepAnalysisRange(t *testing.T) {
 		t.Fatalf("default range %g-%g", min, max)
 	}
 }
+
+func bpmPtr(v float64) *float64 { return &v }

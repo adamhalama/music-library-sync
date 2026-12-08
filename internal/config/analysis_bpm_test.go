@@ -25,7 +25,7 @@ func TestAnalysisBPMRangeDefaults(t *testing.T) {
 			t.Fatalf("%s: got %g-%g, want 108-215", name, min, max)
 		}
 	}
-	min, max := Config{Rekordbox: &RekordboxConfig{Analysis: RekordboxAnalysisConfig{BPMMax: 180}}}.AnalysisBPMRange()
+	min, max := Config{Rekordbox: &RekordboxConfig{Analysis: RekordboxAnalysisConfig{BPMMax: bpmPtr(180)}}}.AnalysisBPMRange()
 	if min != 108 || max != 180 {
 		t.Fatalf("partial override: got %g-%g", min, max)
 	}
@@ -81,6 +81,8 @@ func TestValidateAnalysisBPMRange(t *testing.T) {
 		{"    bpm_max: 301\n", false},
 		{"    bpm_min: -5\n", false},
 		{"    bpm_min: .nan\n", false},
+		{"    bpm_min: 0\n", false},
+		{"    bpm_max: 0\n", false},
 	} {
 		cfg, err := ParseSingleFile("config.yaml", []byte(analysisBase+"rekordbox:\n  analysis:\n"+tc.block))
 		if err != nil {
@@ -93,3 +95,5 @@ func TestValidateAnalysisBPMRange(t *testing.T) {
 		}
 	}
 }
+
+func bpmPtr(v float64) *float64 { return &v }

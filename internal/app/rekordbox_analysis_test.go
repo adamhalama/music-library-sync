@@ -254,7 +254,7 @@ func TestAnalysisPassesConfiguredBPMRange(t *testing.T) {
 		min, max float64
 	}{
 		{"default", config.Config{}, 108, 215},
-		{"configured", config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: 70, BPMMax: 180}}}, 70, 180},
+		{"configured", config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: bpmPtr(70), BPMMax: bpmPtr(180)}}}, 70, 180},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}}}, response: bridge.AnalysisApplyResponse{Rows: []bridge.AnalysisAppliedRow{{ID: "1"}}}}
@@ -282,7 +282,7 @@ func TestAnalysisPassesConfiguredBPMRange(t *testing.T) {
 func TestAnalysisRejectsInvalidBPMRangeBeforeWriting(t *testing.T) {
 	b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}}}}
 	u, r := analysisReq(t, b)
-	r.Config = config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: 200, BPMMax: 150}}}
+	r.Config = config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: bpmPtr(200), BPMMax: bpmPtr(150)}}}
 	backups := 0
 	u.CreateBackup = func(context.Context, string, string, time.Time) (string, error) { backups++; return "", nil }
 	if _, err := u.Plan(context.Background(), r); err == nil || !strings.Contains(err.Error(), "BPM range") {
@@ -306,3 +306,5 @@ func TestAnalyserArgsCarryBPMRange(t *testing.T) {
 		t.Fatalf("args %q", args)
 	}
 }
+
+func bpmPtr(v float64) *float64 { return &v }

@@ -183,7 +183,7 @@ rekordbox:
     bpm_max: 215
 ```
 
-Both values must lie in 40–300 and `bpm_min` must be below `bpm_max`; `udl validate` and the analysis commands reject anything else.
+Both values must lie in 40–300 and `bpm_min` must be below `bpm_max`; `udl validate` and the analysis commands reject anything else. udl passes the range as `--bpm-min`/`--bpm-max`, so rebuild the helper (`make analyser`) after updating udl; an older helper rejects those flags.
 
 Existing valid analysis is skipped unless `--reanalyse` is supplied. `--dry-run` plans without writing; `--force` skips interactive confirmation. Key notation is detected from `djmdKey.ScaleName`; override it with `--key-notation classic|alphanumeric`. A real run refuses active Rekordbox/RBxport processes, writes a full backup first, then publishes `ANLZ0000.DAT/.EXT/.2EX` and updates metadata. `--allow-running-on-copy` bypasses the process check only for an independent copy outside both the default and configured live libraries; shared database files, analysis folders, and WAL/SHM sidecars are refused.
 

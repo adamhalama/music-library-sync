@@ -108,7 +108,7 @@ fn report(args: &Args, analysis: &rbl_analysis::Analysis, duration: f64) -> Valu
         "bpm_min": args.bpm_min, "bpm_max": args.bpm_max, "placement": args.placement})
 }
 
-fn run(args: Args) -> Result<Value, Box<dyn Error>> {
+fn analysis_options(args: &Args) -> rbl_analysis::AnalysisOptions {
     let preset = if args.mode == "rbxport" {
         rbl_analysis::AnalysisPreset::Rbxport
     } else {
@@ -123,6 +123,11 @@ fn run(args: Args) -> Result<Value, Box<dyn Error>> {
     } else {
         rbl_analysis::tempo::Placement::Attack
     };
+    options
+}
+
+fn run(args: Args) -> Result<Value, Box<dyn Error>> {
+    let options = analysis_options(&args);
     let mut stream = rbl_audio::MonoStream::open(&args.audio)?;
     let rate = stream.sample_rate();
     let cap = 1800 * rate as usize;
@@ -322,13 +327,13 @@ mod tests {
                 *s = (1.0 - i as f32 / 400.0) * if i % 20 < 10 { 1.0 } else { -1.0 };
             }
         }
-        let bpm = |min, max| {
-            let mut options = rbl_analysis::AnalysisPreset::Rekordbox.options();
-            options.tempo.min_bpm = min;
-            options.tempo.max_bpm = max;
+        let bpm = |extra: &[&str]| {
+            let mut argv = vec!["--mode", "rekordbox"];
+            argv.extend_from_slice(extra);
+            let options = analysis_options(&parse(args(&argv)).unwrap());
             rbl_analysis::analyse_with(&samples, rate as u32, options).tempo.bpm
         };
-        assert!((bpm(108.0, 215.0) - 200.0).abs() < 1.0);
-        assert!(bpm(70.0, 180.0) < 180.5);
+        assert!((bpm(&["--bpm-min", "108", "--bpm-max", "215"]) - 200.0).abs() < 1.0);
+        assert!(bpm(&[]) < 180.5);
     }
 }
