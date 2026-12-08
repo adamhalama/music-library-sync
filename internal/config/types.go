@@ -1,5 +1,10 @@
 package config
 
+import (
+	"fmt"
+	"math"
+)
+
 type SourceType string
 
 const (
@@ -65,7 +70,45 @@ type RekordboxConfig struct {
 	PythonBin    string                      `yaml:"python_bin,omitempty"`
 	PythonPath   string                      `yaml:"python_path,omitempty"`
 	BackupDir    string                      `yaml:"backup_dir,omitempty"`
+	Analysis     RekordboxAnalysisConfig     `yaml:"analysis,omitempty"`
 	PlaylistSync RekordboxPlaylistSyncConfig `yaml:"playlist_sync,omitempty"`
+}
+
+// Default BPM range for udl's analysis; matches Rekordbox's 108–215 setting.
+const (
+	DefaultAnalysisBPMMin = 108.0
+	DefaultAnalysisBPMMax = 215.0
+	AnalysisBPMLimitMin   = 40.0
+	AnalysisBPMLimitMax   = 300.0
+)
+
+// RekordboxAnalysisConfig holds settings for `udl rekordbox analyse` and the
+// analysis after imports. Zero values mean the defaults.
+type RekordboxAnalysisConfig struct {
+	BPMMin float64 `yaml:"bpm_min,omitempty"`
+	BPMMax float64 `yaml:"bpm_max,omitempty"`
+}
+
+// AnalysisBPMRange returns the configured BPM range, filling in defaults.
+func (c Config) AnalysisBPMRange() (float64, float64) {
+	min, max := DefaultAnalysisBPMMin, DefaultAnalysisBPMMax
+	if c.Rekordbox != nil {
+		if c.Rekordbox.Analysis.BPMMin != 0 {
+			min = c.Rekordbox.Analysis.BPMMin
+		}
+		if c.Rekordbox.Analysis.BPMMax != 0 {
+			max = c.Rekordbox.Analysis.BPMMax
+		}
+	}
+	return min, max
+}
+
+// ValidateAnalysisBPMRange checks a resolved BPM range.
+func ValidateAnalysisBPMRange(min, max float64) error {
+	if math.IsNaN(min) || math.IsNaN(max) || min < AnalysisBPMLimitMin || max > AnalysisBPMLimitMax || min >= max {
+		return fmt.Errorf("rekordbox.analysis BPM range %g–%g is invalid; need %g <= bpm_min < bpm_max <= %g", min, max, AnalysisBPMLimitMin, AnalysisBPMLimitMax)
+	}
+	return nil
 }
 
 type RekordboxPlaylistSyncConfig struct {

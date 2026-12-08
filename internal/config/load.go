@@ -64,7 +64,13 @@ type fileRekordboxConfig struct {
 	PythonBin    string                        `yaml:"python_bin"`
 	PythonPath   string                        `yaml:"python_path"`
 	BackupDir    string                        `yaml:"backup_dir"`
+	Analysis     fileRekordboxAnalysisConf     `yaml:"analysis"`
 	PlaylistSync fileRekordboxPlaylistSyncConf `yaml:"playlist_sync"`
+}
+
+type fileRekordboxAnalysisConf struct {
+	BPMMin *float64 `yaml:"bpm_min"`
+	BPMMax *float64 `yaml:"bpm_max"`
 }
 
 type fileRekordboxPlaylistSyncConf struct {
@@ -217,6 +223,12 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 			PythonBin:  strings.TrimSpace(fc.Rekordbox.PythonBin),
 			PythonPath: strings.TrimSpace(fc.Rekordbox.PythonPath),
 			BackupDir:  strings.TrimSpace(fc.Rekordbox.BackupDir),
+		}
+		if v := fc.Rekordbox.Analysis.BPMMin; v != nil {
+			rb.Analysis.BPMMin = *v
+		}
+		if v := fc.Rekordbox.Analysis.BPMMax; v != nil {
+			rb.Analysis.BPMMax = *v
 		}
 		if len(fc.Rekordbox.PlaylistSync.Jobs) > 0 {
 			rb.PlaylistSync.Jobs = make([]RekordboxPlaylistSyncJob, 0, len(fc.Rekordbox.PlaylistSync.Jobs))

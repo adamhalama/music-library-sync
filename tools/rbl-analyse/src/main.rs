@@ -12,7 +12,16 @@ struct Args {
     out: PathBuf,
     existing: Option<PathBuf>,
     notation: String,
+    bpm_min: f64,
+    bpm_max: f64,
+    placement: String,
 }
+
+// RBxport's default Analysis Settings range; udl passes its configured range.
+const DEFAULT_BPM_MIN: f64 = 70.0;
+const DEFAULT_BPM_MAX: f64 = 180.0;
+const BPM_LIMIT_MIN: f64 = 40.0;
+const BPM_LIMIT_MAX: f64 = 300.0;
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Box<dyn Error>> {
     let mut audio = None;
@@ -20,6 +29,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Box<dyn Error>>
     let mut out = None;
     let mut existing = None;
     let mut notation = "classic".to_owned();
+    let mut bpm_min = DEFAULT_BPM_MIN;
+    let mut bpm_max = DEFAULT_BPM_MAX;
+    let mut placement = "attack".to_owned();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let value = args
@@ -31,6 +43,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Box<dyn Error>>
             "--out" => out = Some(PathBuf::from(value)),
             "--existing" => existing = Some(PathBuf::from(value)),
             "--key-notation" => notation = value,
+            "--bpm-min" => bpm_min = parse_bpm(&flag, &value)?,
+            "--bpm-max" => bpm_max = parse_bpm(&flag, &value)?,
+            "--placement" => placement = value,
             _ => return Err(format!("unknown argument {flag}").into()),
         }
     }
@@ -41,13 +56,38 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Box<dyn Error>>
     if !matches!(notation.as_str(), "classic" | "alphanumeric") {
         return Err("--key-notation must be classic or alphanumeric".into());
     }
+    if !(BPM_LIMIT_MIN..=BPM_LIMIT_MAX).contains(&bpm_min)
+        || !(BPM_LIMIT_MIN..=BPM_LIMIT_MAX).contains(&bpm_max)
+        || bpm_min >= bpm_max
+    {
+        return Err(format!(
+            "BPM range must satisfy {BPM_LIMIT_MIN} <= --bpm-min < --bpm-max <= {BPM_LIMIT_MAX}"
+        )
+        .into());
+    }
+    if !matches!(placement.as_str(), "attack" | "envelope") {
+        return Err("--placement must be attack or envelope".into());
+    }
     Ok(Args {
         audio: audio.ok_or("--audio is required")?,
         mode,
         out: out.ok_or("--out is required")?,
         existing,
         notation,
+        bpm_min,
+        bpm_max,
+        placement,
     })
+}
+
+fn parse_bpm(flag: &str, value: &str) -> Result<f64, Box<dyn Error>> {
+    let bpm: f64 = value
+        .parse()
+        .map_err(|_| format!("{flag} must be a number"))?;
+    if !bpm.is_finite() {
+        return Err(format!("{flag} must be a finite number").into());
+    }
+    Ok(bpm)
 }
 
 fn report(args: &Args, analysis: &rbl_analysis::Analysis, duration: f64) -> Value {
@@ -64,7 +104,8 @@ fn report(args: &Args, analysis: &rbl_analysis::Analysis, duration: f64) -> Valu
         "first_beat_ms": analysis.tempo.beats.first().map(|b| b.time_ms),
         "tempo_segment_count": analysis.tempo.segments.len(), "duration_seconds": duration,
         "files": ["ANLZ0000.DAT", "ANLZ0000.EXT", "ANLZ0000.2EX"],
-        "mode": args.mode, "analyser_version": REV})
+        "mode": args.mode, "analyser_version": REV,
+        "bpm_min": args.bpm_min, "bpm_max": args.bpm_max, "placement": args.placement})
 }
 
 fn run(args: Args) -> Result<Value, Box<dyn Error>> {
@@ -74,10 +115,14 @@ fn run(args: Args) -> Result<Value, Box<dyn Error>> {
         rbl_analysis::AnalysisPreset::Rekordbox
     };
     let mut options = preset.options();
-    // RBxport's AnalysisSettings defaults apply these to both presets.
-    options.tempo.min_bpm = 70.0;
-    options.tempo.max_bpm = 180.0;
-    options.tempo.placement = rbl_analysis::tempo::Placement::Attack;
+    // RBxport's Analysis Settings apply these to both presets.
+    options.tempo.min_bpm = args.bpm_min;
+    options.tempo.max_bpm = args.bpm_max;
+    options.tempo.placement = if args.placement == "envelope" {
+        rbl_analysis::tempo::Placement::Envelope
+    } else {
+        rbl_analysis::tempo::Placement::Attack
+    };
     let mut stream = rbl_audio::MonoStream::open(&args.audio)?;
     let rate = stream.sample_rate();
     let cap = 1800 * rate as usize;
@@ -202,7 +247,16 @@ mod tests {
     }
     #[test]
     fn arguments() {
-        assert_eq!(parse(args(&[])).unwrap().notation, "classic");
+        let defaults = parse(args(&[])).unwrap();
+        assert_eq!(defaults.notation, "classic");
+        assert_eq!((defaults.bpm_min, defaults.bpm_max), (70.0, 180.0));
+        assert_eq!(defaults.placement, "attack");
+        let ranged = parse(args(&["--bpm-min", "108", "--bpm-max", "215"])).unwrap();
+        assert_eq!((ranged.bpm_min, ranged.bpm_max), (108.0, 215.0));
+        assert_eq!(
+            parse(args(&["--placement", "envelope"])).unwrap().placement,
+            "envelope"
+        );
         assert_eq!(
             parse(args(&["--key-notation", "alphanumeric"]))
                 .unwrap()
@@ -214,6 +268,13 @@ mod tests {
             &["--key-notation", "wrong"],
             &["--unknown", "x"],
             &["--audio"],
+            &["--bpm-min", "fast"],
+            &["--bpm-min", "NaN"],
+            &["--bpm-min", "180", "--bpm-max", "180"],
+            &["--bpm-min", "200", "--bpm-max", "150"],
+            &["--bpm-min", "39"],
+            &["--bpm-max", "301"],
+            &["--placement", "middle"],
         ] {
             assert!(parse(args(extra)).is_err());
         }
@@ -239,10 +300,35 @@ mod tests {
             "files",
             "mode",
             "analyser_version",
+            "bpm_min",
+            "bpm_max",
+            "placement",
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
         assert_eq!(value["files"].as_array().unwrap().len(), 3);
         assert_eq!(value["analyser_version"], REV);
+        assert_eq!(value["bpm_min"], 70.0);
+        assert_eq!(value["bpm_max"], 180.0);
+    }
+    #[test]
+    fn bpm_range_reaches_the_tempo_options() {
+        // A 200 BPM click track: the default 70-180 range halves it, 108-215 keeps it.
+        let rate = 44100;
+        let mut samples = vec![0.0f32; rate * 30];
+        let period = rate * 60 / 200;
+        for start in (0..samples.len()).step_by(period) {
+            for (i, s) in samples[start..].iter_mut().take(400).enumerate() {
+                *s = (1.0 - i as f32 / 400.0) * if i % 20 < 10 { 1.0 } else { -1.0 };
+            }
+        }
+        let bpm = |min, max| {
+            let mut options = rbl_analysis::AnalysisPreset::Rekordbox.options();
+            options.tempo.min_bpm = min;
+            options.tempo.max_bpm = max;
+            rbl_analysis::analyse_with(&samples, rate as u32, options).tempo.bpm
+        };
+        assert!((bpm(108.0, 215.0) - 200.0).abs() < 1.0);
+        assert!(bpm(70.0, 180.0) < 180.5);
     }
 }

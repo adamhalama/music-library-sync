@@ -174,6 +174,17 @@ Global flags:
 
 Build the separate `udl-rbl-analyse` helper with `make analyser`, then pass `--analyser tools/rbl-analyse/target/release/udl-rbl-analyse` (or put it on `PATH`). Select tracks with repeatable `--content-id <id>` or `--path-prefix <dir>`, `--playlist <name-or-id>`, or `--all`. The default `--mode rbxport` follows tempo changes; `--mode rekordbox` uses one constant tempo. Both use RBxport's analyser. `import-source --analyse [--analysis-mode rbxport|rekordbox]` also analyses newly imported tracks.
 
+The BPM range comes from the config, default 108–215 BPM (Rekordbox's own setting; RBxport defaults to 70–180, which halves fast tracks):
+
+```yaml
+rekordbox:
+  analysis:
+    bpm_min: 108
+    bpm_max: 215
+```
+
+Both values must lie in 40–300 and `bpm_min` must be below `bpm_max`; `udl validate` and the analysis commands reject anything else.
+
 Existing valid analysis is skipped unless `--reanalyse` is supplied. `--dry-run` plans without writing; `--force` skips interactive confirmation. Key notation is detected from `djmdKey.ScaleName`; override it with `--key-notation classic|alphanumeric`. A real run refuses active Rekordbox/RBxport processes, writes a full backup first, then publishes `ANLZ0000.DAT/.EXT/.2EX` and updates metadata. `--allow-running-on-copy` bypasses the process check only for an independent copy outside both the default and configured live libraries; shared database files, analysis folders, and WAL/SHM sidecars are refused.
 
 ### Rekordbox change reports
