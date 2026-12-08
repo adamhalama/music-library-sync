@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os/exec"
@@ -160,6 +161,26 @@ func (s *Syncer) emitSoundCloudLongTrack(track SoundCloudLongTrack, duringDownlo
 
 var soundCloudDurationFilter = fmt.Sprintf("duration<=?%d", SoundCloudMaxTrackSeconds)
 
+const soundCloudFilterMetadataPrefix = "[info] udl SoundCloud track "
+
+const SoundCloudFilterMetadataTemplate = "pre_process:" + soundCloudFilterMetadataPrefix +
+	"%(playlist_autonumber|0)s\t%(id)s\t%(duration|0)s\t%(title)j"
+
+type soundCloudItem struct {
+	Index int
+	Title string
+}
+
+type soundCloudFilterMetadata struct {
+	ID       string
+	Duration float64
+}
+
+type soundCloudDurationRejection struct {
+	Item   soundCloudItem
+	Filter string
+}
+
 func soundCloudFilterRejection(line string) (title, filter string) {
 	title, detail, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "[download] "), " does not pass filter (")
 	if !ok {
@@ -182,26 +203,44 @@ func soundCloudDurationFilterMatched(output string) bool {
 	return false
 }
 
-func (s *Syncer) reportSoundCloudDurationRejections(source, sourceForExec config.Source, tracks []soundCloudRemoteTrack, rejections []progress.TrackEvent) []SoundCloudLongTrack {
+func parseSoundCloudFilterMetadata(line string) (soundCloudItem, soundCloudFilterMetadata, bool) {
+	payload, ok := strings.CutPrefix(strings.TrimSpace(line), soundCloudFilterMetadataPrefix)
+	if !ok {
+		return soundCloudItem{}, soundCloudFilterMetadata{}, false
+	}
+	parts := strings.SplitN(payload, "\t", 4)
+	if len(parts) != 4 {
+		return soundCloudItem{}, soundCloudFilterMetadata{}, false
+	}
+	index, _ := strconv.Atoi(parts[0])
+	duration, _ := strconv.ParseFloat(parts[2], 64)
+	var title string
+	if err := json.Unmarshal([]byte(parts[3]), &title); err != nil {
+		return soundCloudItem{}, soundCloudFilterMetadata{}, false
+	}
+	return soundCloudItem{Index: index, Title: title}, soundCloudFilterMetadata{ID: parts[1], Duration: duration}, true
+}
+
+func (s *Syncer) reportSoundCloudDurationRejections(source, sourceForExec config.Source, tracks []soundCloudRemoteTrack, rejections []soundCloudDurationRejection, metadata map[soundCloudItem]soundCloudFilterMetadata) []SoundCloudLongTrack {
 	var skipped []SoundCloudLongTrack
 	seen := idSet{}
 	for _, rejection := range rejections {
-		var track soundCloudRemoteTrack
-		if source.Sync.AppendOnly || (len(sourceForExec.SelectedPlaylistIDs) != 0 && len(tracks) == 1) {
-			track = tracks[0]
-		} else if len(sourceForExec.SelectedPlaylistIDs) != 0 && rejection.Index > 0 && rejection.Index <= len(tracks) {
-			track = tracks[rejection.Index-1]
-		} else {
-			for _, candidate := range tracks {
-				if strings.TrimSpace(candidate.Title) == rejection.TrackName {
-					track = candidate
-					break
-				}
+		item := rejection.Item
+		meta, found := metadata[item]
+		if found {
+			if !(meta.Duration > SoundCloudMaxTrackSeconds) || math.IsInf(meta.Duration, 0) {
+				continue
 			}
+		} else if rejection.Filter != soundCloudDurationFilter {
+			// A combined filter can reject a short track or one with no duration.
+			continue
 		}
-		rejection.TrackID = track.ID
-		s.emitTrackEvent(source, rejection)
-		if track.URL == "" || track.URL == "NA" || rejection.TrackName == "" {
+
+		track := soundCloudRejectedTrack(source, sourceForExec, tracks, item, meta.ID)
+		s.emitTrackEvent(source, progress.TrackEvent{
+			Kind: progress.TrackSkip, Index: item.Index, TrackName: item.Title, Reason: "over 20:00", TrackID: track.ID,
+		})
+		if track.URL == "" || track.URL == "NA" || item.Title == "" {
 			continue
 		}
 		if _, duplicate := seen[track.ID]; duplicate {
@@ -209,11 +248,35 @@ func (s *Syncer) reportSoundCloudDurationRejections(source, sourceForExec config
 		}
 		seen[track.ID] = struct{}{}
 		skip := SoundCloudLongTrack{
-			SourceID: source.ID, ID: track.ID, Title: rejection.TrackName,
-			URL: sanitizeSoundCloudFreeDownloadURL(track.URL),
+			SourceID: source.ID, ID: track.ID, Title: item.Title,
+			URL: sanitizeSoundCloudFreeDownloadURL(track.URL), Duration: meta.Duration,
 		}
 		skipped = append(skipped, skip)
 		s.emitSoundCloudLongTrack(skip, true)
 	}
 	return skipped
+}
+
+func soundCloudRejectedTrack(source, sourceForExec config.Source, tracks []soundCloudRemoteTrack, item soundCloudItem, id string) soundCloudRemoteTrack {
+	if id != "" {
+		for _, track := range tracks {
+			if track.ID == id {
+				return track
+			}
+		}
+		return soundCloudRemoteTrack{}
+	}
+	if len(tracks) == 1 && (source.Sync.AppendOnly || len(sourceForExec.SelectedPlaylistIDs) != 0) {
+		return tracks[0]
+	}
+	if len(sourceForExec.SelectedPlaylistIDs) != 0 && item.Index > 0 && item.Index <= len(tracks) {
+		return tracks[item.Index-1]
+	}
+	for _, track := range tracks {
+		title := strings.TrimSpace(track.Title)
+		if title == item.Title || (item.Index > 0 && track.playlistIndex == item.Index && (title == "" || title == "NA")) {
+			return track
+		}
+	}
+	return soundCloudRemoteTrack{}
 }

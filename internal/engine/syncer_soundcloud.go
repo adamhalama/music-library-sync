@@ -278,10 +278,11 @@ func orderPlannedSoundCloudTracks(tracks []soundCloudRemoteTrack, plannedIDs map
 		return []soundCloudRemoteTrack{}
 	}
 	ordered := make([]soundCloudRemoteTrack, 0, len(plannedIDs))
-	for _, track := range tracks {
+	for i, track := range tracks {
 		if _, ok := plannedIDs[track.ID]; !ok {
 			continue
 		}
+		track.playlistIndex = i + 1
 		ordered = append(ordered, track)
 	}
 	return ordered

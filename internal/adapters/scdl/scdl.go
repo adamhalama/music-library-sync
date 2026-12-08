@@ -149,6 +149,9 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
 	ytdlpArgs = ensureSoundCloudDurationFilter(ytdlpArgs, containsArg(extraArgs, "--no-playlist"))
 	ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
+	// Printing before the filter also sees tracks that are rejected. Preserve
+	// normal downloads and logging unless the source explicitly overrides them.
+	ytdlpArgs = "--no-simulate --no-quiet " + ytdlpArgs + " --print " + quoteYTDLPArg(engine.SoundCloudFilterMetadataTemplate)
 	if source.Sync.AppendOnly {
 		ytdlpArgs += " --ignore-config --no-overwrites --no-post-overwrites"
 	}

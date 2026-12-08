@@ -88,7 +88,8 @@ type sourceFlowContext struct {
 	Parser                adapterlog.Parser
 	TerminalTrackOutcomes int
 	SCDLItemIndex         int
-	DurationRejections    []progress.TrackEvent
+	DurationRejections    []soundCloudDurationRejection
+	SCDLMetadata          map[soundCloudItem]soundCloudFilterMetadata
 }
 
 type sourceRunOutcome struct {
@@ -515,10 +516,15 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 			parse(line)
 			s.flushFlowParser(flow, source)
 			if source.Adapter.Kind == "scdl" {
-				// Combined filters can reject a track for a condition other than duration.
-				if title, filter := soundCloudFilterRejection(line); filter == soundCloudDurationFilter {
-					flow.DurationRejections = append(flow.DurationRejections, progress.TrackEvent{
-						Kind: progress.TrackSkip, Index: flow.SCDLItemIndex, TrackName: title, Reason: "over 20:00",
+				if item, metadata, ok := parseSoundCloudFilterMetadata(line); ok {
+					if flow.SCDLMetadata == nil {
+						flow.SCDLMetadata = make(map[soundCloudItem]soundCloudFilterMetadata)
+					}
+					flow.SCDLMetadata[item] = metadata
+				}
+				if title, filter := soundCloudFilterRejection(line); strings.Contains(filter, soundCloudDurationFilter) {
+					flow.DurationRejections = append(flow.DurationRejections, soundCloudDurationRejection{
+						Item: soundCloudItem{Index: flow.SCDLItemIndex, Title: title}, Filter: filter,
 					})
 				}
 			}
@@ -802,7 +808,7 @@ func (s *Syncer) runGenericAdapter(
 	s.flushFlowParser(&flow, source)
 	if len(flow.DurationRejections) > 0 {
 		outcome.DurationFiltered = true
-		outcome.SkippedLongTracks = s.reportSoundCloudDurationRejections(source, sourceForExec, plannedTracks, flow.DurationRejections)
+		outcome.SkippedLongTracks = s.reportSoundCloudDurationRejections(source, sourceForExec, plannedTracks, flow.DurationRejections, flow.SCDLMetadata)
 	}
 	if execResult.Interrupted {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)

@@ -20,9 +20,10 @@ import (
 )
 
 type soundCloudRemoteTrack struct {
-	ID    string
-	Title string
-	URL   string
+	ID            string
+	Title         string
+	URL           string
+	playlistIndex int
 }
 
 type SoundCloudRemoteTrack = soundCloudRemoteTrack

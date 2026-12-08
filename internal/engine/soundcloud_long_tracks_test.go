@@ -325,6 +325,98 @@ func hasLongTrackEvent(events []output.Event, want SoundCloudLongTrack) bool {
 	return false
 }
 
+func TestSoundCloudDurationRejectionsAfterFailedLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		filter      string
+		extraArgs   []string
+		flatTitle   string
+		metadata    string
+		wantSeconds float64
+	}{
+		{
+			name: "no-playlist", filter: "!playlist_uploader & duration<=?1200",
+			extraArgs: []string{"--no-playlist"}, flatTitle: "Long Track",
+			metadata: "1500", wantSeconds: 1500,
+		},
+		{
+			name: "custom filter rejects duration", filter: "like_count>?100 & duration<=?1200",
+			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
+			metadata: "1500", wantSeconds: 1500,
+		},
+		{
+			name: "custom filter rejects short track", filter: "like_count>?100 & duration<=?1200",
+			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
+			metadata: "1200",
+		},
+		{
+			name: "custom filter rejects track with unknown duration", filter: "like_count>?100 & duration<=?1200",
+			extraArgs: []string{"--yt-dlp-args", "--match-filter 'like_count>?100'"}, flatTitle: "Long Track",
+		},
+		{
+			name: "private playlist position", filter: "duration<=?1200", flatTitle: "NA",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := longTrackTestConfig(t, "scdl")
+			cfg.Sources[0].Adapter.ExtraArgs = tc.extraArgs
+			if tc.flatTitle == "NA" {
+				cfg.Sources[0].URL = "https://soundcloud.com/artist/sets/private"
+			}
+			source := cfg.Sources[0]
+			track := soundCloudRemoteTrack{ID: "101", Title: tc.flatTitle, URL: "https://soundcloud.com/artist/long-track"}
+			stubLongTrackListing(t, []soundCloudRemoteTrack{{ID: "100", Title: "Existing"}, track})
+			stubTrackDuration(t, func(context.Context, soundCloudRemoteTrack) (float64, string) { return 0, "" })
+			archivePath, err := resolveSoundCloudArchivePath(source, cfg.Defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			originals := map[string]string{
+				filepath.Join(cfg.Defaults.StateDir, source.StateFile): "soundcloud 100 Existing.m4a\n",
+				archivePath: "soundcloud 100\n",
+				filepath.Join(source.TargetDir, "Existing.m4a"): "existing audio",
+			}
+			for path, content := range originals {
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runner := observerLineRunner{stderrLines: []string{
+				"[download] Downloading item 2 of 2",
+				"[download] Long Track does not pass filter (" + tc.filter + "), skipping ..",
+			}}
+			if tc.metadata != "" {
+				runner.stdoutLines = []string{soundCloudFilterMetadataPrefix + "2\t101\t" + tc.metadata + "\t\"Long Track\""}
+			}
+			emitter := &captureEventEmitter{}
+			syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, emitter)
+			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{ScanGaps: true})
+			if err != nil || result.Succeeded != 1 || result.Failed != 0 {
+				t.Fatalf("result %+v, error %v", result, err)
+			}
+			want := SoundCloudLongTrack{SourceID: source.ID, ID: track.ID, Title: "Long Track", URL: track.URL, Duration: tc.wantSeconds}
+			if tc.wantSeconds > 0 || tc.flatTitle == "NA" {
+				if !reflect.DeepEqual(result.SkippedLongTracks, []SoundCloudLongTrack{want}) ||
+					!hasLongTrackEvent(emitter.events, want) || !strings.Contains(strings.Join(result.LongTrackSummaryLines(), "\n"), want.String()) {
+					t.Fatalf("missing long-track report: %+v", result.SkippedLongTracks)
+				}
+			} else if len(result.LongTrackSummaryLines()) != 0 || hasLongTrackEvent(emitter.events, want) {
+				t.Fatalf("reported a long-track skip: %+v", result.SkippedLongTracks)
+			}
+			for path, content := range originals {
+				got, err := os.ReadFile(path)
+				if err != nil || string(got) != content {
+					t.Fatalf("changed %s: %q, %v", path, got, err)
+				}
+			}
+			files, err := os.ReadDir(source.TargetDir)
+			if err != nil || len(files) != 1 {
+				t.Fatalf("unexpected target contents: %v, %v", files, err)
+			}
+		})
+	}
+}
+
 type captureSoundCloudExecSource struct {
 	fakeAdapter
 	source config.Source
