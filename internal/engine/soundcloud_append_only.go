@@ -150,12 +150,24 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		if outcome.Succeeded != 1 {
 			return outcome
 		}
+		if outcome.Interrupted {
+			defer func() {
+				result.Succeeded = 0
+				result.Interrupted = true
+				result.Stop = true
+			}()
+		}
 		stagedState, err := parseSoundCloudSyncState(staged.StateFile)
 		if err != nil {
 			return fail(err)
 		}
-		if len(stagedState.ByID) == 0 && outcome.DurationFiltered {
-			continue
+		if len(stagedState.ByID) == 0 {
+			if outcome.Interrupted {
+				return outcome
+			}
+			if outcome.DurationFiltered {
+				continue
+			}
 		}
 		if len(stagedState.ByID) != 1 {
 			return fail(fmt.Errorf("expected one downloaded state entry for %s", track.ID))
@@ -166,6 +178,9 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		}
 		if err := publishAppendOnlySoundCloudTrack(stageTarget, target, statePath, archivePath, entry); err != nil {
 			return fail(err)
+		}
+		if outcome.Interrupted {
+			return outcome
 		}
 		appended++
 	}

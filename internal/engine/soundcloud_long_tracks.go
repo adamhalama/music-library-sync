@@ -136,8 +136,8 @@ sendJobs:
 	return skipped, unresolved
 }
 
-func (s *Syncer) retrySoundCloudDurations(ctx context.Context, source config.Source, defaults config.Defaults, dir string, tracks []soundCloudRemoteTrack, unresolved idSet) []SoundCloudLongTrack {
-	if len(unresolved) == 0 {
+func (s *Syncer) retrySoundCloudDurations(ctx context.Context, source config.Source, defaults config.Defaults, dir string, tracks []soundCloudRemoteTrack, unresolved idSet, rejectionTitle string) []SoundCloudLongTrack {
+	if len(unresolved) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	statePath, err := config.ResolveStateFile(defaults.StateDir, source.StateFile)
@@ -180,7 +180,18 @@ func (s *Syncer) retrySoundCloudDurations(ctx context.Context, source config.Sou
 			remaining = append(remaining, track)
 		}
 	}
-	skipped, _ := probeSoundCloudDurations(ctx, remaining)
+	skipped, stillUnresolved := probeSoundCloudDurations(ctx, remaining)
+	if rejectionTitle != "" && len(remaining) == 1 && ctx.Err() == nil {
+		track := remaining[0]
+		// The exact filter accepts unknown durations. Its rejection proves the
+		// track was too long even when neither lookup reports a duration.
+		if _, unknown := stillUnresolved[track.ID]; unknown {
+			skipped = append(skipped, SoundCloudLongTrack{
+				ID: track.ID, Title: soundCloudTrackDisplayTitle(track, rejectionTitle),
+				URL: sanitizeSoundCloudFreeDownloadURL(track.URL),
+			})
+		}
+	}
 	for i := range skipped {
 		track := &skipped[i]
 		track.SourceID = source.ID
@@ -202,6 +213,9 @@ func soundCloudTrackDisplayTitle(track soundCloudRemoteTrack, lookupTitle string
 }
 
 func (track SoundCloudLongTrack) String() string {
+	if track.Duration == 0 {
+		return fmt.Sprintf("[%s] %s (over 20:00) %s", track.SourceID, track.Title, track.URL)
+	}
 	seconds := int(track.Duration)
 	displayDuration := fmt.Sprintf("%d:%02d", seconds/60, seconds%60)
 	if seconds >= 3600 {
@@ -231,15 +245,20 @@ func (s *Syncer) emitSoundCloudLongTrack(track SoundCloudLongTrack, duringDownlo
 
 var soundCloudDurationFilter = fmt.Sprintf("duration<=?%d", SoundCloudMaxTrackSeconds)
 
-func soundCloudDurationFilterMatched(output string) bool {
+// A combined filter can reject a short track. Only the exact duration
+// filter supplies a title that can be used as evidence of a long track.
+func soundCloudDurationRejection(output string) (bool, string) {
+	matched := false
 	for _, line := range strings.Split(output, "\n") {
-		_, detail, ok := strings.Cut(strings.TrimSpace(line), " does not pass filter (")
+		title, detail, ok := strings.Cut(strings.TrimSpace(line), " does not pass filter (")
 		if !ok {
 			continue
 		}
-		if filter, ok := strings.CutSuffix(detail, "), skipping .."); ok && strings.Contains(filter, soundCloudDurationFilter) {
-			return true
+		filter, ok := strings.CutSuffix(detail, "), skipping ..")
+		if ok && filter == soundCloudDurationFilter {
+			return true, strings.TrimPrefix(title, "[download] ")
 		}
+		matched = matched || (ok && strings.Contains(filter, soundCloudDurationFilter))
 	}
-	return false
+	return matched, ""
 }

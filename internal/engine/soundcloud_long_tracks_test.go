@@ -243,10 +243,13 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 		noPreflight bool
 		appendOnly  bool
 		plan        bool
+		filter      string
+		wantTitle   string
 	}{
-		{name: "without preflight", noPreflight: true},
-		{name: "append only", appendOnly: true},
-		{name: "interactive", plan: true},
+		{name: "without preflight", noPreflight: true, filter: "duration<=?1200"},
+		{name: "append only", appendOnly: true, filter: "duration<=?1200", wantTitle: "Long Track"},
+		{name: "interactive", plan: true, filter: "duration<=?1200", wantTitle: "Long Track"},
+		{name: "combined filter", appendOnly: true, filter: "like_count > 100 & duration<=?1200"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := longTrackTestConfig(t, "scdl")
@@ -260,7 +263,7 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 			})
 			runner := observerLineRunner{stdoutLines: []string{
 				"[download] Downloading item 1 of 1",
-				"[download] Long Track does not pass filter (duration<=?1200), skipping ..",
+				"[download] Long Track does not pass filter (" + tc.filter + "), skipping ..",
 			}}
 			emitter := &captureEventEmitter{}
 			syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, emitter)
@@ -272,7 +275,11 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 					return PlanSelectionResult{Manifest: manifest}, err
 				},
 			})
-			if err != nil || result.Succeeded != 1 || result.Failed != 0 || len(result.SkippedLongTracks) != 0 {
+			wantSkipped := 0
+			if tc.wantTitle != "" {
+				wantSkipped = 1
+			}
+			if err != nil || result.Succeeded != 1 || result.Failed != 0 || len(result.SkippedLongTracks) != wantSkipped {
 				t.Fatalf("result %+v, error %v", result, err)
 			}
 			wantCalls := 2
@@ -281,6 +288,15 @@ func TestSoundCloudDurationGuardSkipSucceeds(t *testing.T) {
 			}
 			if len(called) != wantCalls {
 				t.Fatalf("duration lookup calls %d, want %d", len(called), wantCalls)
+			}
+			if wantSkipped == 1 {
+				want := SoundCloudLongTrack{SourceID: cfg.Sources[0].ID, ID: track.ID, Title: tc.wantTitle, URL: track.URL}
+				if result.SkippedLongTracks[0] != want || !hasLongTrackEvent(emitter.events, want) {
+					t.Fatalf("skipped tracks %+v, want %+v and its event", result.SkippedLongTracks, want)
+				}
+				if got := result.SkippedLongTracks[0].String(); got != "[test-source] Long Track (over 20:00) "+track.URL {
+					t.Fatalf("unexpected skip text %q", got)
+				}
 			}
 			if tc.appendOnly {
 				source := cfg.Sources[0]
@@ -374,6 +390,9 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 				if tc.breakRun {
 					return ExecResult{ExitCode: 1, StderrTail: "ExistingVideoReached"}
 				}
+				if tc.appendOnly {
+					return ExecResult{StdoutTail: "[download] Rejection title does not pass filter (duration<=?1200), skipping .."}
+				}
 				return ExecResult{ExitCode: 0}
 			})
 			emitter := &captureEventEmitter{}
@@ -410,6 +429,69 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSoundCloudCancellationDuringDurationRetryPreservesDownloads(t *testing.T) {
+	cfg := longTrackTestConfig(t, "scdl")
+	cfg.Defaults.ContinueOnError = true
+	source := &cfg.Sources[0]
+	source.Sync.DownloadOrder = string(DownloadOrderNewestFirst)
+	second := *source
+	second.ID = "next-source"
+	second.StateFile = "next.sync.scdl"
+	cfg.Sources = append(cfg.Sources, second)
+
+	stubLongTrackListing(t, []soundCloudRemoteTrack{
+		{ID: "101", Title: "Downloaded", URL: "https://soundcloud.com/artist/downloaded"},
+		{ID: "102", Title: "Unresolved", URL: "https://soundcloud.com/artist/unresolved"},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runs := 0
+	stubTrackDuration(t, func(_ context.Context, track soundCloudRemoteTrack) (float64, string) {
+		if runs > 0 {
+			if track.ID != "102" {
+				t.Errorf("retried downloaded track %s", track.ID)
+			}
+			cancel()
+		}
+		return 0, ""
+	})
+	adapter := &captureSoundCloudExecSource{}
+	archivePath, err := resolveSoundCloudArchivePath(*source, cfg.Defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audioPath := filepath.Join(source.TargetDir, "Downloaded.m4a")
+	const stateLine = "soundcloud 101 Downloaded.m4a\n"
+	const archiveLine = "soundcloud 101\n"
+	runner := soundCloudDurationTestRunner(func() ExecResult {
+		runs++
+		if adapter.source.StateFile == source.StateFile {
+			t.Fatal("expected staged sync state")
+		}
+		for path, content := range map[string]string{
+			audioPath: "audio", adapter.source.StateFile: stateLine, archivePath: archiveLine,
+		} {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ExecResult{ExitCode: 0}
+	})
+	syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, nil)
+	result, err := syncer.Sync(ctx, cfg, SyncOptions{})
+	if err != ErrInterrupted || !result.Interrupted || result.Attempted != 1 || result.Succeeded != 0 || result.Failed != 0 || runs != 1 {
+		t.Fatalf("result %+v, error %v, downloader calls %d", result, err, runs)
+	}
+	for path, want := range map[string]string{
+		audioPath: "audio", filepath.Join(cfg.Defaults.StateDir, source.StateFile): stateLine, archivePath: archiveLine,
+	} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("unexpected %s: %q, %v", path, got, err)
+		}
 	}
 }
 

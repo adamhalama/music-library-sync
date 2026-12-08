@@ -84,10 +84,11 @@ func (noOpEmitter) Emit(event output.Event) error {
 }
 
 type sourceFlowContext struct {
-	Progress              progress.Sink
-	Parser                adapterlog.Parser
-	TerminalTrackOutcomes int
-	DurationFiltered      bool
+	Progress               progress.Sink
+	Parser                 adapterlog.Parser
+	TerminalTrackOutcomes  int
+	DurationFiltered       bool
+	DurationRejectionTitle string
 }
 
 type sourceRunOutcome struct {
@@ -513,8 +514,10 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 			defer mu.Unlock()
 			parse(line)
 			s.flushFlowParser(flow, source)
-			if !flow.DurationFiltered && source.Adapter.Kind == "scdl" {
-				flow.DurationFiltered = soundCloudDurationFilterMatched(line)
+			if flow.DurationRejectionTitle == "" && source.Adapter.Kind == "scdl" {
+				matched, title := soundCloudDurationRejection(line)
+				flow.DurationFiltered = flow.DurationFiltered || matched
+				flow.DurationRejectionTitle = title
 			}
 		}
 	}
@@ -894,11 +897,38 @@ func (s *Syncer) runGenericAdapter(
 
 	gracefulBreak := isGracefulBreakOnExistingStop(sourceForExec, sourcePreflight, execResult)
 	if source.Adapter.Kind == "scdl" && !execResult.TimedOut && (execResult.ExitCode == 0 || gracefulBreak) {
-		if sourcePreflight != nil {
-			outcome.SkippedLongTracks = s.retrySoundCloudDurations(ctx, sourceForExec, cfg.Defaults, spec.Dir, plannedTracks, sourcePreflight.unresolvedDurationIDs)
+		for _, tail := range []string{execResult.StdoutTail, execResult.StderrTail} {
+			if flow.DurationRejectionTitle != "" {
+				break
+			}
+			matched, title := soundCloudDurationRejection(tail)
+			flow.DurationFiltered = flow.DurationFiltered || matched
+			flow.DurationRejectionTitle = title
 		}
-		outcome.DurationFiltered = len(outcome.SkippedLongTracks) > 0 || flow.DurationFiltered ||
-			soundCloudDurationFilterMatched(execResult.StdoutTail) || soundCloudDurationFilterMatched(execResult.StderrTail)
+		if sourcePreflight != nil {
+			rejectionTitle := ""
+			if len(plannedTracks) == 1 && (sourceForExec.AppendOnlyStaging ||
+				len(sourceForExec.SelectedPlaylistIDs) == 1 || sourcePreflight.RemoteTotal == 1) {
+				rejectionTitle = flow.DurationRejectionTitle
+			}
+			outcome.SkippedLongTracks = s.retrySoundCloudDurations(ctx, sourceForExec, cfg.Defaults, spec.Dir, plannedTracks, sourcePreflight.unresolvedDurationIDs, rejectionTitle)
+		}
+		outcome.DurationFiltered = len(outcome.SkippedLongTracks) > 0 || flow.DurationFiltered
+		if sourcePreflight != nil && ctx.Err() != nil {
+			outcome.Interrupted = true
+			outcome.Stop = true
+			if sourceForExec.AppendOnlyStaging {
+				// The caller publishes completed staged downloads before stopping.
+				outcome.Succeeded = 1
+			} else if err := commitTempStateFiles(stateSwap); err != nil {
+				outcome.Failed++
+				_ = s.Emitter.Emit(output.Event{
+					Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed, SourceID: source.ID,
+					Message: fmt.Sprintf("[%s] failed to finalize sync state file: %v", source.ID, err),
+				})
+			}
+			return outcome
+		}
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
 		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
