@@ -47,10 +47,11 @@ const (
 type tuiConfigEditorExitAcceptedMsg struct{}
 
 type tuiConfigEditorSourceState struct {
-	Source          config.Source
-	ManualTargetDir bool
-	ManualStateFile bool
-	SCDLArgs        tuiConfigEditorSCDLArgsState
+	originalPosition int
+	Source           config.Source
+	ManualTargetDir  bool
+	ManualStateFile  bool
+	SCDLArgs         tuiConfigEditorSCDLArgsState
 }
 
 type tuiConfigEditorInlineEditState struct {
@@ -97,7 +98,7 @@ type tuiConfigEditorModel struct {
 	fileExists         bool
 	prepareErr         error
 	parseErr           error
-	resetInvalid       bool
+	fileEdit           config.FileEdit
 	version            int
 	defaults           config.Defaults
 	rekordbox          *config.RekordboxConfig
@@ -202,7 +203,13 @@ func (m *tuiConfigEditorModel) loadTarget() {
 			return
 		}
 		m.fileExists = true
-		cfg, loadErr := config.LoadSingleFile(path)
+		payload, readErr := os.ReadFile(path)
+		if readErr != nil {
+			m.prepareErr = readErr
+			return
+		}
+		m.fileEdit.Original = payload
+		cfg, loadErr := config.ParseSingleFile(path, payload)
 		if loadErr != nil {
 			m.parseErr = loadErr
 			m.revalidate()
@@ -224,8 +231,9 @@ func (m *tuiConfigEditorModel) applyConfig(cfg config.Config, dirty bool) {
 	m.defaults = cfg.Defaults
 	m.rekordbox = cloneRekordboxConfig(cfg.Rekordbox)
 	m.sources = make([]tuiConfigEditorSourceState, 0, len(cfg.Sources))
-	for _, source := range cfg.Sources {
+	for i, source := range cfg.Sources {
 		state := newTUIConfigEditorSourceState(source)
+		state.originalPosition = i + 1
 		m.sources = append(m.sources, state)
 	}
 	m.dirty = dirty
@@ -436,7 +444,7 @@ func (m tuiConfigEditorModel) updateModal(msg tea.KeyMsg) (tuiConfigEditorModel,
 			return m, nil
 		case tuiConfigEditorModalReset:
 			m.parseErr = nil
-			m.resetInvalid = true
+			m.fileEdit.Reset = true
 			cfg := config.DefaultConfig()
 			cfg.Version = 2
 			m.applyConfig(cfg, true)
@@ -894,6 +902,15 @@ func (m tuiConfigEditorModel) updateSavePhase(msg tea.KeyMsg) (tuiConfigEditorMo
 	return m, nil
 }
 
+func (m tuiConfigEditorModel) pendingEdit() config.FileEdit {
+	edit := m.fileEdit
+	edit.SourcePositions = make([]int, len(m.sources))
+	for i, source := range m.sources {
+		edit.SourcePositions[i] = source.originalPosition
+	}
+	return edit
+}
+
 func (m tuiConfigEditorModel) performSave() (tuiConfigEditorModel, tea.Cmd) {
 	m.saveErr = nil
 	m.validationErr = ""
@@ -901,16 +918,15 @@ func (m tuiConfigEditorModel) performSave() (tuiConfigEditorModel, tea.Cmd) {
 		m.validationErr = "fix validation issues before saving"
 		return m, nil
 	}
-	save := config.SaveSingleFile
-	if m.resetInvalid {
-		save = config.ResetSingleFile
-	}
-	stateDir, err := save(m.targetPath, m.buildConfig())
+	m.fileEdit = m.pendingEdit()
+	stateDir, err := m.fileEdit.Save(m.targetPath, m.buildConfig())
 	if err != nil {
 		m.saveErr = err
 		return m, nil
 	}
-	m.resetInvalid = false
+	for i := range m.sources {
+		m.sources[i].originalPosition = i + 1
+	}
 	m.saveResult = &tuiConfigEditorSaveState{
 		Path:     m.targetPath,
 		StateDir: stateDir,
@@ -1001,6 +1017,7 @@ func (m *tuiConfigEditorModel) duplicateSource() {
 		return
 	}
 	copyState := *state
+	copyState.originalPosition = 0
 	if state.SCDLArgs.Recommended != nil {
 		copyState.SCDLArgs.Recommended = map[string]bool{}
 		for key, enabled := range state.SCDLArgs.Recommended {

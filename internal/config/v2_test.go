@@ -222,7 +222,7 @@ func TestEditorReservesUnchangedIDsBeforeMatchingRenames(t *testing.T) {
 	after := before
 	after.Sources = []Source{before.Sources[1], before.Sources[0]}
 	after.Sources[0].ID = "renamed"
-	data, err := editYAML(raw, before, after)
+	data, err := editYAML(raw, before, after, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

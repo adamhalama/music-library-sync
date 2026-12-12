@@ -3,31 +3,15 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-func EditorYAML(path string, cfg Config) ([]byte, error) {
-	payload, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return MarshalCanonical(cfg)
-	}
-	if err != nil {
-		return nil, err
-	}
-	before, err := ParseSingleFile(path, payload)
-	if err != nil {
-		return nil, err
-	}
-	return editYAML(payload, before, cfg)
-}
-
 // Patch only changes between the two normalized configs. Updating the original
 // tree keeps key order, comments, and implicit defaults in the user's file.
-func editYAML(payload []byte, before, after Config) ([]byte, error) {
+func editYAML(payload []byte, before, after Config, positions []int) ([]byte, error) {
 	var doc, old, next yaml.Node
 	if err := yaml.Unmarshal(payload, &doc); err != nil {
 		return nil, err
@@ -38,7 +22,7 @@ func editYAML(payload []byte, before, after Config) ([]byte, error) {
 	if err := next.Encode(after); err != nil {
 		return nil, err
 	}
-	patchNode(doc.Content[0], &old, &next)
+	patchNode(doc.Content[0], &old, &next, positions)
 	result, err := encodeYAML(&doc)
 	if err != nil {
 		return nil, err
@@ -72,7 +56,7 @@ func field(mapping *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func patchNode(dst, old, next *yaml.Node) {
+func patchNode(dst, old, next *yaml.Node, positions []int) {
 	if reflect.DeepEqual(old, next) {
 		return
 	}
@@ -87,7 +71,11 @@ func patchNode(dst, old, next *yaml.Node) {
 				continue
 			}
 			if want != nil {
-				patchNode(value, prev, want)
+				var sourcePositions []int
+				if key.Value == "sources" {
+					sourcePositions = positions
+				}
+				patchNode(value, prev, want, sourcePositions)
 			}
 			kept = append(kept, key, value)
 		}
@@ -107,6 +95,12 @@ func patchNode(dst, old, next *yaml.Node) {
 		used := make([]bool, len(dst.Content))
 		for i, want := range next.Content {
 			matches[i] = -1
+			if positions != nil {
+				if j := positions[i] - 1; j >= 0 && j < len(used) && j < len(old.Content) {
+					matches[i], used[j] = j, true
+				}
+				continue
+			}
 			for j, entry := range old.Content {
 				if j < len(used) && !used[j] && sequenceKey(entry) == sequenceKey(want) {
 					matches[i], used[j] = j, true
@@ -118,7 +112,7 @@ func patchNode(dst, old, next *yaml.Node) {
 		var items []*yaml.Node
 		for i, want := range next.Content {
 			index := matches[i]
-			if index < 0 && len(next.Content) == len(old.Content) {
+			if positions == nil && index < 0 && len(next.Content) == len(old.Content) {
 				for j, taken := range used {
 					if !taken && j < len(old.Content) {
 						index, used[j] = j, true
@@ -131,7 +125,7 @@ func patchNode(dst, old, next *yaml.Node) {
 				continue
 			}
 			item := dst.Content[index]
-			patchNode(item, old.Content[index], want)
+			patchNode(item, old.Content[index], want, nil)
 			items = append(items, item)
 		}
 		for i, item := range dst.Content {

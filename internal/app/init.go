@@ -36,7 +36,11 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		return InitResult{}, err
 	}
 
-	if _, err := os.Stat(path); err == nil && !req.Force {
+	original, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return InitResult{}, err
+	}
+	if err == nil && !req.Force {
 		if req.NoInput || !req.IsTTY {
 			return InitResult{}, fmt.Errorf("config already exists at %s (rerun with --force)", path)
 		}
@@ -49,7 +53,7 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		}
 	}
 
-	if err := os.WriteFile(path, []byte(config.DefaultTemplate()), 0o600); err != nil {
+	if err := config.WriteTemplate(path, original); err != nil {
 		return InitResult{}, fmt.Errorf("write config file: %w", err)
 	}
 

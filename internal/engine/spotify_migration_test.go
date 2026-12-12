@@ -372,3 +372,35 @@ func TestSpotifyMigrationInheritsV2Bitrate(t *testing.T) {
 		}
 	}
 }
+
+func TestRewriteSpotifyMigrationDropsSpotDLBitrateForDeemix(t *testing.T) {
+	f := newSpotifyMigrationFixture(t)
+	raw := strings.Replace(f.original, "        - --print-errors", "        - --print-errors\n        - --bitrate=320k", 1)
+	data, err := rewriteSpotifyMigrationConfig([]byte(raw), map[string]string{"example": "example.sync.spotify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.ParseSingleFile(f.configPath, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(cfg.Sources[0].Adapter.ExtraArgs, "--bitrate=320k") {
+		t.Fatalf("spotDL bitrate survived conversion: %v", cfg.Sources[0].Adapter.ExtraArgs)
+	}
+}
+
+func TestRewriteSpotifyMigrationTreatsNullArgsAsEmpty(t *testing.T) {
+	f := newSpotifyMigrationFixture(t)
+	raw := strings.Replace(f.original, "      extra_args: # adapter arguments\n        - --headless # used during OAuth\n        - --print-errors\n", "      extra_args: null # adapter arguments\n", 1)
+	data, err := rewriteSpotifyMigrationConfig([]byte(raw), map[string]string{"example": "example.sync.spotify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.ParseSingleFile(f.configPath, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Sources[0].Adapter.ExtraArgs, []string{"--bitrate", "320"}) {
+		t.Fatalf("expected legacy deemix bitrate, got %v", cfg.Sources[0].Adapter.ExtraArgs)
+	}
+}

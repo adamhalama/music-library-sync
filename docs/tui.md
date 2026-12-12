@@ -46,7 +46,7 @@ Inside active workflows, the sidebar/top navigation is informational in this sta
 
 `Get Started` is the first-run path.
 
-- If runtime config is missing, invalid, or has zero sources, `udl tui` opens this workflow automatically.
+- If the config is missing, `udl tui` opens this workflow automatically. For an existing file, Get Started opens Advanced Config to preserve all sources. Invalid files open there automatically.
 - The workflow asks for:
   - music folder root
   - state folder
@@ -169,6 +169,7 @@ Cancellation also works while waiting in plan selection or prompt dialogs.
 - otherwise it uses the single project or user config and stops if both exist
 - new files use version 2 and default to the user config path
 - saves preserve the version, comments and key order, set mode `0600` and ensure `defaults.state_dir` exists
+- if the file changes while you edit, reopen it before saving or resetting
 
 ### Flow
 

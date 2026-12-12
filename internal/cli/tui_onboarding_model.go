@@ -495,7 +495,7 @@ func (m tuiOnboardingModel) saveAndCheckCmd() tea.Cmd {
 				_ = auth.ClearCredentialFailure(cfg.Defaults.StateDir, auth.CredentialKindSpotifyApp)
 			}
 		}
-		stateDir, err := config.SaveSingleFile(targetPath, cfg)
+		stateDir, err := (&config.FileEdit{}).Save(targetPath, cfg)
 		if err != nil {
 			return tuiOnboardingDoneMsg{Err: err}
 		}

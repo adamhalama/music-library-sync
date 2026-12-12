@@ -70,13 +70,11 @@ func newTUIRootModel(app *AppContext, debugMessages bool) tuiRootModel {
 }
 
 func (m *tuiRootModel) openSetup(startup tuiOnboardingStartupState) {
-	if startup.Reason == tuiOnboardingReasonInvalidConfig {
-		editor := newTUIConfigEditorModel(m.app)
-		if editor.parseErr != nil {
-			m.screen = tuiScreenConfigEditor
-			m.configModel = editor
-			return
-		}
+	editor := newTUIConfigEditorModel(m.app)
+	if editor.fileExists || editor.prepareErr != nil {
+		m.screen = tuiScreenConfigEditor
+		m.configModel = editor
+		return
 	}
 	m.screen = tuiScreenGetStarted
 	m.onboardingModel = newTUIOnboardingModel(m.app, startup)

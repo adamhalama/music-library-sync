@@ -70,14 +70,27 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 		state.Value = stateName
 		if args != nil && args.Kind == yaml.SequenceNode {
 			var kept []*yaml.Node
-			for _, arg := range args.Content {
+			for i := 0; i < len(args.Content); i++ {
+				arg := args.Content[i]
 				switch strings.TrimSpace(arg.Value) {
 				case "--headless", "--print-errors":
 					if arg.Anchor != "" {
 						return nil, fmt.Errorf("source %q uses a YAML anchor on a spotDL argument", id.Value)
 					}
 					args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+				case "--bitrate", "-b":
+					// spotDL's bitrate flag is invalid for deemix. Remove its
+					// separate value as well, while retaining comments.
+					args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+					if !strings.Contains(arg.Value, "=") && i+1 < len(args.Content) {
+						i++
+						args.HeadComment = joinMigrationComments(args.HeadComment, args.Content[i].HeadComment, args.Content[i].LineComment, args.Content[i].FootComment)
+					}
 				default:
+					if strings.HasPrefix(strings.TrimSpace(arg.Value), "--bitrate=") || strings.HasPrefix(strings.TrimSpace(arg.Value), "-b=") {
+						args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+						continue
+					}
 					if arg.Kind == yaml.AliasNode {
 						return nil, fmt.Errorf("source %q uses a YAML alias on an adapter argument", id.Value)
 					}
@@ -142,6 +155,12 @@ func ensureLegacyDeemixBitrate(adapter *yaml.Node) error {
 	if args == nil {
 		args = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 		adapter.Content = append(adapter.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "extra_args"}, args)
+	}
+	if args.Kind == yaml.ScalarNode && args.Tag == "!!null" {
+		args.Kind = yaml.SequenceNode
+		args.Tag = "!!seq"
+		args.Value = ""
+		args.Content = nil
 	}
 	if args.Kind != yaml.SequenceNode {
 		return fmt.Errorf("expected a list of adapter arguments")

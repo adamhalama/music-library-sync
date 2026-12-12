@@ -80,7 +80,7 @@ func MigrateV2(path string, titleID bool, out io.Writer, confirm func() (bool, e
 	if err := Validate(after); err != nil {
 		return err
 	}
-	updated, err := editYAML(original, before, after)
+	updated, err := editYAML(original, before, after, nil)
 	if err != nil {
 		return err
 	}
@@ -95,7 +95,7 @@ func MigrateV2(path string, titleID bool, out io.Writer, confirm func() (bool, e
 	if err != nil || !ok {
 		return err
 	}
-	return replaceV1(path, original, updated, out)
+	return publishConfig(path, original, updated, out)
 }
 
 func describeNames(names SCDLNames) string {
@@ -163,7 +163,9 @@ func legacyBitrate(args []string) (int, []string, error) {
 	return bitrate, kept, nil
 }
 
-func replaceV1(path string, original, updated []byte, out io.Writer) error {
+// Serialize against both migration commands. Only config migration requests
+// a permanent v1 backup and supplies a writer for its location.
+func publishConfig(path string, original, updated []byte, out io.Writer) error {
 	lock, err := os.OpenFile(path+".udl-migrate.lock", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -173,7 +175,7 @@ func replaceV1(path string, original, updated []byte, out io.Writer) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".udl-v2-*")
+	tmp, err := os.CreateTemp(dir, ".udl-config-*")
 	if err != nil {
 		return err
 	}
@@ -181,16 +183,29 @@ func replaceV1(path string, original, updated []byte, out io.Writer) error {
 	if err := writePrivate(tmp, updated); err != nil {
 		return err
 	}
+	if original == nil {
+		// Link publishes the completed file only if the destination is absent.
+		if err := os.Link(tmp.Name(), path); err != nil {
+			if os.IsExist(err) {
+				return fmt.Errorf("config changed since preview; reopen %s", path)
+			}
+			return err
+		}
+		return nil
+	}
 	info, err := os.Lstat(path)
-	if err != nil {
-		return err
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("config changed since preview; expected a regular file at %s", path)
 	}
 	current, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !bytes.Equal(current, original) {
-		return fmt.Errorf("config changed since preview; run migration again")
+	if !bytes.Equal(current, original) {
+		return fmt.Errorf("config changed since preview; reopen %s", path)
+	}
+	if out == nil {
+		return replaceTempFile(tmp.Name(), path)
 	}
 	backup, err := os.CreateTemp(dir, filepath.Base(path)+".v1.bak-*")
 	if err != nil {

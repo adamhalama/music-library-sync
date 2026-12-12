@@ -314,7 +314,7 @@ func (m tuiConfigEditorModel) defaultsBody(layout tuiShellLayout) string {
 	}
 	cursor := m.defaultsCursor
 	fields := []string{
-		m.renderCursorLine(cursor == 0, "version", "1", true),
+		m.renderCursorLine(cursor == 0, "version", strconv.Itoa(m.version), true),
 		m.renderCursorLine(cursor == 1, "defaults.state_dir", m.defaults.StateDir, false),
 		m.renderCursorLine(cursor == 2, "defaults.archive_file", m.defaults.ArchiveFile, false),
 		m.renderCursorLine(cursor == 3, "defaults.threads", strconv.Itoa(m.defaults.Threads), false),
@@ -602,13 +602,7 @@ func (m tuiConfigEditorModel) reviewNextActionLines(saveMode bool) []string {
 
 func (m tuiConfigEditorModel) reviewPreviewYAML() ([]string, error) {
 	if m.reviewSourceCursor <= 0 || m.reviewSourceCursor > len(m.sources) {
-		var payload []byte
-		var err error
-		if m.resetInvalid {
-			payload, err = config.MarshalCanonical(m.buildConfig())
-		} else {
-			payload, err = config.EditorYAML(m.targetPath, m.buildConfig())
-		}
+		payload, err := m.pendingEdit().YAML(m.targetPath, m.buildConfig())
 		if err != nil {
 			return nil, err
 		}
