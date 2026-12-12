@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -9,14 +10,15 @@ import (
 )
 
 type ExecSpec struct {
-	Bin             string
-	Args            []string
-	Dir             string
-	Timeout         time.Duration
-	DisplayCommand  string
-	Stdin           io.Reader
-	StdoutObservers []func(line string)
-	StderrObservers []func(line string)
+	PrepareEnvironment func(env []string) ([]string, func(), error)
+	Bin                string
+	Args               []string
+	Dir                string
+	Timeout            time.Duration
+	DisplayCommand     string
+	Stdin              io.Reader
+	StdoutObservers    []func(line string)
+	StderrObservers    []func(line string)
 }
 
 type ExecResult struct {
@@ -79,7 +81,19 @@ type SyncResult struct {
 	Skipped            int
 	DependencyFailures int
 	Interrupted        bool
-	SkippedLongTracks  []SoundCloudLongTrack `json:"skipped_long_tracks,omitempty"`
+	SkippedLongTracks  []SoundCloudLongTrack       `json:"skipped_long_tracks,omitempty"`
+	RenamedOnClash     []SoundCloudRenamedDownload `json:"renamed_on_clash,omitempty"`
+}
+
+type SoundCloudRenamedDownload struct {
+	OriginalName  string `json:"original_name"`
+	PublishedName string `json:"published_name"`
+	SourceID      string `json:"source_id"`
+	TrackID       string `json:"track_id"`
+}
+
+func (rename SoundCloudRenamedDownload) String() string {
+	return fmt.Sprintf("[%s] saved as '%s' because '%s' already exists", rename.SourceID, rename.PublishedName, rename.OriginalName)
 }
 
 type SoundCloudMode string

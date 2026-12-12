@@ -149,6 +149,11 @@ func TestSpotifyMigrationDryRunWritesNothing(t *testing.T) {
 
 func TestSpotifyMigrationApplySeedsStateAndPreservesConfig(t *testing.T) {
 	f := newSpotifyMigrationFixture(t)
+	staged := filepath.Join(filepath.Dir(f.mediaPath), ".udl-stage-example-test", "nested")
+	if err := os.MkdirAll(staged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeMigrationTestFile(t, filepath.Join(staged, "Nouvelle arrivée.mp3"), "unpublished")
 	legacy := readMigrationTestFile(t, f.legacyPath)
 	var output bytes.Buffer
 	if err := migrateSpotDLToDeemix(context.Background(), f.configPath, []string{"example"}, true, &output, f.deps); err != nil {

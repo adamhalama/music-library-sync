@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -88,7 +89,7 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 		return outcome, nil
 	}
 
-	targetDir, err := config.ExpandPath(sourceForExec.TargetDir)
+	targetDir, err := config.ResolveTargetDir(sourceForExec.TargetDir)
 	if err != nil {
 		if cleanupErr := cleanupTempStateFiles(stateSwap); cleanupErr != nil {
 			_ = s.Emitter.Emit(output.Event{
@@ -142,22 +143,6 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			Message:   fmt.Sprintf("[%s] unable to resolve free-dl stuck log path: %v", source.ID, stuckPathErr),
 		})
 		stuckLogPath = ""
-	}
-
-	cleanupSuffixes := artifactSuffixesForAdapter("scdl")
-	preArtifacts := map[string]struct{}{}
-	if len(cleanupSuffixes) > 0 {
-		preArtifacts, err = snapshotArtifacts(targetDir, cleanupSuffixes)
-		if err != nil {
-			_ = s.Emitter.Emit(output.Event{
-				Timestamp: s.Now(),
-				Level:     output.LevelWarn,
-				Event:     output.EventSourceStarted,
-				SourceID:  source.ID,
-				Message:   fmt.Sprintf("[%s] unable to snapshot artifacts before run: %v", source.ID, err),
-			})
-			preArtifacts = map[string]struct{}{}
-		}
 	}
 
 	_ = s.Emitter.Emit(output.Event{
@@ -297,25 +282,7 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 		detectedPath, detectErr := detectBrowserDownloadedFileFn(ctx, downloadsDir, downloadsBefore, timeout, metadata)
 		if detectErr != nil {
 			if errors.Is(detectErr, context.Canceled) || errors.Is(detectErr, context.DeadlineExceeded) {
-				s.cleanupArtifactsOnFailure(source.ID, targetDir, preArtifacts, cleanupSuffixes)
-				if cleanupErr := cleanupTempStateFiles(stateSwap); cleanupErr != nil {
-					_ = s.Emitter.Emit(output.Event{
-						Timestamp: s.Now(),
-						Level:     output.LevelWarn,
-						Event:     output.EventSourceFailed,
-						SourceID:  source.ID,
-						Message:   fmt.Sprintf("[%s] unable to clean temporary state file: %v", source.ID, cleanupErr),
-					})
-				}
-				outcome.Interrupted = true
-				_ = s.Emitter.Emit(output.Event{
-					Timestamp: s.Now(),
-					Level:     output.LevelError,
-					Event:     output.EventSourceFailed,
-					SourceID:  source.ID,
-					Message:   fmt.Sprintf("[%s] interrupted", source.ID),
-				})
-				return outcome, nil
+				return s.interruptFreeDownload(source.ID, stateSwap, outcome), nil
 			}
 			if errors.Is(detectErr, errBrowserDownloadIdleTimeout) || errors.Is(detectErr, errBrowserDownloadMaxTimeout) {
 				skippedHypedditTimeout++
@@ -388,8 +355,11 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			}
 			break
 		}
-		downloadedPath, moveErr := moveDownloadedMediaToTargetFn(detectedPath, targetDir)
+		downloadedPath, moveErr := s.stageBrowserDownload(ctx, source.ID, detectedPath, targetDir, metadata)
 		if moveErr != nil {
+			if errors.Is(moveErr, context.Canceled) || errors.Is(moveErr, context.DeadlineExceeded) {
+				return s.interruptFreeDownload(source.ID, stateSwap, outcome), nil
+			}
 			stuckRecord := soundCloudFreeDLStuckRecord{
 				Timestamp:     s.Now().UTC().Format(time.RFC3339Nano),
 				SourceID:      source.ID,
@@ -415,14 +385,9 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			}
 			break
 		}
-
-		if tagErr := applySoundCloudTrackMetadataFn(ctx, downloadedPath, metadata); tagErr != nil {
-			_ = s.Emitter.Emit(output.Event{
-				Timestamp: s.Now(),
-				Level:     output.LevelWarn,
-				Event:     output.EventSourcePreflight,
-				SourceID:  source.ID,
-				Message:   fmt.Sprintf("[%s] metadata tagging warning for %s: %v", source.ID, track.ID, tagErr),
+		if originalName, publishedName := filepath.Base(detectedPath), filepath.Base(downloadedPath); originalName != publishedName {
+			outcome.RenamedOnClash = append(outcome.RenamedOnClash, SoundCloudRenamedDownload{
+				OriginalName: originalName, PublishedName: publishedName, SourceID: source.ID, TrackID: track.ID,
 			})
 		}
 
@@ -453,7 +418,6 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 	}
 
 	if failureMessage != "" {
-		s.cleanupArtifactsOnFailure(source.ID, targetDir, preArtifacts, cleanupSuffixes)
 		if cleanupErr := cleanupTempStateFiles(stateSwap); cleanupErr != nil {
 			_ = s.Emitter.Emit(output.Event{
 				Timestamp: s.Now(),
@@ -504,15 +468,33 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 	if stuckLogCount > 0 && strings.TrimSpace(stuckLogPath) != "" {
 		finishedMessage = fmt.Sprintf("[%s] completed (stuck=%d log=%s)", source.ID, stuckLogCount, stuckLogPath)
 	}
+	finishedLevel := output.LevelInfo
+	if count := len(outcome.RenamedOnClash); count > 0 {
+		finishedLevel = output.LevelWarn
+		finishedDetails["renamed_on_clash_count"] = count
+		finishedDetails["renamed_on_clash"] = outcome.RenamedOnClash
+	}
 	_ = s.Emitter.Emit(output.Event{
 		Timestamp: s.Now(),
-		Level:     output.LevelInfo,
+		Level:     finishedLevel,
 		Event:     output.EventSourceFinished,
 		SourceID:  source.ID,
 		Message:   finishedMessage,
 		Details:   finishedDetails,
 	})
 	return outcome, nil
+}
+
+func (s *Syncer) interruptFreeDownload(sourceID string, stateSwap soundCloudStateSwap, outcome soundCloudFreeDownloadOutcome) soundCloudFreeDownloadOutcome {
+	if err := cleanupTempStateFiles(stateSwap); err != nil {
+		s.stageWarning(sourceID, fmt.Errorf("unable to clean temporary state file: %w", err))
+	}
+	outcome.Interrupted = true
+	_ = s.Emitter.Emit(output.Event{
+		Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed,
+		SourceID: sourceID, Message: fmt.Sprintf("[%s] interrupted", sourceID),
+	})
+	return outcome
 }
 
 func soundCloudTrackDisplayName(metadata soundCloudFreeDownloadMetadata) string {

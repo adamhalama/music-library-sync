@@ -182,7 +182,7 @@ func (m tuiFreeDLModel) shellBody(layout tuiShellLayout) string {
 		}, width)
 	case tuiFreeDLPhasePromote:
 		return strings.Join([]string{
-			renderPlanSection("Promotion Plan", append(tuiLongTrackRunLines(m.captureResult), m.promotionSummaryLines()...), width),
+			renderPlanSection("Promotion Plan", append(tuiSyncIssueLines(m.captureResult), m.promotionSummaryLines()...), width),
 			renderPlanSection("Upgrades", m.promotionRowLines(width), width),
 		}, "\n")
 	case tuiFreeDLPhaseApplying:
@@ -193,13 +193,13 @@ func (m tuiFreeDLModel) shellBody(layout tuiShellLayout) string {
 	case tuiFreeDLPhaseConfig:
 		return m.configBody(layout, width)
 	case tuiFreeDLPhaseDone:
-		return renderPlanSection("Done", append(m.doneLines(), tuiLongTrackRunLines(m.captureResult)...), width)
+		return renderPlanSection("Done", append(m.doneLines(), tuiSyncIssueLines(m.captureResult)...), width)
 	case tuiFreeDLPhaseFailed:
 		lines := []string{"SoundCloud Free DL workflow failed."}
 		if m.err != nil {
 			lines = append(lines, tuiSplitDetailLines(m.err.Error())...)
 		}
-		return renderPlanSection("Failed", append(lines, tuiLongTrackRunLines(m.captureResult)...), width)
+		return renderPlanSection("Failed", append(lines, tuiSyncIssueLines(m.captureResult)...), width)
 	default:
 		return renderPlanSection("SoundCloud Free DL", []string{"Unknown phase."}, width)
 	}

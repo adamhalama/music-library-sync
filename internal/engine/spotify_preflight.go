@@ -18,6 +18,8 @@ import (
 
 	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/config"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 var spotifyIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{10,32}$`)
@@ -676,6 +678,9 @@ func scanLocalMediaTitlePathIndex(root string) map[string][]string {
 		return index
 	}
 	_ = filepath.WalkDir(root, func(mediaPath string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && mediaPath != root && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
+		}
 		if walkErr != nil || d.IsDir() {
 			return nil
 		}
@@ -731,6 +736,9 @@ func spotifyStateTrackPresent(targetDir string, entry spotifyStateEntry, consume
 		return false
 	}
 	abs := filepath.Join(root, filepath.FromSlash(localPath))
+	if fileops.IsInStagingDir(abs) {
+		return false
+	}
 	info, err := os.Stat(abs)
 	if err != nil || info.IsDir() {
 		return false
