@@ -38,8 +38,9 @@ class Downloader:
         self.params = params
 
 class Extractor:
+    accepted = True
     def _verify_oauth_token(self, value):
-        if value == token:
+        if self.accepted:
             self.report_login()
     def report_login(self):
         pass
@@ -82,8 +83,15 @@ else:
 sc = Extractor()
 sc._verify_oauth_token(token)
 assert pathlib.Path(proof).is_file()
-sc._verify_oauth_token("guest")
+sc.accepted = False
+sc._verify_oauth_token(token)
 assert not pathlib.Path(proof).exists()
+try:
+    sc._verify_oauth_token("different-token")
+except ValueError:
+    pass
+else:
+    raise AssertionError("an alternate sign-in identity reached the extractor")
 
 opener = urllib.request.OpenerDirector()
 for target in ("https://untrusted.invalid", "https://api-v2.soundcloud.com.untrusted.invalid",
