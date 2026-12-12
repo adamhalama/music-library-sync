@@ -1125,7 +1125,7 @@ func (s *Syncer) runGenericAdapter(
 		}
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
-		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
+		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered && !stage.hasCompletionRecords() {
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
 			_ = s.Emitter.Emit(output.Event{
