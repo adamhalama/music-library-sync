@@ -33,6 +33,7 @@ type tuiConfigEditorTargetKind string
 const (
 	tuiConfigEditorTargetExplicit tuiConfigEditorTargetKind = "explicit"
 	tuiConfigEditorTargetUser     tuiConfigEditorTargetKind = "user"
+	tuiConfigEditorTargetProject  tuiConfigEditorTargetKind = "project"
 	tuiConfigEditorTargetNew      tuiConfigEditorTargetKind = "new"
 )
 
@@ -293,6 +294,9 @@ func (s *tuiConfigEditorSourceState) applyCompatibilityDefaults() {
 
 func (s *tuiConfigEditorSourceState) normalizeInteractiveCompatibility() {
 	if !tuiConfigEditorAdapterSupportedByType(s.Source.Type, s.Source.Adapter.Kind) {
+		if s.Source.Adapter.Kind != tuiConfigEditorDefaultAdapterKind(s.Source.Type) {
+			s.Source.Adapter.ExtraArgs = nil
+		}
 		s.Source.Adapter.Kind = tuiConfigEditorDefaultAdapterKind(s.Source.Type)
 	}
 	if s.Source.Adapter.Kind != "deemix" {
@@ -310,6 +314,16 @@ func (s *tuiConfigEditorSourceState) normalizeInteractiveCompatibility() {
 		s.Source.Sync.LocalIndexCache = nil
 	}
 	s.applyCompatibilityDefaults()
+}
+
+func (s *tuiConfigEditorSourceState) changeAdapterKind(kind string) {
+	if s.Source.Adapter.Kind != kind {
+		// Adapter arguments are engine-specific. An explicit adapter change
+		// must not carry flags from the previous engine into the new one.
+		s.Source.Adapter.ExtraArgs = nil
+	}
+	s.Source.Adapter.Kind = kind
+	s.normalizeInteractiveCompatibility()
 }
 
 func (s *tuiConfigEditorSourceState) syncAdapterEditorState() {
@@ -333,7 +347,14 @@ func tuiResolveConfigEditorTargetPath(app *AppContext) (string, tuiConfigEditorT
 		return path, tuiConfigEditorTargetExplicit, err
 	}
 	path, err := config.SelectPath("", "")
-	return path, tuiConfigEditorTargetUser, err
+	if err != nil {
+		return path, tuiConfigEditorTargetUser, err
+	}
+	wd, wdErr := os.Getwd()
+	if wdErr == nil && path == config.ProjectConfigPath(wd) {
+		return path, tuiConfigEditorTargetProject, nil
+	}
+	return path, tuiConfigEditorTargetUser, nil
 }
 
 func (m *tuiConfigEditorModel) revalidate() {
@@ -650,6 +671,12 @@ func (m tuiConfigEditorModel) updateDefaultsPhase(msg tea.KeyMsg) (tuiConfigEdit
 		return m.performSave()
 	case "enter":
 		switch m.defaultsCursor {
+		case 0:
+			if m.version != 2 {
+				m.version = 2
+				m.dirty = true
+				m.revalidate()
+			}
 		case 1:
 			m.startEdit("defaults.state_dir", "Edit State Dir", m.defaults.StateDir)
 		case 2:
@@ -794,8 +821,7 @@ func (m *tuiConfigEditorModel) applySourceFieldAction(fields []tuiConfigEditorFo
 			return true
 		}
 	case "source.adapter.kind":
-		state.Source.Adapter.Kind = tuiConfigEditorNextAdapter(state.Source)
-		state.normalizeInteractiveCompatibility()
+		state.changeAdapterKind(tuiConfigEditorNextAdapter(state.Source))
 	case "source.adapter.extra_args":
 		if !fromSpace {
 			m.startEdit(field.Key, "Edit Adapter Extra Args", strings.Join(state.Source.Adapter.ExtraArgs, ", "))

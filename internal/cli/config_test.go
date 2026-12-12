@@ -149,6 +149,54 @@ func TestAdapterChangeClearsIncompatibleSettings(t *testing.T) {
 	}
 }
 
+func TestAdapterChangeClearsEngineArguments(t *testing.T) {
+	state := tuiConfigEditorSourceState{Source: config.Source{
+		Type:    config.SourceTypeSoundCloud,
+		Adapter: config.AdapterSpec{Kind: "scdl", ExtraArgs: []string{"--no-overwrites"}},
+	}}
+	state.changeAdapterKind("scdl-freedl")
+	if len(state.Source.Adapter.ExtraArgs) != 0 {
+		t.Fatalf("expected adapter arguments to be cleared, got %v", state.Source.Adapter.ExtraArgs)
+	}
+}
+
+func TestUnsupportedVersionCanBeRecovered(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := "version: 3\ndefaults:\n  state_dir: " + filepath.Join(t.TempDir(), "state") + "\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newTUIConfigEditorModel(&AppContext{Opts: GlobalOptions{ConfigPath: path}})
+	if m.version != 3 || len(m.validationProblems) == 0 {
+		t.Fatalf("expected unsupported version validation, got version=%d problems=%v", m.version, m.validationProblems)
+	}
+	m.defaultsCursor = 0
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.version != 2 || len(m.validationProblems) != 0 {
+		t.Fatalf("expected version recovery, got version=%d problems=%v", m.version, m.validationProblems)
+	}
+}
+
+func TestEditorLabelsProjectTarget(t *testing.T) {
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(wd)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
+	if err := os.WriteFile("udl.yaml", []byte("version: 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newTUIConfigEditorModel(&AppContext{})
+	if m.targetKind != tuiConfigEditorTargetProject {
+		t.Fatalf("expected project target, got %q", m.targetKind)
+	}
+}
+
 func TestInitSelectsExistingProject(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("UDL_CONFIG", "")

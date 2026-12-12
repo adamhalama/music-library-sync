@@ -314,7 +314,7 @@ func (m tuiConfigEditorModel) defaultsBody(layout tuiShellLayout) string {
 	}
 	cursor := m.defaultsCursor
 	fields := []string{
-		m.renderCursorLine(cursor == 0, "version", strconv.Itoa(m.version), true),
+		m.renderCursorLine(cursor == 0, "version", strconv.Itoa(m.version), m.version == 1 || m.version == 2),
 		m.renderCursorLine(cursor == 1, "defaults.state_dir", m.defaults.StateDir, false),
 		m.renderCursorLine(cursor == 2, "defaults.archive_file", m.defaults.ArchiveFile, false),
 		m.renderCursorLine(cursor == 3, "defaults.threads", strconv.Itoa(m.defaults.Threads), false),
@@ -324,6 +324,9 @@ func (m tuiConfigEditorModel) defaultsBody(layout tuiShellLayout) string {
 	}
 	resolvedStateDir, _ := config.ExpandPath(m.defaults.StateDir)
 	notes := []string{"enter: edit/apply", "space: toggle bool", "Move to `Continue to Sources` and press enter to advance."}
+	if m.version != 1 && m.version != 2 {
+		notes = append(notes, "Press enter on version to recover this file as version 2.")
+	}
 	sections := []string{
 		renderPlanSection("Defaults", fields, width),
 		renderPlanSection("Resolved Paths", []string{
