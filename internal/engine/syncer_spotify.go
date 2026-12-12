@@ -406,19 +406,13 @@ func (s *Syncer) runSpotifyDeemix(
 			if err != nil {
 				if media {
 					publicationErr = errors.Join(publicationErr, fmt.Errorf("%s: %w", rel, err))
-				} else {
-					s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
 				}
+				s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
 				continue
 			}
 			if media && localPath == "" {
 				localPath = filepath.ToSlash(rel)
 			}
-		}
-		if publicationErr != nil {
-			sourceFailed = true
-			sourceFailureMessage = fmt.Sprintf("[%s] failed to publish deemix media: %v", source.ID, publicationErr)
-			break
 		}
 		if localPath == "" {
 			if mediaClashes > 0 && mediaClashes == mediaCount {
@@ -470,6 +464,11 @@ func (s *Syncer) runSpotifyDeemix(
 				flow.Parser.OnStdoutLine(doneMessage)
 				s.flushFlowParser(&flow, source)
 			}
+		}
+		if publicationErr != nil {
+			sourceFailed = true
+			sourceFailureMessage = fmt.Sprintf("[%s] failed to publish deemix media: %v", source.ID, publicationErr)
+			break
 		}
 	}
 
