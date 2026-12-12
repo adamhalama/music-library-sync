@@ -162,7 +162,7 @@ func TestAdapterChangeClearsEngineArguments(t *testing.T) {
 
 func TestUnsupportedVersionCanBeRecovered(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	raw := "version: 3\ndefaults:\n  state_dir: " + filepath.Join(t.TempDir(), "state") + "\n"
+	raw := "version: 3\ndefaults:\n  state_dir: " + filepath.Join(t.TempDir(), "state") + "\nsources:\n  - id: likes\n    type: soundcloud\n    enabled: true\n    target_dir: /tmp/music\n    url: https://soundcloud.com/example\n    adapter:\n      kind: scdl\n"
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +170,7 @@ func TestUnsupportedVersionCanBeRecovered(t *testing.T) {
 	if m.version != 3 || len(m.validationProblems) == 0 {
 		t.Fatalf("expected unsupported version validation, got version=%d problems=%v", m.version, m.validationProblems)
 	}
+	m.phase = tuiConfigEditorPhaseDefaults
 	m.defaultsCursor = 0
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.version != 2 || len(m.validationProblems) != 0 {
