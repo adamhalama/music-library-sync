@@ -445,12 +445,16 @@ func loadRekordboxSyncConfig(app *AppContext, base config.Config) (syncconfig.Co
 }
 
 func configWithRekordboxSyncDefaults(base config.Config, rb syncconfig.Config) config.Config {
-	base.Rekordbox = &config.RekordboxConfig{
+	merged := &config.RekordboxConfig{
 		DBDir:      rb.Defaults.DBDir,
 		PythonBin:  rb.Defaults.PythonBin,
 		PythonPath: rb.Defaults.PythonPath,
 		BackupDir:  rb.Defaults.BackupDir,
 	}
+	if base.Rekordbox != nil {
+		merged.Analysis = base.Rekordbox.Analysis
+	}
+	base.Rekordbox = merged
 	return base
 }
 

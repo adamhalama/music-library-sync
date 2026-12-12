@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,13 @@ type RekordboxAnalysisRequest struct {
 	All, Reanalyse, DryRun, AllowRunningOnCopy        bool
 	backupTaken                                       string
 	Mode, KeyNotation                                 string
+	bpmMin, bpmMax                                    float64
+}
+
+// AnalyserCall is one run of udl-rbl-analyse.
+type AnalyserCall struct {
+	Bin, Audio, Mode, Out, Existing, Notation string
+	BPMMin, BPMMax                            float64
 }
 
 type AnalysisTrackResult struct {
@@ -66,6 +74,10 @@ func (u RekordboxAnalysisUseCase) normalized(req RekordboxAnalysisRequest) (Reko
 	if req.Mode != "rbxport" && req.Mode != "rekordbox" {
 		return req, fmt.Errorf("--mode must be rbxport or rekordbox")
 	}
+	req.bpmMin, req.bpmMax = req.Config.AnalysisBPMRange()
+	if err := config.ValidateAnalysisBPMRange(req.bpmMin, req.bpmMax); err != nil {
+		return req, err
+	}
 	if req.KeyNotation == "" {
 		req.KeyNotation = "auto"
 	}
@@ -100,7 +112,7 @@ type RekordboxAnalysisUseCase struct {
 	Bridge       RekordboxAnalysisBridge
 	CheckClosed  func(context.Context, string) error
 	CreateBackup func(context.Context, string, string, time.Time) (string, error)
-	RunAnalyser  func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error)
+	RunAnalyser  func(context.Context, AnalyserCall) (bridge.AnalysisResult, error)
 	Now          func() time.Time
 }
 
@@ -201,7 +213,7 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 			row.Reason = err.Error()
 			continue
 		}
-		result, err := u.runAnalyser(ctx, analyser, row.Content.Path, req.Mode, out, row.Content.ExistingDir, planned.KeyNotation)
+		result, err := u.runAnalyser(ctx, AnalyserCall{Bin: analyser, Audio: row.Content.Path, Mode: req.Mode, Out: out, Existing: row.Content.ExistingDir, Notation: planned.KeyNotation, BPMMin: req.bpmMin, BPMMax: req.bpmMax})
 		if err == nil {
 			err = validateAnalysisResult(result, req.Mode)
 		}
@@ -270,15 +282,11 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	return planned, nil
 }
 
-func (u RekordboxAnalysisUseCase) runAnalyser(ctx context.Context, bin, audio, mode, out, existing, notation string) (bridge.AnalysisResult, error) {
+func (u RekordboxAnalysisUseCase) runAnalyser(ctx context.Context, call AnalyserCall) (bridge.AnalysisResult, error) {
 	if u.RunAnalyser != nil {
-		return u.RunAnalyser(ctx, bin, audio, mode, out, existing, notation)
+		return u.RunAnalyser(ctx, call)
 	}
-	args := []string{"--audio", audio, "--mode", mode, "--out", out, "--key-notation", notation}
-	if existing != "" {
-		args = append(args, "--existing", existing)
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, call.Bin, analyserArgs(call)...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -290,6 +298,15 @@ func (u RekordboxAnalysisUseCase) runAnalyser(ctx context.Context, bin, audio, m
 		return result, fmt.Errorf("decode analyser output: %w", err)
 	}
 	return result, nil
+}
+
+func analyserArgs(call AnalyserCall) []string {
+	args := []string{"--audio", call.Audio, "--mode", call.Mode, "--out", call.Out, "--key-notation", call.Notation,
+		"--bpm-min", strconv.FormatFloat(call.BPMMin, 'f', -1, 64), "--bpm-max", strconv.FormatFloat(call.BPMMax, 'f', -1, 64)}
+	if call.Existing != "" {
+		args = append(args, "--existing", call.Existing)
+	}
+	return args
 }
 
 func checkAnalysisLibraryLinks(dbDir string) error {

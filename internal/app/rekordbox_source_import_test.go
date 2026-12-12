@@ -495,13 +495,26 @@ func TestSourceImportRejectsInvalidAnalysisBeforeWriting(t *testing.T) {
 	req.Analyser = filepath.Join(t.TempDir(), "missing-analyser")
 	for _, tc := range []struct {
 		mode, notation, wantError string
+		bpmMin                    float64
 	}{
 		{wantError: "resolve analyser"},
 		{mode: "invalid", wantError: "--analysis-mode"},
 		{notation: "invalid", wantError: "invalid key notation"},
+		{bpmMin: 250, wantError: "BPM range"},
 	} {
 		t.Run(tc.wantError, func(t *testing.T) {
 			req.AnalysisMode, req.KeyNotation = tc.mode, tc.notation
+			if tc.bpmMin != 0 {
+				min := tc.bpmMin
+				cfg := req.Config
+				rb := config.RekordboxConfig{}
+				if cfg.Rekordbox != nil {
+					rb = *cfg.Rekordbox
+				}
+				rb.Analysis.BPMMin = &min
+				cfg.Rekordbox = &rb
+				req.Config = cfg
+			}
 			result, err := use.Apply(context.Background(), req, plan)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("expected %q, got %v", tc.wantError, err)

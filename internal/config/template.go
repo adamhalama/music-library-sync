@@ -76,6 +76,11 @@ sources:
 #   python_bin: ""
 #   python_path: ""
 #   backup_dir: "~/Music/udl-rekordbox-backups"
+#   # BPM range for udl's analysis (rekordbox analyse, import --analyse).
+#   # Default 108-215, Rekordbox's own setting; allowed 40-300.
+#   analysis:
+#     bpm_min: 108
+#     bpm_max: 215
 #   playlist_sync:
 #     jobs:
 #       - id: "apple-favourites"

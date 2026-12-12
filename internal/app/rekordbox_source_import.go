@@ -512,7 +512,7 @@ func (req RekordboxSourceImportRequest) validateAnalysisOptions() error {
 	if req.KeyNotation != "" && req.KeyNotation != "auto" && req.KeyNotation != "classic" && req.KeyNotation != "alphanumeric" {
 		return fmt.Errorf("invalid key notation")
 	}
-	return nil
+	return config.ValidateAnalysisBPMRange(req.Config.AnalysisBPMRange())
 }
 
 func (u RekordboxSourceImportUseCase) createBackup(ctx context.Context, dbDir, backupRoot string, now time.Time) (string, error) {

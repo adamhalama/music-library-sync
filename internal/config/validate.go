@@ -198,6 +198,10 @@ func validateRekordboxConfig(rb *RekordboxConfig) []string {
 		}
 	}
 
+	if err := ValidateAnalysisBPMRange(Config{Rekordbox: rb}.AnalysisBPMRange()); err != nil {
+		problems = append(problems, err.Error())
+	}
+
 	seenJobs := map[string]struct{}{}
 	for _, job := range rb.PlaylistSync.Jobs {
 		if strings.TrimSpace(job.ID) == "" {

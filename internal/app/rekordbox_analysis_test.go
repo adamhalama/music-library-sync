@@ -36,7 +36,7 @@ func analysisReq(t *testing.T, b *analysisBridgeFake) (RekordboxAnalysisUseCase,
 		CreateBackup: func(context.Context, string, string, time.Time) (string, error) {
 			return filepath.Join(dir, "backup"), nil
 		},
-		RunAnalyser: func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error) {
+		RunAnalyser: func(context.Context, AnalyserCall) (bridge.AnalysisResult, error) {
 			return bridge.AnalysisResult{BPM: 128, Key: "Ebm", Mode: "rbxport", AnalyserVersion: "rev", DurationSeconds: 180, Files: []string{"ANLZ0000.DAT", "ANLZ0000.EXT", "ANLZ0000.2EX"}}, nil
 		},
 	}
@@ -85,7 +85,7 @@ func TestAnalysisFailureIsolation(t *testing.T) {
 	u, r := analysisReq(t, b)
 	r.ContentIDs = []string{"1", "2"}
 	calls := 0
-	u.RunAnalyser = func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error) {
+	u.RunAnalyser = func(context.Context, AnalyserCall) (bridge.AnalysisResult, error) {
 		calls++
 		if calls == 2 {
 			return bridge.AnalysisResult{}, errors.New("decode")
@@ -115,7 +115,7 @@ func TestAnalysisFailedRecoveryStopsWithBackupHint(t *testing.T) {
 	}}
 	u, r := analysisReq(t, b)
 	r.ContentIDs = []string{"1", "2"}
-	u.RunAnalyser = func(context.Context, string, string, string, string, string, string) (bridge.AnalysisResult, error) {
+	u.RunAnalyser = func(context.Context, AnalyserCall) (bridge.AnalysisResult, error) {
 		return bridge.AnalysisResult{BPM: 128, Mode: "rbxport", AnalyserVersion: "r", DurationSeconds: 1, Files: []string{"ANLZ0000.DAT", "ANLZ0000.EXT", "ANLZ0000.2EX"}}, nil
 	}
 	p, e := u.Plan(context.Background(), r)
@@ -246,3 +246,65 @@ printf '%s' '{"bpm":128,"key":"Ebm","mode":"rbxport","analyser_version":"rev","d
 		t.Fatalf("%+v", b.applied.Rows)
 	}
 }
+
+func TestAnalysisPassesConfiguredBPMRange(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cfg      config.Config
+		min, max float64
+	}{
+		{"default", config.Config{}, 108, 215},
+		{"configured", config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: bpmPtr(70), BPMMax: bpmPtr(180)}}}, 70, 180},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}}}, response: bridge.AnalysisApplyResponse{Rows: []bridge.AnalysisAppliedRow{{ID: "1"}}}}
+			u, r := analysisReq(t, b)
+			r.Config = tc.cfg
+			var got []AnalyserCall
+			u.RunAnalyser = func(_ context.Context, call AnalyserCall) (bridge.AnalysisResult, error) {
+				got = append(got, call)
+				return bridge.AnalysisResult{BPM: 128, Mode: "rbxport", AnalyserVersion: "r", DurationSeconds: 1, Files: []string{"ANLZ0000.DAT", "ANLZ0000.EXT", "ANLZ0000.2EX"}}, nil
+			}
+			p, err := u.Plan(context.Background(), r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u.Apply(context.Background(), r, p); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].BPMMin != tc.min || got[0].BPMMax != tc.max {
+				t.Fatalf("analyser calls %+v", got)
+			}
+		})
+	}
+}
+
+func TestAnalysisRejectsInvalidBPMRangeBeforeWriting(t *testing.T) {
+	b := &analysisBridgeFake{inspect: bridge.AnalysisInspectResponse{Contents: []bridge.AnalysisContent{{ID: "1", Path: "/tmp/a.mp3"}}}}
+	u, r := analysisReq(t, b)
+	r.Config = config.Config{Rekordbox: &config.RekordboxConfig{Analysis: config.RekordboxAnalysisConfig{BPMMin: bpmPtr(200), BPMMax: bpmPtr(150)}}}
+	backups := 0
+	u.CreateBackup = func(context.Context, string, string, time.Time) (string, error) { backups++; return "", nil }
+	if _, err := u.Plan(context.Background(), r); err == nil || !strings.Contains(err.Error(), "BPM range") {
+		t.Fatalf("expected BPM range error, got %v", err)
+	}
+	if _, err := u.Apply(context.Background(), r, RekordboxAnalysisResult{DBDir: r.DBDir, Tracks: []AnalysisTrackResult{{Content: bridge.AnalysisContent{ID: "1", Path: "/tmp/a.mp3"}, Status: "ready"}}}); err == nil {
+		t.Fatal("apply accepted an invalid BPM range")
+	}
+	if backups != 0 || len(b.applied.Rows) != 0 {
+		t.Fatalf("wrote despite invalid range: backups=%d rows=%d", backups, len(b.applied.Rows))
+	}
+}
+
+func TestAnalyserArgsCarryBPMRange(t *testing.T) {
+	args := strings.Join(analyserArgs(AnalyserCall{Bin: "x", Audio: "a.mp3", Mode: "rbxport", Out: "/o", Notation: "classic", BPMMin: 108, BPMMax: 215.5}), " ")
+	if !strings.Contains(args, "--bpm-min 108 --bpm-max 215.5") || strings.Contains(args, "--existing") {
+		t.Fatalf("args %q", args)
+	}
+	args = strings.Join(analyserArgs(AnalyserCall{Existing: "/e", BPMMin: 70, BPMMax: 180}), " ")
+	if !strings.Contains(args, "--existing /e") {
+		t.Fatalf("args %q", args)
+	}
+}
+
+func bpmPtr(v float64) *float64 { return &v }
