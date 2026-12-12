@@ -7,6 +7,7 @@ import (
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/librarysync"
 	"github.com/jaa/update-downloads/internal/output"
 	"github.com/jaa/update-downloads/internal/songchange"
 )
@@ -41,7 +42,7 @@ func (u SyncUseCase) Run(ctx context.Context, cfg config.Config, req SyncRequest
 	}
 
 	syncer := engine.NewSyncer(u.Registry, u.Runner, u.Emitter)
-	return syncer.Sync(ctx, cfg, engine.SyncOptions{
+	result, err := syncer.Sync(ctx, cfg, engine.SyncOptions{
 		SourceIDs:          req.SourceIDs,
 		DryRun:             req.DryRun,
 		TimeoutOverride:    req.TimeoutOverride,
@@ -71,4 +72,32 @@ func (u SyncUseCase) Run(ctx context.Context, cfg config.Config, req SyncRequest
 		},
 		TrackStatus: req.TrackStatus,
 	})
+	if err == nil && ctx.Err() == nil && !req.DryRun && !result.Interrupted &&
+		result.Succeeded > 0 && result.Failed == 0 && result.DependencyFailures == 0 &&
+		cfg.LibrarySync != nil && cfg.LibrarySync.Navidrome.ScanAfterSync {
+		u.scanAfterSync(ctx, cfg)
+	}
+	return result, err
+}
+
+func (u SyncUseCase) scanAfterSync(ctx context.Context, cfg config.Config) {
+	emit := func(level output.Level, message string) {
+		if u.Emitter != nil {
+			_ = u.Emitter.Emit(output.Event{
+				Timestamp: time.Now(), Level: level, Event: "library_scan_after_sync", Message: message,
+			})
+		}
+	}
+	options := librarysync.ScanOptions{OnWait: func(message string) { emit(output.LevelInfo, message) }}
+	scanner, err := librarysync.NewScanner(cfg, options)
+	if err == nil {
+		var result librarysync.ScanResult
+		result, err = scanner.Run(ctx, options)
+		if result.Warning != "" {
+			emit(output.LevelWarn, result.Warning)
+		}
+	}
+	if err != nil {
+		emit(output.LevelWarn, fmt.Sprintf("Navidrome scan after sync failed: %v", err))
+	}
 }

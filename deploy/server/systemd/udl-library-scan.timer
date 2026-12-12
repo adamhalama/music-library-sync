@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for changes to the shared music library
+
+[Timer]
+OnCalendar=*-*-* *:00/2:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -19,10 +19,11 @@ type LoadOptions struct {
 }
 
 type fileConfig struct {
-	Version   *int                 `yaml:"version"`
-	Defaults  fileDefaults         `yaml:"defaults"`
-	Sources   *[]fileSource        `yaml:"sources"`
-	Rekordbox *fileRekordboxConfig `yaml:"rekordbox"`
+	Version     *int                 `yaml:"version"`
+	Defaults    fileDefaults         `yaml:"defaults"`
+	Sources     *[]fileSource        `yaml:"sources"`
+	Rekordbox   *fileRekordboxConfig `yaml:"rekordbox"`
+	LibrarySync *LibrarySyncConfig   `yaml:"library_sync"`
 }
 
 type fileDefaults struct {
@@ -159,6 +160,9 @@ func parseFileConfig(payload []byte, path string) (fileConfig, error) {
 }
 
 func applyFileConfig(cfg *Config, fc fileConfig) {
+	if fc.LibrarySync != nil {
+		cfg.LibrarySync = fc.LibrarySync
+	}
 	if fc.Version != nil {
 		cfg.Version = *fc.Version
 	}
