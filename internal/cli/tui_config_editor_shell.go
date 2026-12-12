@@ -113,7 +113,7 @@ func (m tuiConfigEditorModel) sourceItemTone(source config.Source) string {
 
 func (m tuiConfigEditorModel) shellBadges() []tuiBadge {
 	targetLabel := strings.ToUpper(string(m.targetKind))
-	if m.fileExists && m.targetKind != tuiConfigEditorTargetExplicit && m.targetKind != tuiConfigEditorTargetUser {
+	if m.fileExists && m.targetKind != tuiConfigEditorTargetExplicit && m.targetKind != tuiConfigEditorTargetUser && m.targetKind != tuiConfigEditorTargetProject {
 		targetLabel = "EXISTING"
 	}
 	validTone := "success"
