@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jaa/update-downloads/internal/auth"
+	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/exitcode"
 )
 
 type tuiScreen int
@@ -47,6 +50,8 @@ type tuiRootModel struct {
 	configModel         tuiConfigEditorModel
 	initModel           tuiInitModel
 	playlistChildActive bool
+	keptSongCount       int
+	songWorkflowFailure int
 }
 
 func newTUIRootModel(app *AppContext, debugMessages bool) tuiRootModel {
@@ -74,6 +79,23 @@ func (m tuiRootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastMsgType = fmt.Sprintf("%T", msg)
 	}
 	switch typed := msg.(type) {
+	case tuiSyncDoneMsg:
+		m.keptSongCount += len(typed.Result.KeptSongs)
+		switch {
+		case errors.Is(typed.Err, engine.ErrInterrupted):
+			m.recordSongWorkflowFailure(exitcode.Interrupted)
+		case typed.Err != nil:
+			m.recordSongWorkflowFailure(exitcode.RuntimeFailure)
+		case typed.Result.DependencyFailures > 0:
+			m.recordSongWorkflowFailure(exitcode.MissingDependency)
+		case typed.Result.Failed > 0:
+			m.recordSongWorkflowFailure(exitcode.RuntimeFailure)
+		}
+	case tuiFreeDLApplyMsg:
+		m.keptSongCount += len(typed.Result.Kept)
+		if typed.Result.Failed > 0 {
+			m.recordSongWorkflowFailure(exitcode.RuntimeFailure)
+		}
 	case tea.WindowSizeMsg:
 		m.width = typed.Width
 		m.height = typed.Height
@@ -337,4 +359,18 @@ func (m *tuiRootModel) refreshStartupAttention() {
 func (m tuiRootModel) View() string {
 	layout := newTUIShellLayout(m.width, m.height)
 	return renderTUIShell(m.shellState(layout), layout)
+}
+
+func (m *tuiRootModel) recordSongWorkflowFailure(code int) {
+	m.songWorkflowFailure = max(m.songWorkflowFailure, code)
+}
+
+func (m tuiRootModel) songWorkflowExit() error {
+	if m.songWorkflowFailure != 0 {
+		return withExitCode(m.songWorkflowFailure, fmt.Errorf("tui finished with failures and kept %d song file(s)", m.keptSongCount))
+	}
+	if m.keptSongCount > 0 {
+		return withExitCode(exitcode.PartialSuccess, fmt.Errorf("tui kept %d song file(s)", m.keptSongCount))
+	}
+	return nil
 }

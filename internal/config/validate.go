@@ -127,6 +127,10 @@ func validate(cfg Config, scope validateScope) error {
 				}
 			}
 
+			if err := ValidateDownloaderArgs(source); err != nil {
+				problems = append(problems, err.Error())
+			}
+
 			if source.Type == SourceTypeSpotify && strings.TrimSpace(source.StateFile) == "" {
 				problems = append(problems, fmt.Sprintf("source %q state_file is required for spotify", source.ID))
 			}
@@ -221,7 +225,7 @@ func validateRekordboxConfig(rb *RekordboxConfig) []string {
 func validateURL(raw string) error {
 	parsed, err := url.ParseRequestURI(raw)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid URL syntax")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https")

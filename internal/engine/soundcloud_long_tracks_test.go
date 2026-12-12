@@ -462,19 +462,19 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 				ran = true
 				if tc.writeTo != "" {
 					staged := adapter.source
-					if staged.TargetDir != source.TargetDir || staged.DownloadStageDir == "" || staged.DownloadArchivePath != resolvedArchive {
+					if staged.TargetDir != source.TargetDir || staged.DownloadStageDir == "" || staged.DownloadArchivePath == resolvedArchive || filepath.Dir(staged.DownloadArchivePath) != staged.DownloadStageDir {
 						t.Fatalf("unexpected cwd %q, stage %q or archive %q", staged.TargetDir, staged.DownloadStageDir, staged.DownloadArchivePath)
 					}
 					stagedAudio := filepath.Join(staged.DownloadStageDir, "track.m4a")
 					stageTestWrite(t, stagedAudio, "audio")
 					stageTestWrite(t, filepath.Join(staged.DownloadStageDir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", track.ID, stagedAudio))
+					wantFiles[archivePath] += "soundcloud 101\n"
 					if tc.writeTo == "state" {
 						stageTestWrite(t, staged.StateFile, wantFiles[statePath]+"soundcloud 101 "+stagedAudio+"\n")
 					} else {
-						wantFiles[archivePath] += "soundcloud 101\n"
 						stageTestWrite(t, staged.DownloadArchivePath, wantFiles[archivePath])
 					}
-					wantFiles[statePath] = "placeholder state\nsoundcloud 101 " + filepath.Join(resolvedTarget, "track.m4a") + "\n"
+					wantFiles[statePath] = "placeholder state\r\nsoundcloud 101 " + filepath.Join(resolvedTarget, "track.m4a") + "\n"
 				}
 				if tc.breakRun {
 					return ExecResult{ExitCode: 1, StderrTail: "ExistingVideoReached"}

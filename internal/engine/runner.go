@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -87,6 +88,14 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 
 	cmd := exec.CommandContext(runCtx, spec.Bin, spec.Args...)
 	cmd.Dir = spec.Dir
+	inheritSourceLock(ctx, cmd)
+	if spec.prepareCommand != nil {
+		cleanup, err := spec.prepareCommand(cmd)
+		if err != nil {
+			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
+		}
+		defer cleanup()
+	}
 	if spec.PrepareEnvironment != nil {
 		env, cleanup, err := spec.PrepareEnvironment(cmd.Environ())
 		if err != nil {
@@ -95,7 +104,6 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		defer cleanup()
 		cmd.Env = env
 	}
-	inheritSourceLock(ctx, cmd)
 	cmd.Stdin = r.Stdin
 	if spec.Stdin != nil {
 		cmd.Stdin = spec.Stdin
@@ -129,6 +137,12 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	}
 	stdoutSink = newLineObserverWriter(stdoutSink, joinLineObservers(abortForRateLimit, spec.StdoutObservers))
 	stderrSink = newLineObserverWriter(stderrSink, joinLineObservers(abortForRateLimit, spec.StderrObservers))
+	var stdoutRedactor, stderrRedactor *redactingOutput
+	if spec.RedactOutput != nil {
+		stdoutRedactor = &redactingOutput{dst: stdoutSink, redact: spec.RedactOutput}
+		stderrRedactor = &redactingOutput{dst: stderrSink, redact: spec.RedactOutput}
+		stdoutSink, stderrSink = stdoutRedactor, stderrRedactor
+	}
 	cmd.Stdout = stdoutSink
 	cmd.Stderr = stderrSink
 
@@ -154,6 +168,10 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		if err == nil {
 			err = terminationErr
 		}
+	}
+	if stdoutRedactor != nil {
+		_ = stdoutRedactor.flush()
+		_ = stderrRedactor.flush()
 	}
 	flushWriterIfSupported(r.Stdout)
 	flushWriterIfSupported(r.Stderr)
@@ -194,6 +212,33 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 
 	result.ExitCode = 1
 	return result
+}
+
+// Buffer through a line boundary so a token split across subprocess writes
+// is masked before it reaches any output writer, observer, or failure tail.
+type redactingOutput struct {
+	dst    io.Writer
+	redact func(string) string
+	buffer []byte
+}
+
+func (w *redactingOutput) Write(p []byte) (int, error) {
+	w.buffer = append(w.buffer, p...)
+	if end := bytes.LastIndexAny(w.buffer, "\r\n") + 1; end > 0 {
+		_, err := io.WriteString(w.dst, w.redact(string(w.buffer[:end])))
+		w.buffer = append(w.buffer[:0], w.buffer[end:]...)
+		return len(p), err
+	}
+	return len(p), nil
+}
+
+func (w *redactingOutput) flush() error {
+	if len(w.buffer) == 0 {
+		return nil
+	}
+	_, err := io.WriteString(w.dst, w.redact(string(w.buffer)))
+	w.buffer = nil
+	return err
 }
 
 func flushWriterIfSupported(w io.Writer) {

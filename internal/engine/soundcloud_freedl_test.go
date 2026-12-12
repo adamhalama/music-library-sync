@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -277,5 +278,23 @@ func TestAppendSoundCloudFreeDLStuckRecordWritesJSONL(t *testing.T) {
 	}
 	if decoded.TrackID != "111" || decoded.Stage != "browser-launch" {
 		t.Fatalf("unexpected decoded record: %+v", decoded)
+	}
+}
+
+func TestBrowserDownloadCopyRefusesExistingDestination(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "download.mp3")
+	destination := filepath.Join(dir, "existing.mp3")
+	for path, content := range map[string]string{source: "download", destination: "original"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := copyBrowserDownload(source, destination); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copy over original returned %v", err)
+	}
+	content, err := os.ReadFile(destination)
+	if err != nil || string(content) != "original" {
+		t.Fatalf("original destination = %q, %v", content, err)
 	}
 }

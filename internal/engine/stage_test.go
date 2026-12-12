@@ -483,16 +483,16 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	external := filepath.Join(t.TempDir(), "outside.mp3")
 	stageTestWrite(t, external, "outside audio")
 	fmt.Fprintf(&completed, "%q\t%q\n", "99", external)
-	stageTestWrite(t, stage.statePath, "soundcloud 99 "+external+"\n")
-	stageTestWrite(t, stage.archivePath, archive.String()+"soundcloud 99\n")
+	stageTestWrite(t, filepath.Join(stage.dir, scdlPrivateState), "soundcloud 99 "+external+"\n")
+	stageTestWrite(t, filepath.Join(stage.dir, scdlPrivateArchive), archive.String()+"soundcloud 99\n")
 	stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), completed.String())
 	if err := stage.saveArchiveBaseline(); err != nil {
 		t.Fatal(err)
 	}
-	if publishErr, reconcileErr := stage.finish(syncer, source.ID, true); !errors.Is(publishErr, errSCDLCompletedOutsideStage) || !strings.Contains(publishErr.Error(), external) || reconcileErr != nil {
-		t.Fatalf("finish stage: publish = %v, reconcile = %v", publishErr, reconcileErr)
+	if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); !errors.Is(err, errSCDLCompletedOutsideStage) || !strings.Contains(err.Error(), external) || stage.retain {
+		t.Fatalf("finish stage: %v", err)
 	}
-	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
+	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, scdlStageControls...)
 	for _, name := range finished {
 		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
 			t.Error(err)
@@ -874,6 +874,125 @@ func TestPlannedSCDLUsesCompletionRecordsWithoutProgress(t *testing.T) {
 				t.Errorf("archive = %q", got)
 			}
 			assertNoDownloadStages(t, target)
+		})
+	}
+}
+
+func TestRecoverOrdinarySCDLPartialPublication(t *testing.T) {
+	for _, failure := range []string{"state", "archive", "changed destination"} {
+		t.Run(failure, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "publication")
+			source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			defaults := config.Defaults{StateDir: stateDir}
+			stage, err := openSCDLDownloadStage(source, defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := filepath.Join(target, "track.mp3")
+			stageTestWrite(t, original, "other track")
+			staged := filepath.Join(stage.dir, "track.mp3")
+			stageTestWrite(t, staged, "new track")
+			stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", staged))
+			blocked := stage.archivePath
+			if failure == "state" {
+				blocked = stage.statePath
+			}
+			if err := os.Mkdir(blocked, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			syncer := NewSyncer(nil, noOpRunner{}, nil)
+			if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err == nil || !stage.retain {
+				t.Fatalf("publication succeeded despite blocked %s or did not retain its stage: %v", failure, err)
+			}
+			published := filepath.Join(stage.target, "track (1).mp3")
+			if stageTestRead(t, published) != "new track" || stageTestRead(t, staged) != "new track" || stageTestRead(t, original) != "other track" {
+				t.Fatal("publication failed to retain the staged identity or changed the existing track")
+			}
+			if err := os.Remove(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if failure == "changed destination" {
+				if err := os.Remove(published); err != nil {
+					t.Fatal(err)
+				}
+				stageTestWrite(t, published, "external replacement")
+				err := syncer.recoverDownloadStages(defaults, source, true)
+				if err == nil || !strings.Contains(err.Error(), "destination changed") || stageTestRead(t, published) != "external replacement" {
+					t.Fatalf("recovery touched the replaced file or missed the change: %v", err)
+				}
+				stageTestAbsent(t, filepath.Join(stage.target, "track (2).mp3"))
+				return
+			}
+			// A gap in the numbering must not cause another publication on retry.
+			if err := os.Remove(original); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertNoDownloadStages(t, target)
+			stageTestAbsent(t, original)
+			stageTestAbsent(t, filepath.Join(stage.target, "track (2).mp3"))
+			if stageTestRead(t, published) != "new track" ||
+				stageTestRead(t, stage.statePath) != "soundcloud 20 "+published+"\n" ||
+				stageTestRead(t, stage.archivePath) != "soundcloud 20\n" {
+				t.Fatal("retry did not commit exactly one file, state row and archive record")
+			}
+		})
+	}
+}
+
+func TestRecoverPartiallyCleanedSCDLStage(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy marker: %t", legacy), func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "cleanup")
+			source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			defaults := config.Defaults{StateDir: stateDir}
+			stage, err := openSCDLDownloadStage(source, defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged := filepath.Join(stage.dir, "track.mp3")
+			stageTestWrite(t, staged, "new track")
+			stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", staged))
+			syncer := NewSyncer(nil, noOpRunner{}, nil)
+			if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err != nil {
+				t.Fatal(err)
+			}
+			stageTestAbsent(t, staged)
+			journal := filepath.Join(stage.dir, scdlPublicationsDir)
+			if legacy {
+				if err := os.Rename(filepath.Join(stage.dir, scdlStageCleanup), filepath.Join(journal, scdlPublicationComplete)); err != nil {
+					t.Fatal(err)
+				}
+				if resumed, err := syncer.resumeSCDLPublications(stage.downloadStage, source, defaults); err != nil || !resumed {
+					t.Fatalf("legacy completion was not recognized: %v, %v", resumed, err)
+				}
+			}
+			// Leave the journal directory and completion report but remove a
+			// journal entry and the baseline, as an interrupted cleanup can.
+			for _, path := range []string{filepath.Join(journal, "20"), filepath.Join(stage.dir, scdlArchiveBaselineFile)} {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other := filepath.Join(stage.target, ".udl-stage-sample-other-123", "other.mp3")
+			stageTestWrite(t, other, "another source")
+			for range 2 {
+				if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stageTestAbsent(t, stage.dir)
+			published := filepath.Join(stage.target, "track.mp3")
+			stageTestAbsent(t, filepath.Join(stage.target, "track (1).mp3"))
+			if stageTestRead(t, other) != "another source" || stageTestRead(t, published) != "new track" ||
+				stageTestRead(t, stage.statePath) != "soundcloud 20 "+published+"\n" ||
+				stageTestRead(t, stage.archivePath) != "soundcloud 20\n" {
+				t.Fatal("cleanup changed committed records or another source")
+			}
 		})
 	}
 }

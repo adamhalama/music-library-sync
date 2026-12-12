@@ -32,16 +32,25 @@ type tuiSyncInteraction struct {
 }
 
 func (i *tuiSyncInteraction) Confirm(prompt string, defaultYes bool) (bool, error) {
+	return i.confirm(prompt, defaultYes, false)
+}
+
+func (i *tuiSyncInteraction) confirmSongChanges(prompt string, _ bool) (bool, error) {
+	return i.confirm(prompt, false, true)
+}
+
+func (i *tuiSyncInteraction) confirm(prompt string, defaultYes, songChanges bool) (bool, error) {
 	if i == nil || i.ch == nil {
 		return defaultYes, nil
 	}
 	reply := make(chan tuiPromptResult, 1)
 	i.ch <- tuiPromptRequestMsg{
-		Kind:       tuiPromptKindConfirm,
-		SourceID:   sourceIDFromPrompt(prompt),
-		Prompt:     prompt,
-		DefaultYes: defaultYes,
-		Reply:      reply,
+		Kind:        tuiPromptKindConfirm,
+		SourceID:    sourceIDFromPrompt(prompt),
+		Prompt:      prompt,
+		DefaultYes:  defaultYes,
+		SongChanges: songChanges,
+		Reply:       reply,
 	}
 	result := <-reply
 	if result.Err != nil {

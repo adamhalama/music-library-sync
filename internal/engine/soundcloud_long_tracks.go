@@ -38,7 +38,13 @@ func lookupSoundCloudTrackDuration(ctx context.Context, track soundCloudRemoteTr
 	defer cancel()
 	args := []string{"--ignore-config", "--skip-download", "--no-playlist", "--playlist-items", "1",
 		"--print", "%(id)s\t%(duration)s\t%(title)s", "--", track.URL}
-	output, err := exec.CommandContext(ctx, "yt-dlp", args...).Output()
+	var output []byte
+	var err error
+	if signIn := soundCloudSignInFromContext(ctx); signIn.token != "" {
+		output, _, err = signIn.lookup(ctx, track.URL, "%(id)s\t%(duration)s\t%(title)s", "--no-playlist", "--playlist-items", "1")
+	} else {
+		output, err = exec.CommandContext(ctx, "yt-dlp", args...).Output()
+	}
 	if err != nil {
 		return 0, ""
 	}
