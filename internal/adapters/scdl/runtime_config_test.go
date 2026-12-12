@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,43 @@ import (
 	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/engine"
 )
+
+func TestSCDLRunUsesAbsoluteConfigWithRelativeTMPDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TMPDIR and shell test are POSIX-specific")
+	}
+	source, _ := setupSCDLTest(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relativeRoot, err := filepath.Rel(cwd, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SCDL_CLIENT_ID", "resolved-id")
+	t.Setenv("TMPDIR", relativeRoot)
+
+	result := (&engine.SubprocessRunner{}).Run(context.Background(), engine.ExecSpec{
+		Bin:  "/bin/sh",
+		Args: []string{"-c", `printf '%s\n' "$XDG_CONFIG_HOME"`},
+		Dir:  source.TargetDir,
+		PrepareEnvironment: func(env []string) ([]string, func(), error) {
+			return prepareEnvironment(env, source.TargetDir)
+		},
+	})
+	if result.ExitCode != 0 {
+		t.Fatalf("child failed: %+v", result)
+	}
+	configHome := strings.TrimSpace(result.StdoutTail)
+	if !filepath.IsAbs(configHome) || filepath.Dir(configHome) != root {
+		t.Errorf("child XDG_CONFIG_HOME = %q, want an absolute directory under %q", configHome, root)
+	}
+}
 
 func writeTestSCDLConfig(t *testing.T, root, contents string) string {
 	t.Helper()

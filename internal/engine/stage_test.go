@@ -823,3 +823,57 @@ func TestSCDLCompletionOutsideStageFailsSourceAndKeepsPublishedTrack(t *testing.
 		})
 	}
 }
+
+func TestPlannedSCDLUsesCompletionRecordsWithoutProgress(t *testing.T) {
+	for _, name := range []string{"completed", "escaped"} {
+		t.Run(name, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "quiet")
+			source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, TargetDir: target,
+				URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}}
+			escape := filepath.Join(t.TempDir(), "escape.m4a")
+			stageTestWrite(t, filepath.Join(stateDir, source.StateFile), "")
+			runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+				dir, state, archive := spec.Args[2], spec.Args[3], spec.Args[4]
+				audio := filepath.Join(dir, "track.m4a")
+				stageTestWrite(t, audio, "staged audio")
+				stateRows := "soundcloud 21 " + audio + "\n"
+				archiveRows := "soundcloud 21\n"
+				completions := fmt.Sprintf("%q\t%q\n", "21", audio)
+				if name == "escaped" {
+					stageTestWrite(t, escape, "outside audio")
+					stateRows += "soundcloud 20 " + escape + "\n"
+					archiveRows += "soundcloud 20\n"
+					completions += fmt.Sprintf("%q\t%q\n", "20", escape)
+				}
+				stageTestWrite(t, state, stateRows)
+				stageTestWrite(t, archive, archiveRows)
+				stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), completions)
+				return ExecResult{}
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(nil, runner, events)
+			outcome := syncer.runSoundCloudSCDL(context.Background(), cfg, source, stagedSCDLTestAdapter{}, source,
+				&SoundCloudPreflight{PlannedDownloadCount: 1}, nil, soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{Plan: true})
+			if name == "escaped" {
+				if outcome.Failed != 1 || outcome.Succeeded != 0 ||
+					!stageTestEvent(events.events, output.LevelError, "completed scdl path is outside the stage") {
+					t.Errorf("expected an escaped-path failure, got %+v, events: %+v", outcome, events.events)
+				}
+			} else if outcome.Succeeded != 1 || outcome.Failed != 0 {
+				t.Errorf("expected success, got %+v, events: %+v", outcome, events.events)
+			}
+			final := filepath.Join(stageTestCanonical(t, target), "track.m4a")
+			if got := stageTestRead(t, final); got != "staged audio" {
+				t.Errorf("published file = %q", got)
+			}
+			if got := stageTestRead(t, filepath.Join(stateDir, source.StateFile)); got != "soundcloud 21 "+final+"\n" {
+				t.Errorf("sync state = %q", got)
+			}
+			if got := stageTestRead(t, filepath.Join(stateDir, "sample.archive.txt")); got != "soundcloud 21\n" {
+				t.Errorf("archive = %q", got)
+			}
+			assertNoDownloadStages(t, target)
+		})
+	}
+}

@@ -8,7 +8,28 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSubprocessRunnerTimesOutAfterLeaderExits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process-group test is POSIX-specific")
+	}
+
+	result := (&SubprocessRunner{}).Run(context.Background(), ExecSpec{
+		Bin:     "sh",
+		Args:    []string{"-c", "(sleep 5; echo child survived) & echo child started; exit 0"},
+		Timeout: 100 * time.Millisecond,
+	})
+	if !result.TimedOut || result.Interrupted || result.ExitCode == 0 || result.Duration >= 2*time.Second {
+		t.Errorf("expected a prompt timeout after the leader exited, got %+v", result)
+	}
+	// The child holds stdout open, so a prompt return from Wait with this
+	// output means the child was killed before it could finish.
+	if result.StdoutTail != "child started\n" {
+		t.Errorf("unexpected stdout: %q", result.StdoutTail)
+	}
+}
 
 func TestSubprocessRunnerPassesStdinToCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {

@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/jaa/update-downloads/internal/auth"
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 func prepareEnvironment(env []string, workDir string) ([]string, func(), error) {
@@ -38,7 +39,15 @@ func prepareEnvironment(env []string, workDir string) ([]string, func(), error) 
 		existing = []byte(withClientID(string(existing), clientID))
 	}
 
-	runtimeDir, err := os.MkdirTemp("", "udl-scdl-")
+	tempRoot, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve scdl temp directory: %w", err)
+	}
+	tempRoot, err = fileops.ResolveSymlinks(tempRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve scdl temp directory: %w", err)
+	}
+	runtimeDir, err := os.MkdirTemp(tempRoot, "udl-scdl-")
 	if err != nil {
 		return nil, nil, fmt.Errorf("create scdl runtime directory: %w", err)
 	}
