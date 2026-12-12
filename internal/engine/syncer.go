@@ -690,9 +690,16 @@ func (s *Syncer) runGenericAdapter(
 		timeout = opts.TimeoutOverride
 	}
 
+	ordinarySCDL := source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly
+	// A full scdl sync still reconciles remote removals when yt-dlp filters
+	// out every new track.
+	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
+		source.Adapter.Kind == "scdl" && !opts.Plan && source.Sync.DownloadOrder == "" && len(sourceForExec.SelectedPlaylistIDs) == 0
+	upToDate := sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && !reconcileAfterSkips &&
+		(!opts.DryRun || opts.Plan || len(sourcePreflight.SkippedLongTracks) > 0)
+
 	var stage *scdlDownloadStage
-	if source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly && !opts.DryRun &&
-		(sourcePreflight == nil || sourcePreflight.PlannedDownloadCount > 0) {
+	if ordinarySCDL && !opts.DryRun && !upToDate {
 		var err error
 		stage, err = openSCDLDownloadStage(sourceForExec, cfg.Defaults)
 		if err != nil {
@@ -728,12 +735,7 @@ func (s *Syncer) runGenericAdapter(
 	}
 	spec = s.applyFlowObservers(spec, &flow, source)
 
-	// A full scdl sync still reconciles remote removals when yt-dlp filters
-	// out every new track.
-	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
-		source.Adapter.Kind == "scdl" && !opts.Plan && source.Sync.DownloadOrder == "" && len(sourceForExec.SelectedPlaylistIDs) == 0
-	if sourcePreflight != nil && sourcePreflight.PlannedDownloadCount == 0 && !reconcileAfterSkips &&
-		(!opts.DryRun || opts.Plan || len(sourcePreflight.SkippedLongTracks) > 0) {
+	if upToDate {
 		outcome.Attempted++
 		outcome.Succeeded++
 		if err := cleanupTempStateFiles(stateSwap); err != nil {
@@ -869,6 +871,10 @@ func (s *Syncer) runGenericAdapter(
 			Details:   buildExecFailureDetails(source, spec, execResult),
 		})
 		return outcome
+	}
+	if ordinarySCDL && stage == nil {
+		_ = cleanupTempStateFiles(stateSwap)
+		return s.sourceSetupFailure(cfg, source.ID, "run scdl", errors.New("download staging is required"))
 	}
 	execResult := s.Runner.Run(ctx, spec)
 	s.flushFlowParser(&flow, source)
