@@ -26,6 +26,12 @@ func (stage downloadStage) publicationsDir() (string, error) {
 }
 
 func (s *Syncer) resumeSCDLPublications(dir downloadStage, source config.Source, defaults config.Defaults) (bool, error) {
+	cleanup := filepath.Join(dir.dir, scdlStageCleanup)
+	if marker, err := os.Lstat(cleanup); err == nil && marker.Mode().IsRegular() {
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, errors.New("invalid SoundCloud staging cleanup marker")
+	}
 	if err := dir.checkSelectionMismatch(); err != nil {
 		// A rejected selection never reaches publication. Discard its private
 		// files without attempting to replay or recover any live records.
@@ -41,8 +47,9 @@ func (s *Syncer) resumeSCDLPublications(dir downloadStage, source config.Source,
 	if err != nil {
 		return false, err
 	}
-	if marker, err := os.Lstat(filepath.Join(journal, scdlPublicationComplete)); err == nil && marker.Mode().IsRegular() {
-		return true, nil
+	legacyComplete := filepath.Join(journal, scdlPublicationComplete)
+	if marker, err := os.Lstat(legacyComplete); err == nil && marker.Mode().IsRegular() {
+		return true, os.Rename(legacyComplete, cleanup)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, errors.New("invalid SoundCloud publication completion marker")
 	}
