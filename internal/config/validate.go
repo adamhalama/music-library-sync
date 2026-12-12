@@ -225,7 +225,7 @@ func validateRekordboxConfig(rb *RekordboxConfig) []string {
 func validateURL(raw string) error {
 	parsed, err := url.ParseRequestURI(raw)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid URL syntax")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https")

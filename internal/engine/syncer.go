@@ -106,8 +106,6 @@ type sourceRunOutcome struct {
 	DurationFiltered   bool
 	SkippedLongTracks  []SoundCloudLongTrack
 	RenamedOnClash     []SoundCloudRenamedDownload
-	soundCloudRan      bool
-	soundCloudSignedIn bool
 }
 
 func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) (SyncResult, error) {
@@ -302,6 +300,13 @@ func keptSongsSummary(items []songchange.Item) string {
 }
 
 func (s *Syncer) planAndRunSource(ctx context.Context, cfg config.Config, source config.Source, adapter Adapter, opts SyncOptions) sourceRunOutcome {
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return s.sourceSetupFailure(cfg, source.ID, "SoundCloud preflight", err)
+	}
+	if source.Adapter.Kind == "scdl" {
+		source.Adapter.ExtraArgs = soundCloudSignInFromContext(ctx).args
+	}
 	switch source.Adapter.Kind {
 	case "scdl", "scdl-freedl", "deemix", "spotdl":
 		statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
@@ -697,33 +702,16 @@ func (s *Syncer) runSoundCloudSCDL(
 		verificationErr = fmt.Errorf("%w (SoundCloud membership evidence is unavailable for this source type)", errIncompleteSoundCloudList)
 	}
 
-	workDir, err := config.ExpandPath(source.TargetDir)
-	var token string
-	if stateSwap.CanRemoveDeparted && err != nil {
-		verificationErr = errors.New("udl can't verify SoundCloud sign-in settings")
-	}
-	if stateSwap.CanRemoveDeparted && verificationErr == nil {
-		var pin bool
-		token, pin, verificationErr = auth.SCDLVerificationToken(sourceForExec.Adapter.ExtraArgs, workDir)
-		if pin {
-			sourceForExec.Adapter.ExtraArgs = append(append([]string{}, sourceForExec.Adapter.ExtraArgs...), "--auth-token="+token)
-		}
-	}
+	signIn := soundCloudSignInFromContext(ctx)
 	outcome := s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
 	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && verificationErr == nil && ctx.Err() == nil {
 		listURL := effectiveSoundCloudListURL(source)
-		switch {
-		case token != "" && (!outcome.soundCloudRan || outcome.soundCloudSignedIn):
-			verificationErr = verifySignedSoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks, token)
-		case token != "" || outcome.soundCloudSignedIn:
-			verificationErr = errors.New("udl can't verify the signed-in track list because the downloader sign-in differs")
-		default:
-			currentToken, _, authErr := auth.SCDLVerificationToken(source.Adapter.ExtraArgs, workDir)
-			if authErr != nil || currentToken != "" {
-				verificationErr = errors.New("udl can't verify the signed-in track list because SoundCloud sign-in settings changed")
-			} else {
-				verificationErr = verifySoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks)
-			}
+		if signIn.token != "" {
+			verificationErr = verifySignedSoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks, signIn.token)
+		} else if soundCloudSignInStillAnonymous(source) {
+			verificationErr = verifySoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks)
+		} else {
+			verificationErr = errors.New("udl can't verify the signed-in track list because SoundCloud sign-in settings changed")
 		}
 	}
 	if verificationErr != nil {
@@ -761,6 +749,7 @@ func (s *Syncer) runGenericAdapter(
 	}
 
 	ordinarySCDL := source.Adapter.Kind == "scdl" && !source.Sync.AppendOnly
+	signIn := soundCloudSignInFromContext(ctx)
 	// A full scdl sync still reconciles remote removals when yt-dlp filters
 	// out every new track.
 	reconcileAfterSkips := sourcePreflight != nil && len(sourcePreflight.SkippedLongTracks) > 0 &&
@@ -806,6 +795,30 @@ func (s *Syncer) runGenericAdapter(
 		return outcome
 	}
 	spec = s.applyFlowObservers(spec, &flow, source)
+	var signedIn, guestFallback atomic.Bool
+	provedSignIn := false
+	if signIn.token != "" {
+		if !signIn.trustedURL(sourceForExec.URL) {
+			_ = cleanupTempStateFiles(stateSwap)
+			return s.sourceSetupFailure(cfg, source.ID, "run scdl", errUntrustedSoundCloudSignInURL)
+		}
+		priorRedaction := spec.RedactOutput
+		spec.RedactOutput = func(line string) string {
+			line = strings.ReplaceAll(line, signIn.token, "***")
+			if priorRedaction != nil {
+				line = priorRedaction(line)
+			}
+			return line
+		}
+		spec.DisplayCommand = spec.RedactOutput(spec.DisplayCommand)
+		var selection []soundCloudRemoteTrack
+		if len(sourceForExec.SelectedPlaylistIDs) != 0 {
+			selection = plannedTracks
+		}
+		spec.prepareCommand = func(cmd *exec.Cmd) (func(), error) {
+			return signIn.prepareCommand(cmd, true, selection, func() { provedSignIn = true })
+		}
+	}
 
 	if upToDate {
 		outcome.Attempted++
@@ -917,7 +930,13 @@ func (s *Syncer) runGenericAdapter(
 		if stage == nil {
 			return nil
 		}
-		err := stage.finish(s, source.ID, &outcome)
+		var err error
+		if signIn.token != "" && len(sourceForExec.SelectedPlaylistIDs) != 0 {
+			err = stage.verifySelectedTracks(plannedTracks)
+		}
+		if err == nil {
+			err = stage.finish(s, source.ID, &outcome)
+		}
 		if err != nil {
 			_ = s.Emitter.Emit(output.Event{
 				Timestamp: s.Now(), Level: output.LevelError, Event: output.EventSourceFailed, SourceID: source.ID,
@@ -953,13 +972,16 @@ func (s *Syncer) runGenericAdapter(
 		_ = cleanupTempStateFiles(stateSwap)
 		return s.sourceSetupFailure(cfg, source.ID, "run scdl", errors.New("download staging is required"))
 	}
-	var signedIn, guestFallback atomic.Bool
-	if ordinarySCDL {
+	if source.Adapter.Kind == "scdl" {
+		if signIn.token == "" && !soundCloudSignInStillAnonymous(source) {
+			_ = cleanupTempStateFiles(stateSwap)
+			return s.sourceSetupFailure(cfg, source.ID, "run scdl", errors.New("SoundCloud sign-in settings changed during planning"))
+		}
 		observe := func(line string) {
 			if soundCloudLoginConfirmed(line) {
 				signedIn.Store(true)
 			}
-			if strings.Contains(line, "Provided authorization token is invalid. Continuing as guest") {
+			if strings.Contains(line, soundCloudGuestFallback) {
 				guestFallback.Store(true)
 			}
 		}
@@ -967,11 +989,14 @@ func (s *Syncer) runGenericAdapter(
 		spec.StderrObservers = append(spec.StderrObservers, observe)
 	}
 	execResult := s.Runner.Run(ctx, spec)
-	outcome.soundCloudRan = ordinarySCDL
-	outcome.soundCloudSignedIn = signedIn.Load() && !guestFallback.Load()
 	s.flushFlowParser(&flow, source)
 	if execResult.Interrupted || (stage != nil || source.Sync.AppendOnly) && ctx.Err() != nil {
 		return interruptDownload(execResult)
+	}
+	if source.Adapter.Kind == "scdl" && (signIn.token != "" && (!provedSignIn || guestFallback.Load()) ||
+		signIn.token == "" && signedIn.Load()) {
+		_ = cleanupTempStateFiles(stateSwap)
+		return s.sourceSetupFailure(cfg, source.ID, "run scdl", errors.New("SoundCloud downloader sign-in differs from the planned identity; no removals offered"))
 	}
 
 	if shouldRetrySpotifyWithUserAuth(sourceForExec, execResult, opts) {

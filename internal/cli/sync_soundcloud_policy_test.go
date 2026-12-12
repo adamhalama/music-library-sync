@@ -59,23 +59,22 @@ const policyFakeSCDL = `#!/bin/sh
 if [ "$1" = --version ]; then echo 3.0.4; exit 0; fi
 if [ "$1" = -h ]; then echo --yt-dlp-args; exit 0; fi
 dir=$PWD
+if [ -n "$UDL_TEST_SC_ARGV" ]; then printf '%s\n' "$@" >> "$UDL_TEST_SC_ARGV"; fi
 while [ "$#" -gt 0 ]; do
  case "$1" in
   -l) url=$2; shift;;
   --sync) state=$2; shift;;
   --path) dir=$2; shift;;
   --yt-dlp-args) yargs=$2; shift;;
-  --auth-token) auth=$2; shift;;
  esac
  shift
 done
 if [ -n "$UDL_TEST_SC_SIGNED" ]; then
- case "$UDL_TEST_SC_SIGNED" in
-  ambiguous) ;;
-  *) [ "$auth" = fixture-auth-token ] || exit 91;;
- esac
+ eval 'auth=$(cat <&'"$UDL_SOUNDCLOUD_AUTH_FD"')'
+ [ "$auth" = fixture-auth-token ] || exit 91
  if [ "$UDL_TEST_SC_SIGNED" != no-login ]; then
   echo "[soundcloud:user] Logging in" >&2
+  : > "$UDL_SOUNDCLOUD_AUTH_PROOF"
  fi
  if [ "$UDL_TEST_SC_SIGNED" = guest ]; then
   echo 'WARNING: Provided authorization token is invalid. Continuing as guest' >&2
@@ -125,7 +124,11 @@ case "$url" in
  *)
   case "$yargs" in
    *--playlist-items*) items=${yargs#*--playlist-items }; items=${items%% *};
-     case "$items" in 2,1) ids='302 301';; *) ids='301 302';; esac;;
+     case "$items" in
+      2,1) ids='302 301';;
+      2) if [ "$UDL_TEST_SC_SIGNED" = selected ]; then ids=301; else ids=302; fi;;
+      *) ids='301 302';;
+     esac;;
    *) ids='301 302';;
   esac;;
 esac
@@ -275,6 +278,7 @@ sources:
 	t.Setenv("UDL_TEST_SC_CONFIG", f.config)
 	t.Setenv("UDL_TEST_SC_LOG", f.log)
 	t.Setenv("UDL_SCDL_BIN", bin)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "downloader-config"))
 	t.Setenv("SCDL_CLIENT_ID", "test-client-id")
 	t.Setenv("UDL_TEST_SC_RESOURCE", "https://soundcloud.com/example")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":2}`)

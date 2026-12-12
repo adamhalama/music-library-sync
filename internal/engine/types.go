@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os/exec"
 	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
@@ -11,6 +12,7 @@ import (
 )
 
 type ExecSpec struct {
+	prepareCommand     func(*exec.Cmd) (func(), error)
 	PrepareEnvironment func(env []string) ([]string, func(), error)
 	Bin                string
 	Args               []string

@@ -19,6 +19,7 @@ import (
 
 func TestSoundCloudLookupsIgnoreConfig(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	script := `#!/bin/sh
 case " $* " in
  *' --ignore-config '*' --flat-playlist '*) printf '123\tTitle\thttps://soundcloud.com/example/song\n';;
@@ -173,19 +174,14 @@ func TestSpotDLVerifiesDeparturesAgainstCompletePlaylist(t *testing.T) {
 	}
 }
 
-func TestSignedInSoundCloudSyncDoesNotOfferRemovals(t *testing.T) {
+func TestUnsupportedSoundCloudSignInRefusesBeforeEnumeration(t *testing.T) {
 	const token = "fixture-auth-token"
 	for _, tc := range []struct {
 		name string
 		args []string
 		cfg  string
 	}{
-		{name: "separate argument", args: []string{"--auth-token", token}},
-		{name: "inline argument", args: []string{"--auth-token=" + token}},
 		{name: "abbreviated argument", args: []string{"--auth-tok=" + token}},
-		{name: "config selected by XDG_CONFIG_HOME", cfg: "[scdl]\nAuth_Token : " + token},
-		{name: "CR config lines", cfg: "[scdl]\rauth_token = " + token + "\r"},
-		{name: "CRLF config lines", cfg: "[scdl]\r\nauth_token = " + token + "\r\n"},
 		{name: "continued config value", cfg: "[scdl]\nauth_token =\n  " + token},
 		{name: "yt-dlp separate password", args: []string{"--yt-dlp-args", "--password " + token}},
 		{name: "yt-dlp inline browser cookies", args: []string{"--yt-dlp-args=--cookies-from-browser=firefox:" + token}},
@@ -221,8 +217,8 @@ func TestSignedInSoundCloudSyncDoesNotOfferRemovals(t *testing.T) {
 			enumerate := enumerateSoundCloudTracksFn
 			t.Cleanup(func() { enumerateSoundCloudTracksFn = enumerate })
 			enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
-				// The anonymous listing verifies successfully and contains a new track.
-				return []soundCloudRemoteTrack{{ID: "101"}}, nil
+				t.Fatal("unsupported credentials reached track enumeration")
+				return nil, nil
 			}
 			emitter := &captureEventEmitter{}
 			runner := &execResultRunner{}
@@ -233,15 +229,15 @@ func TestSignedInSoundCloudSyncDoesNotOfferRemovals(t *testing.T) {
 					return false, nil
 				},
 			})
-			if err != nil || result.Succeeded != 1 || len(runner.specs) != 1 {
-				t.Fatalf("expected a successful download attempt, got %+v, %v, %d downloader calls", result, err, len(runner.specs))
+			if err != nil || result.Failed != 1 || len(runner.specs) != 0 {
+				t.Fatalf("expected setup to fail before downloading, got %+v, %v, %d downloader calls", result, err, len(runner.specs))
 			}
 			foundWarning := false
 			for _, event := range emitter.events {
 				if strings.Contains(event.Message, token) {
 					t.Fatal("an event exposed the token")
 				}
-				if event.Level == output.LevelWarn && strings.Contains(event.Message, "udl can't verify the signed-in track list") && strings.Contains(event.Message, "no removals offered") {
+				if event.Level == output.LevelError && strings.Contains(event.Message, "udl can't verify the signed-in track list") {
 					foundWarning = true
 				}
 			}

@@ -97,6 +97,13 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		cmd.Env = env
 	}
 	inheritSourceLock(ctx, cmd)
+	if spec.prepareCommand != nil {
+		cleanup, err := spec.prepareCommand(cmd)
+		if err != nil {
+			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
+		}
+		defer cleanup()
+	}
 	cmd.Stdin = r.Stdin
 	if spec.Stdin != nil {
 		cmd.Stdin = spec.Stdin
