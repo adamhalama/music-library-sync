@@ -43,6 +43,8 @@ def module(name, **objects):
 class Downloader:
     def __init__(self, params):
         self.params = params
+    def in_download_archive(self, info):
+        return False
 
 class Extractor:
     accepted = True
@@ -145,7 +147,13 @@ assert RequestsSession().send(types.SimpleNamespace(url=api, body=None, headers=
 func writeSoundCloudPythonFixture(t *testing.T, dir string) {
 	t.Helper()
 	for path, content := range map[string]string{
-		"yt_dlp/__init__.py":           "class YoutubeDL:\n    def __init__(self, params):\n        self.params = params\n",
+		"yt_dlp/__init__.py": `
+class YoutubeDL:
+    def __init__(self, params):
+        self.params = params
+    def in_download_archive(self, info):
+        return info["id"] in self.params.get("archive", ())
+`,
 		"yt_dlp/extractor/__init__.py": "",
 		"yt_dlp/extractor/soundcloud.py": `
 class SoundcloudBaseIE:
@@ -181,7 +189,7 @@ func TestSoundCloudSelectionMismatchFailsEvenWhenSCDLExitsZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	python = strings.TrimSpace(string(executable))
-	for _, mode := range []string{"mismatch", "interrupted mismatch", "duration skip"} {
+	for _, mode := range []string{"mismatch", "archived mismatch", "interrupted mismatch", "duration skip"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			writeSoundCloudPythonFixture(t, root)
@@ -200,19 +208,23 @@ from yt_dlp.utils import DownloadError
 
 SoundcloudBaseIE()._verify_oauth_token(_get_config(None)["scdl"]["auth_token"])
 stage = pathlib.Path(sys.argv[-1])
-opts = YoutubeDL({"match_filter": lambda info, **kwargs: "too long"}).params
-if os.environ["FIXTURE_SELECTION_MODE"] == "duration skip":
+mode = os.environ["FIXTURE_SELECTION_MODE"]
+downloader = YoutubeDL({"match_filter": lambda info, **kwargs: "too long",
+                        "archive": {"302"} if mode == "archived mismatch" else set()})
+opts = downloader.params
+if mode == "duration skip":
     assert opts["match_filter"]({"id": "301"}) == "too long"
 else:
     audio = stage / "selected.mp3"
     audio.write_text("unpublished audio")
     (stage / ".udl-scdl-completed").write_text(json.dumps("301") + "\t" + json.dumps(str(audio)) + "\n")
     try:
-        opts["match_filter"]({"id": "302"})
+        entry = {"id": "302", "ie_key": "Soundcloud"}
+        if not downloader.in_download_archive(entry):
+            opts["match_filter"](entry)
     except DownloadError:
         pass
-    else:
-        raise AssertionError("the selection filter accepted the wrong track")
+    # scdl can exit successfully both after an archive skip and after an error.
 `
 			if err := os.WriteFile(filepath.Join(root, "fakebin"), []byte("#!"+python+"\n"+fixture), 0o700); err != nil {
 				t.Fatal(err)

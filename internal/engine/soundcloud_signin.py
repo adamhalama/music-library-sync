@@ -153,7 +153,7 @@ def install(token, mode, proof, mismatch_path):
         if selected_ids:
             match_filter = opts.get("match_filter")
 
-            def selected_filter(info, *, incomplete=False):
+            def check_selection(info, incomplete):
                 track_id = info.get("id")
                 if (track_id is not None or not incomplete) and track_id not in selected_ids:
                     # scdl can swallow DownloadError and exit successfully.
@@ -168,6 +168,21 @@ def install(token, mode, proof, mismatch_path):
                         finally:
                             os._exit(78)
                     raise DownloadError("SoundCloud track order changed after selection; rebuild the plan")
+
+            # yt-dlp returns early on archive hits, before calling match_filter.
+            # This also covers its preliminary archive lookup during extraction.
+            in_archive = self.in_download_archive
+
+            def selected_archive(info):
+                archived = in_archive(info)
+                if archived:
+                    check_selection(info, False)
+                return archived
+
+            self.in_download_archive = selected_archive
+
+            def selected_filter(info, *, incomplete=False):
+                check_selection(info, incomplete)
                 if match_filter:
                     return match_filter(info, incomplete=incomplete)
 
