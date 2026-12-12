@@ -5,10 +5,11 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipimport
 from pathlib import Path
 
 
-def install(token, mode, proof):
+def install(token, mode, proof, mismatch_path):
     import yt_dlp
     from yt_dlp.extractor.soundcloud import SoundcloudBaseIE
     from yt_dlp.networking._urllib import RedirectHandler
@@ -155,6 +156,17 @@ def install(token, mode, proof):
             def selected_filter(info, *, incomplete=False):
                 track_id = info.get("id")
                 if (track_id is not None or not incomplete) and track_id not in selected_ids:
+                    # scdl can swallow DownloadError and exit successfully.
+                    try:
+                        with open(mismatch_path, "x", encoding="ascii"):
+                            pass
+                    except FileExistsError:
+                        pass
+                    except OSError:
+                        try:
+                            Path(proof).unlink(missing_ok=True)
+                        finally:
+                            os._exit(78)
                     raise DownloadError("SoundCloud track order changed after selection; rebuild the plan")
                 if match_filter:
                     return match_filter(info, incomplete=incomplete)
@@ -168,9 +180,20 @@ def install(token, mode, proof):
 fd = os.environ.pop("UDL_SOUNDCLOUD_AUTH_FD", None)
 if fd is not None:
     try:
+        launcher = os.environ.pop("UDL_SOUNDCLOUD_AUTH_LAUNCHER", "")
+        if launcher:
+            try:
+                distribution = zipimport.zipimporter(launcher)
+            except zipimport.ZipImportError:
+                pass  # Installed Python entry points already have site-packages.
+            else:
+                if distribution.find_spec("__main__") and distribution.find_spec("yt_dlp"):
+                    # Python adds a zipapp to sys.path only after sitecustomize.
+                    sys.path.insert(0, launcher)
         with os.fdopen(int(fd), "r", encoding="ascii") as pipe:
             install(pipe.read(), os.environ.pop("UDL_SOUNDCLOUD_AUTH_MODE"),
-                    os.environ.pop("UDL_SOUNDCLOUD_AUTH_PROOF"))
+                    os.environ.pop("UDL_SOUNDCLOUD_AUTH_PROOF"),
+                    os.environ.pop("UDL_SOUNDCLOUD_SELECTION_MISMATCH"))
     except Exception:
         sys.stderr.write("SoundCloud could not initialize secure sign-in for this downloader\n")
         os._exit(78)

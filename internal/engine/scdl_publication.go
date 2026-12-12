@@ -26,6 +26,14 @@ func (stage downloadStage) publicationsDir() (string, error) {
 }
 
 func (s *Syncer) resumeSCDLPublications(dir downloadStage, source config.Source, defaults config.Defaults) (bool, error) {
+	if err := dir.checkSelectionMismatch(); err != nil {
+		// A rejected selection never reaches publication. Discard its private
+		// files without attempting to replay or recover any live records.
+		if errors.Is(err, errSoundCloudSelectionMismatch) {
+			return true, nil
+		}
+		return false, err
+	}
 	journal, err := dir.publicationsDir()
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
