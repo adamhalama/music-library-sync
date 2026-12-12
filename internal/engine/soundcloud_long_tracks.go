@@ -150,14 +150,17 @@ func (s *Syncer) retrySoundCloudDurations(ctx context.Context, source config.Sou
 	}
 
 	archivePath := source.DownloadArchivePath
-	rawArgs, _ := extractYTDLPArgs(source.Adapter.ExtraArgs)
-	if customPath, ok := extractDownloadArchiveArg(rawArgs); ok {
-		// Explicit yt-dlp archive paths take precedence over udl's staged or default path.
-		archivePath, err = config.ExpandPath(customPath)
-		if !filepath.IsAbs(archivePath) {
-			archivePath = filepath.Join(dir, archivePath)
+	if source.DownloadStageDir == "" && !source.AppendOnlyStaging {
+		rawArgs, _ := extractYTDLPArgs(source.Adapter.ExtraArgs)
+		if customPath, ok := extractDownloadArchiveArg(rawArgs); ok {
+			// Outside staging, yt-dlp resolves a custom archive relative to scdl's cwd.
+			archivePath, err = config.ExpandPath(customPath)
+			if !filepath.IsAbs(archivePath) {
+				archivePath = filepath.Join(dir, archivePath)
+			}
 		}
-	} else if archivePath == "" {
+	}
+	if archivePath == "" && err == nil {
 		archivePath, err = resolveSoundCloudArchivePath(source, defaults)
 	}
 	if err != nil {

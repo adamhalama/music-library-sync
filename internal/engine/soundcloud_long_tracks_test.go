@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -349,15 +350,20 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.writeTo == "custom archive" {
-				archivePath = filepath.Join(source.TargetDir, "custom archive.txt")
-			}
 			statePath := filepath.Join(cfg.Defaults.StateDir, source.StateFile)
 			wantFiles := map[string]string{statePath: "placeholder state\r\n", archivePath: "placeholder archive\r\n"}
 			for path, content := range wantFiles {
 				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			resolvedArchive, err := filepath.EvalSymlinks(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolvedTarget, err := filepath.EvalSymlinks(source.TargetDir)
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			calls := 0
@@ -372,20 +378,24 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 				}
 				return tc.duration, "Lookup title"
 			})
+			adapter := &captureSoundCloudExecSource{}
 			runner := soundCloudDurationTestRunner(func() ExecResult {
 				ran = true
-				switch tc.writeTo {
-				case "state":
-					wantFiles[statePath] += "soundcloud 101 track.m4a\n"
-				case "archive", "custom archive":
-					wantFiles[archivePath] += "soundcloud 101\n"
-				}
 				if tc.writeTo != "" {
-					for path, content := range wantFiles {
-						if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-							t.Fatal(err)
-						}
+					staged := adapter.source
+					if staged.TargetDir != source.TargetDir || staged.DownloadStageDir == "" || staged.DownloadArchivePath != resolvedArchive {
+						t.Fatalf("unexpected cwd %q, stage %q or archive %q", staged.TargetDir, staged.DownloadStageDir, staged.DownloadArchivePath)
 					}
+					stagedAudio := filepath.Join(staged.DownloadStageDir, "track.m4a")
+					stageTestWrite(t, stagedAudio, "audio")
+					stageTestWrite(t, filepath.Join(staged.DownloadStageDir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", track.ID, stagedAudio))
+					if tc.writeTo == "state" {
+						stageTestWrite(t, staged.StateFile, wantFiles[statePath]+"soundcloud 101 "+stagedAudio+"\n")
+					} else {
+						wantFiles[archivePath] += "soundcloud 101\n"
+						stageTestWrite(t, staged.DownloadArchivePath, wantFiles[archivePath])
+					}
+					wantFiles[statePath] = "placeholder state\nsoundcloud 101 " + filepath.Join(resolvedTarget, "track.m4a") + "\n"
 				}
 				if tc.breakRun {
 					return ExecResult{ExitCode: 1, StderrTail: "ExistingVideoReached"}
@@ -396,7 +406,7 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 				return ExecResult{ExitCode: 0}
 			})
 			emitter := &captureEventEmitter{}
-			syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, emitter)
+			syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, emitter)
 			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
 			if err != nil || result.Succeeded != 1 || result.Failed != 0 || !ran {
 				t.Fatalf("result %+v, error %v, downloader ran %t", result, err, ran)
@@ -432,7 +442,7 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 	}
 }
 
-func TestSoundCloudCancellationDuringDurationRetryPreservesDownloads(t *testing.T) {
+func TestSoundCloudStagedCancellationDuringDurationRetryDiscardsDownloads(t *testing.T) {
 	cfg := longTrackTestConfig(t, "scdl")
 	cfg.Defaults.ContinueOnError = true
 	source := &cfg.Sources[0]
@@ -465,20 +475,17 @@ func TestSoundCloudCancellationDuringDurationRetryPreservesDownloads(t *testing.
 		t.Fatal(err)
 	}
 	audioPath := filepath.Join(source.TargetDir, "Downloaded.m4a")
-	const stateLine = "soundcloud 101 Downloaded.m4a\n"
-	const archiveLine = "soundcloud 101\n"
 	runner := soundCloudDurationTestRunner(func() ExecResult {
 		runs++
-		if adapter.source.StateFile == source.StateFile {
-			t.Fatal("expected staged sync state")
+		staged := adapter.source
+		if staged.StateFile == source.StateFile || staged.DownloadStageDir == "" {
+			t.Fatal("expected staged audio and sync state")
 		}
-		for path, content := range map[string]string{
-			audioPath: "audio", adapter.source.StateFile: stateLine, archivePath: archiveLine,
-		} {
-			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+		stagedAudio := filepath.Join(staged.DownloadStageDir, "Downloaded.m4a")
+		stageTestWrite(t, stagedAudio, "audio")
+		stageTestWrite(t, staged.StateFile, "soundcloud 101 "+stagedAudio+"\n")
+		stageTestWrite(t, staged.DownloadArchivePath, "soundcloud 101\n")
+		stageTestWrite(t, filepath.Join(staged.DownloadStageDir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "101", stagedAudio))
 		return ExecResult{ExitCode: 0}
 	})
 	syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, nil)
@@ -486,13 +493,12 @@ func TestSoundCloudCancellationDuringDurationRetryPreservesDownloads(t *testing.
 	if err != ErrInterrupted || !result.Interrupted || result.Attempted != 1 || result.Succeeded != 0 || result.Failed != 0 || runs != 1 {
 		t.Fatalf("result %+v, error %v, downloader calls %d", result, err, runs)
 	}
-	for path, want := range map[string]string{
-		audioPath: "audio", filepath.Join(cfg.Defaults.StateDir, source.StateFile): stateLine, archivePath: archiveLine,
-	} {
-		if got, err := os.ReadFile(path); err != nil || string(got) != want {
-			t.Fatalf("unexpected %s: %q, %v", path, got, err)
+	for _, path := range []string{audioPath, filepath.Join(cfg.Defaults.StateDir, source.StateFile), archivePath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("interrupted run left %s: %v", path, err)
 		}
 	}
+	assertNoDownloadStages(t, source.TargetDir)
 }
 
 type soundCloudDurationTestRunner func() ExecResult
