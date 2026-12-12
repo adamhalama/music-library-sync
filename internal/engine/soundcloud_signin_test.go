@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jaa/update-downloads/internal/auth"
@@ -175,6 +176,11 @@ func TestSoundCloudSelectionMismatchFailsEvenWhenSCDLExitsZero(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 is not installed")
 	}
+	executable, err := exec.Command(python, "-I", "-S", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	python = strings.TrimSpace(string(executable))
 	for _, mode := range []string{"mismatch", "interrupted mismatch", "duration skip"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
@@ -328,4 +334,32 @@ print("udl-track\t301")
 			}
 		})
 	}
+}
+
+func TestRecoverRejectedSCDLSelectionDoesNotReplay(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "mismatch")
+	source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	defaults := config.Defaults{StateDir: stateDir}
+	stage, err := openSCDLDownloadStage(source, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.dir, "track.mp3")
+	stageTestWrite(t, staged, "rejected audio")
+	stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "30", staged))
+	stageTestWrite(t, filepath.Join(stage.dir, soundCloudSelectionMismatch), "")
+	if err := stage.saveArchiveBaseline(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(stage.dir, scdlPublicationsDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncer := NewSyncer(nil, noOpRunner{}, nil)
+	if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+		t.Fatal(err)
+	}
+	assertNoDownloadStages(t, target)
+	stageTestAbsent(t, filepath.Join(target, "track.mp3"))
+	stageTestAbsent(t, stage.statePath)
+	stageTestAbsent(t, stage.archivePath)
 }

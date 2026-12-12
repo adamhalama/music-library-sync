@@ -1,9 +1,11 @@
 package scdl
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/auth"
+	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 )
 
@@ -149,5 +152,127 @@ esac
 				t.Fatalf("original scdl config changed: %v", err)
 			}
 		})
+	}
+}
+
+func TestSCDLRunCombinesPrivateConfigWithVerifiedOAuth(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	executable, err := exec.Command(py, "-I", "-S", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, defaults := setupSCDLTest(t)
+	source.Enabled = true
+	source.URL = "https://soundcloud.com/fixture/sets/songs"
+	const original = "[scdl]\nclient_id = old-id\nAUTH_TOKEN: fixture-oauth\nname_format = {title}\n[other]\nvalue = preserved\n"
+	configPath := writeTestSCDLConfig(t, os.Getenv("XDG_CONFIG_HOME"), original)
+	t.Setenv("SCDL_CLIENT_ID", "fixture-client-id")
+	packages := t.TempDir()
+	t.Setenv("PYTHONPATH", packages)
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("FIXTURE_RUNTIME_LOG", filepath.Join(t.TempDir(), "runtime"))
+	if err := os.Mkdir(filepath.Join(packages, "scdl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"scdl/scdl.py": `
+def _get_config(path):
+    from configparser import RawConfigParser
+    config = RawConfigParser()
+    config.read(path)
+    return config
+`,
+		"yt_dlp.py": `
+import sys
+import types
+from urllib.request import HTTPRedirectHandler
+
+class YoutubeDL:
+    def __init__(self, params):
+        self.params = params
+
+class Extractor:
+    def _verify_oauth_token(self, value):
+        assert value == "fixture-oauth"
+        self.report_login()
+    def report_login(self):
+        pass
+
+for name, attrs in {
+    "extractor": {},
+    "extractor.soundcloud": {"SoundcloudBaseIE": Extractor},
+    "networking": {},
+    "networking._urllib": {"RedirectHandler": HTTPRedirectHandler},
+    "utils": {"DownloadError": RuntimeError},
+}.items():
+    child = types.ModuleType("yt_dlp." + name)
+    child.__dict__.update(attrs)
+    sys.modules[child.__name__] = child
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(packages, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const launcher = `
+import os
+import pathlib
+import sys
+if "--version" in sys.argv:
+    print("3.0.9")
+    sys.exit(0)
+if "-h" in sys.argv:
+    print("--yt-dlp-args")
+    sys.exit(0)
+from scdl.scdl import _get_config
+from yt_dlp.extractor.soundcloud import SoundcloudBaseIE
+
+home = pathlib.Path(os.environ["XDG_CONFIG_HOME"])
+assert home == pathlib.Path(os.environ["XDG_CACHE_HOME"])
+config = home / "scdl" / "scdl.cfg"
+assert "fixture-oauth" not in config.read_text()
+options = _get_config(config)
+assert options["other"]["value"] == "preserved"
+assert options["scdl"]["client_id"] == "fixture-client-id"
+assert "SCDL_CLIENT_ID" not in os.environ
+args = " ".join(sys.argv)
+assert "fixture-client-id" not in args and "fixture-oauth" not in args
+assert sys.argv[sys.argv.index("--name-format") + 1] == "{title}"
+bootstrap = pathlib.Path(os.environ["PYTHONPATH"].split(os.pathsep)[0])
+pathlib.Path(os.environ["FIXTURE_RUNTIME_LOG"]).write_text(str(home) + "\n" + str(bootstrap) + "\n")
+token = options["scdl"]["auth_token"]
+SoundcloudBaseIE()._verify_oauth_token(token)
+assert (bootstrap / "signed-in").is_file()
+with config.open("w") as file:
+    options.write(file)
+assert token == options["scdl"]["auth_token"]
+assert token not in config.read_text()
+print("oauth=" + token)
+`
+	binary := filepath.Join(os.Getenv("PATH"), "scdl")
+	if err := os.WriteFile(binary, []byte("#!"+strings.TrimSpace(string(executable))+"\n"+launcher), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	syncer := engine.NewSyncer(map[string]engine.Adapter{"scdl": New()}, engine.NewSubprocessRunner(nil, &stdout, &stderr), nil)
+	result, err := syncer.Sync(context.Background(), config.Config{Defaults: defaults, Sources: []config.Source{source}}, engine.SyncOptions{NoPreflight: true})
+	if err != nil || result.Succeeded != 1 || result.Failed != 0 || !strings.Contains(stdout.String(), "oauth=***") ||
+		strings.Contains(stdout.String()+stderr.String(), "fixture-oauth") {
+		t.Fatalf("signed scdl run failed or leaked OAuth: %+v, %v, stdout=%q, stderr=%q", result, err, stdout.String(), stderr.String())
+	}
+	runtime, err := os.ReadFile(os.Getenv("FIXTURE_RUNTIME_LOG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range strings.Split(strings.TrimSpace(string(runtime)), "\n") {
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("runtime directory still present: %s (%v)", dir, err)
+		}
+	}
+	if got, err := os.ReadFile(configPath); err != nil || string(got) != original {
+		t.Fatalf("original config changed: %v", err)
 	}
 }

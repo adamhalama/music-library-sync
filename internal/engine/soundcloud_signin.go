@@ -91,12 +91,16 @@ func (a soundCloudSignIn) credentialInURL(raw string) bool {
 }
 
 // Only the Python process gets the token, through an anonymous pipe. The
-// temporary directory holds the bootstrap and scdl's isolated settings.
+// temporary directory holds the bootstrap and its private result files.
 func (a soundCloudSignIn) prepareCommand(cmd *exec.Cmd, scdl bool, selection []soundCloudRemoteTrack, mismatchPath string, signedIn func()) (func(), error) {
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
-	dir, err := os.MkdirTemp("", "udl-soundcloud-")
+	tempRoot, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, errors.New("could not prepare private SoundCloud sign-in")
+	}
+	dir, err := os.MkdirTemp(tempRoot, "udl-soundcloud-")
 	if err != nil {
 		return nil, errors.New("could not prepare private SoundCloud sign-in")
 	}
@@ -136,7 +140,7 @@ func (a soundCloudSignIn) prepareCommand(cmd *exec.Cmd, scdl bool, selection []s
 		fmt.Sprintf("UDL_SOUNDCLOUD_AUTH_FD=%d", 3+len(cmd.ExtraFiles)),
 		"UDL_SOUNDCLOUD_AUTH_PROOF="+proof)
 	if scdl {
-		env = append(env, "XDG_CONFIG_HOME="+dir, "UDL_SOUNDCLOUD_AUTH_MODE=scdl")
+		env = append(env, "UDL_SOUNDCLOUD_AUTH_MODE=scdl")
 	} else {
 		// Pass the resolved executable, never argv[0] or a path relative to the
 		// child's working directory. Standard yt-dlp zipapps need it at startup.
