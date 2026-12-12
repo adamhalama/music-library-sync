@@ -101,10 +101,7 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		cmd.Stdin = spec.Stdin
 	}
 	configureCommandForTermination(cmd)
-	cmd.Cancel = func() error {
-		terminateCommand(cmd)
-		return nil
-	}
+	cmd.Cancel = nil
 
 	stdoutTail := newTailBuffer(64 * 1024)
 	stderrTail := newTailBuffer(64 * 1024)
@@ -135,7 +132,29 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	cmd.Stdout = stdoutSink
 	cmd.Stderr = stderrSink
 
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		done := make(chan struct{})
+		watcherDone := make(chan struct{})
+		var terminationErr error
+		// Descendants can hold the output pipes open after the leader exits.
+		// Watch for cancellation until Wait has drained the pipes.
+		go func() {
+			defer close(watcherDone)
+			select {
+			case <-runCtx.Done():
+				terminateCommand(cmd)
+				terminationErr = runCtx.Err()
+			case <-done:
+			}
+		}()
+		err = cmd.Wait()
+		close(done)
+		<-watcherDone
+		if err == nil {
+			err = terminationErr
+		}
+	}
 	flushWriterIfSupported(r.Stdout)
 	flushWriterIfSupported(r.Stderr)
 	result := ExecResult{

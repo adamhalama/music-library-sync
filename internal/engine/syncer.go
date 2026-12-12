@@ -1006,7 +1006,7 @@ func (s *Syncer) runGenericAdapter(
 		}
 	}
 	if execResult.ExitCode == 0 && sourcePreflight != nil && sourcePreflight.PlannedDownloadCount > 0 &&
-		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered {
+		opts.Plan && flow.TerminalTrackOutcomes == 0 && !outcome.DurationFiltered && !stage.hasCompletionRecords() {
 		_ = finishStage(false)
 		s.cleanupArtifactsOnFailure(source.ID, spec.Dir, preArtifacts, cleanupSuffixes)
 		if err := cleanupTempStateFiles(stateSwap); err != nil {

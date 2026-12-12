@@ -238,6 +238,14 @@ type scdlCompleted struct {
 	Path string
 }
 
+func (stage *scdlDownloadStage) hasCompletionRecords() bool {
+	if stage == nil {
+		return false
+	}
+	completed, err := stage.completedFiles()
+	return err == nil && len(completed) > 0
+}
+
 func (stage *scdlDownloadStage) completedFiles() ([]scdlCompleted, error) {
 	path := filepath.Join(stage.dir, SCDLCompletedFile)
 	info, err := os.Lstat(path)
