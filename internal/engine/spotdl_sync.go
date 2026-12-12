@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
@@ -152,21 +153,21 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 		return row{id: id, display: display, path: path, info: info, isrc: normalizeMigrationISRC(song.ISRC), storedPath: knownPath != ""}
 	}
 	snapshotIDs := map[string]bool{}
-	protected := map[string]bool{}
-	stateOwners := map[string]string{}
+	type fileOwner struct {
+		id   string // Empty protects the file regardless of its Spotify ID.
+		info os.FileInfo
+	}
+	var owners []fileOwner
 	for id, entry := range state.Entries {
-		if path, _ := localSong(root, entry.LocalPath); path != "" {
-			if owner, known := stateOwners[path]; known && owner != id {
-				protected[path] = true
-			}
-			stateOwners[path] = id
+		if _, info := localSong(root, entry.LocalPath); info != nil {
+			owners = append(owners, fileOwner{id: id, info: info})
 		}
 	}
 	for _, raw := range current.Songs {
 		song := lookup(raw)
 		snapshotIDs[song.id] = true
-		if song.path != "" {
-			protected[song.path] = true
+		if song.info != nil {
+			owners = append(owners, fileOwner{info: song.info})
 		}
 	}
 	var candidates []int
@@ -183,8 +184,8 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 	}
 	members, verifyErr := verifiedSpotDLPlaylistMembers(ctx, source.URL, old.Query, current.Query)
 	for _, song := range oldRows {
-		if song.path != "" && (song.id == "" || members[song.id]) {
-			protected[song.path] = true
+		if song.info != nil && (song.id == "" || members[song.id]) {
+			owners = append(owners, fileOwner{info: song.info})
 		}
 	}
 	var pending []pendingRemoval
@@ -198,7 +199,9 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 		case song.id == "" || members[song.id]:
 			current.Songs = append(current.Songs, old.Songs[i])
 			continue
-		case protected[song.path] || song.path == "" || stateOwners[song.path] != "" && stateOwners[song.path] != song.id:
+		case song.info == nil || slices.ContainsFunc(owners, func(owner fileOwner) bool {
+			return owner.id != song.id && os.SameFile(owner.info, song.info)
+		}):
 			reason = "track left the Spotify playlist; matching file not found or shared, kept"
 		default:
 			// A skipped spotDL download can still write the song to its snapshot.

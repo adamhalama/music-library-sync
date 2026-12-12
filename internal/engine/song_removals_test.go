@@ -337,3 +337,66 @@ func TestSpotDLDepartureRequiresFileIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestSpotDLKeepsFileWithAliasedOwners(t *testing.T) {
+	const departedID = "1111111111111111111111"
+	const retainedID = "2222222222222222222222"
+	for _, mode := range []string{"stored owner", "current snapshot", "playlist member", "case alias", "case distinct"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			audio := filepath.Join(root, "Artist - Song.m4a")
+			stageTestWrite(t, audio, "original audio")
+			alias := filepath.Join(root, "Artist - Alias.m4a")
+			if strings.HasPrefix(mode, "case ") {
+				alias = filepath.Join(root, "artist - song.m4a")
+				_, err := os.Stat(alias)
+				if mode == "case alias" && os.IsNotExist(err) || mode == "case distinct" && err == nil {
+					t.Skip("case behavior is unavailable on this filesystem")
+				}
+				if mode == "case distinct" {
+					stageTestWrite(t, alias, "distinct audio")
+				}
+			} else if err := os.Link(audio, alias); err != nil {
+				t.Fatal(err)
+			}
+			probe := t.TempDir()
+			if err := os.WriteFile(filepath.Join(probe, "ffprobe"), []byte(`#!/bin/sh
+printf '%s\n' '{"format":{"tags":{"spotify_id":"1111111111111111111111"}}}'
+`), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", probe+string(os.PathListSeparator)+os.Getenv("PATH"))
+			playlist := serveSpotDLPlaylist(t, `{"length":1,"contents":{"items":[{"uri":"spotify:track:2222222222222222222222"}]}}`)
+			departed := json.RawMessage(`{"song_id":"1111111111111111111111","name":"Song","artist":"Artist"}`)
+			retained := json.RawMessage(`{"song_id":"2222222222222222222222","name":"Alias","artist":"Artist"}`)
+			old := spotDLSnapshot{Query: []string{playlist}, Songs: []json.RawMessage{departed}}
+			current := spotDLSnapshot{Query: []string{playlist}}
+			state := spotifySyncState{}
+			switch mode {
+			case "current snapshot":
+				current.Songs = []json.RawMessage{retained}
+			case "playlist member":
+				old.Songs = append(old.Songs, retained)
+			default:
+				state.Entries = map[string]spotifyStateEntry{
+					departedID: {LocalPath: filepath.Base(audio)},
+					retainedID: {LocalPath: filepath.Base(alias)},
+				}
+			}
+			offered := false
+			opts := SyncOptions{ConfirmSongChanges: func(string, bool) (bool, error) {
+				offered = true
+				return true, nil
+			}}
+			NewSyncer(nil, nil, nil).retainSpotDLSongs(context.Background(), config.Source{URL: playlist}, root, old, &current, state, opts, &sourceRunOutcome{})
+			if mode == "case distinct" {
+				if !offered || stageTestRead(t, alias) != "distinct audio" {
+					t.Fatal("case-sensitive distinct file was treated as shared")
+				}
+				stageTestAbsent(t, audio)
+			} else if offered || stageTestRead(t, audio) != "original audio" || stageTestRead(t, alias) != "original audio" {
+				t.Fatal("a shared file was offered for removal or changed")
+			}
+		})
+	}
+}
