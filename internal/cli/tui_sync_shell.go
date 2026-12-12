@@ -484,7 +484,7 @@ func (m tuiSyncModel) standardSelectionLines() []string {
 }
 
 func (m tuiSyncModel) standardRunLines(layout tuiShellLayout) []string {
-	lines := append([]string{m.standardCurrentSourceHeadline()}, tuiLongTrackRunLines(m.result)...)
+	lines := append([]string{m.standardCurrentSourceHeadline()}, tuiSyncIssueLines(m.result)...)
 	if progressLines := m.progressLines(); len(progressLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, progressLines...)
@@ -697,7 +697,7 @@ func (m tuiSyncModel) interactiveSyncBody(layout tuiShellLayout) string {
 	if width < 36 {
 		width = shellMainSectionWidth(layout, newTUIShellTheme())
 	}
-	selectionLines := append(tuiLongTrackRunLines(m.result), m.interactiveSelectionSummaryLines(state, displayState, layout)...)
+	selectionLines := append(tuiSyncIssueLines(m.result), m.interactiveSelectionSummaryLines(state, displayState, layout)...)
 	selectionSection := renderPlanSection("Selection", selectionLines, width)
 	tracksSection := renderPlanSection("Tracks", m.interactiveTrackLines(state, displayState, layout), width)
 	activitySection := renderPlanSection("Activity", m.interactiveActivityLines(state, displayState, layout), width)
@@ -1317,7 +1317,7 @@ func (m tuiSyncModel) bodyView(includeSources bool) string {
 			lines = append(lines, fmt.Sprintf("Run finished: attempted=%d succeeded=%d failed=%d skipped=%d", m.result.Attempted, m.result.Succeeded, m.result.Failed, m.result.Skipped))
 		}
 	}
-	lines = append(lines, tuiLongTrackRunLines(m.result)...)
+	lines = append(lines, tuiSyncIssueLines(m.result)...)
 	if len(m.events) > 0 {
 		lines = append(lines, "", "Activity:")
 		start := 0

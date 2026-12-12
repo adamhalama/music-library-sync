@@ -11,13 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/jaa/update-downloads/internal/config"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 type soundCloudRemoteTrack struct {
@@ -340,10 +341,11 @@ func extractYTDLPArgs(args []string) (string, bool) {
 	return "", false
 }
 
-var soundCloudYTDLPArgument = regexp.MustCompile(`(?:[^\s'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+`)
-
 func extractDownloadArchiveArg(raw string) (string, bool) {
-	tokens := soundCloudYTDLPArgument.FindAllString(raw, -1)
+	tokens, err := config.SplitArgumentWords(raw)
+	if err != nil {
+		return "", false
+	}
 	path := ""
 	for i := 0; i < len(tokens); i++ {
 		switch option, value, _ := strings.Cut(tokens[i], "="); option {
@@ -354,7 +356,7 @@ func extractDownloadArchiveArg(raw string) (string, bool) {
 				i++
 				value = tokens[i]
 			}
-			path = strings.Trim(value, `"'`)
+			path = value
 		}
 	}
 	return path, path != ""
@@ -390,6 +392,9 @@ func stateEntryHasLocalFile(rawPath, targetDir string) bool {
 	}
 	if !filepath.IsAbs(fullPath) {
 		fullPath = filepath.Join(targetDir, fullPath)
+	}
+	if fileops.IsInStagingDir(fullPath) {
+		return false
 	}
 	info, err := os.Stat(fullPath)
 	if err != nil || info.IsDir() {
@@ -504,6 +509,9 @@ func scanLocalMediaTitleIndex(targetDir string) map[string]int {
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if path != root && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() {
 			return nil

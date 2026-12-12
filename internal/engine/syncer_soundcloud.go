@@ -30,6 +30,7 @@ type soundCloudFreeDownloadOutcome struct {
 	DependencyFailure bool
 	Interrupted       bool
 	SkippedLongTracks []SoundCloudLongTrack
+	RenamedOnClash    []SoundCloudRenamedDownload
 }
 
 func (s *Syncer) runSoundCloudFreeDL(
@@ -56,6 +57,7 @@ func (s *Syncer) runSoundCloudFreeDL(
 		opts,
 	)
 	outcome.SkippedLongTracks = flowResult.SkippedLongTracks
+	outcome.RenamedOnClash = flowResult.RenamedOnClash
 	if flowResult.Attempted {
 		outcome.Attempted++
 	}

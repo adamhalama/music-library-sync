@@ -77,6 +77,16 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		return engine.ExecSpec{}, err
 	}
 
+	stageDir := source.DownloadStageDir
+	if source.AppendOnlyStaging {
+		stageDir = targetDir
+	}
+	if stageDir != "" {
+		if err := validateStageDir(stageDir); err != nil {
+			return engine.ExecSpec{}, err
+		}
+	}
+
 	if strings.TrimSpace(source.StateFile) == "" {
 		return engine.ExecSpec{}, fmt.Errorf("state_file is required for soundcloud source")
 	}
@@ -96,12 +106,14 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		displayArgs = append(displayArgs, "--sync", syncFilePath)
 	}
 
-	if clientID, err := resolveSoundCloudClientIDFn(); err == nil && strings.TrimSpace(clientID) != "" {
-		args = append(args, "--client-id", clientID)
-		displayArgs = append(displayArgs, "--client-id", "***")
-	}
-
 	extraArgs := stripManagedArgs(source.Adapter.ExtraArgs)
+	for _, arg := range extraArgs {
+		flag, _, _ := strings.Cut(arg, "=")
+		// docopt accepts unambiguous prefixes of long flags.
+		if len(flag) > 2 && strings.HasPrefix("--client-id", flag) {
+			return engine.ExecSpec{}, fmt.Errorf("scdl client ID must be provided through SCDL_CLIENT_ID, macOS Keychain, or scdl.cfg")
+		}
+	}
 	if engine.SoundCloudURLHasResourcePath(source.URL) {
 		filtered := make([]string, 0, len(extraArgs))
 		for _, arg := range extraArgs {
@@ -112,6 +124,12 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 			filtered = append(filtered, arg)
 		}
 		extraArgs = filtered
+	}
+	if source.DownloadStageDir != "" {
+		extraArgs, err = stagedSCDLArgs(extraArgs, source.DownloadStageDir, targetDir)
+		if err != nil {
+			return engine.ExecSpec{}, err
+		}
 	}
 	args = append(args, extraArgs...)
 	displayArgs = append(displayArgs, extraArgs...)
@@ -139,16 +157,26 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	}
 
 	ytdlpArgs, foundCustomYTDLP := extractYTDLPArgs(source.Adapter.ExtraArgs)
-	if !foundCustomYTDLP {
-		tokens := append([]string{}, defaultYTDLPArgTokens...)
-		tokens = append(tokens, "--download-archive", archivePath)
-		ytdlpArgs = strings.Join(tokens[:len(tokens)-1], " ") + " " + quoteYTDLPArg(archivePath)
-	} else if !hasDownloadArchive(ytdlpArgs) {
-		ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
+	if source.DownloadStageDir != "" {
+		if !foundCustomYTDLP {
+			ytdlpArgs = strings.Join(defaultYTDLPArgTokens, " ")
+		}
+		ytdlpArgs, err = stagedYTDLPArgs(ytdlpArgs, source.DownloadStageDir, archivePath, breakOnExisting, source.SelectedPlaylistIDs)
+		if err != nil {
+			return engine.ExecSpec{}, err
+		}
+	} else {
+		if !foundCustomYTDLP {
+			tokens := append([]string{}, defaultYTDLPArgTokens...)
+			tokens = append(tokens, "--download-archive", archivePath)
+			ytdlpArgs = strings.Join(tokens[:len(tokens)-1], " ") + " " + quoteYTDLPArg(archivePath)
+		} else if !hasDownloadArchive(ytdlpArgs) {
+			ytdlpArgs = strings.TrimSpace(ytdlpArgs + " --download-archive " + archivePath)
+		}
+		ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
+		ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
 	}
-	ytdlpArgs = normalizeYTDLPBreakArgs(ytdlpArgs, breakOnExisting)
 	ytdlpArgs = ensureSoundCloudDurationFilter(ytdlpArgs, containsArg(extraArgs, "--no-playlist"))
-	ytdlpArgs = normalizeYTDLPPlaylistItems(ytdlpArgs, source.SelectedPlaylistIDs)
 	if source.Sync.AppendOnly {
 		ytdlpArgs += " --ignore-config --no-overwrites --no-post-overwrites"
 	}
@@ -169,6 +197,9 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		Dir:            targetDir,
 		Timeout:        timeout,
 		DisplayCommand: formatCommand(runtimeInfo.Bin, displayArgs),
+		PrepareEnvironment: func(env []string) ([]string, func(), error) {
+			return prepareEnvironment(env, targetDir)
+		},
 	}, nil
 }
 

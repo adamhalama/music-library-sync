@@ -428,6 +428,9 @@ func collectPromoteMediaFiles(ctx context.Context, root string, probeTimeout tim
 		if walkErr != nil {
 			return walkErr
 		}
+		if path != trimmedRoot && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
+		}
 		if d.IsDir() {
 			return nil
 		}

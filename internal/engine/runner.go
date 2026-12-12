@@ -87,11 +87,21 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 
 	cmd := exec.CommandContext(runCtx, spec.Bin, spec.Args...)
 	cmd.Dir = spec.Dir
+	if spec.PrepareEnvironment != nil {
+		env, cleanup, err := spec.PrepareEnvironment(cmd.Environ())
+		if err != nil {
+			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
+		}
+		defer cleanup()
+		cmd.Env = env
+	}
+	inheritSourceLock(ctx, cmd)
 	cmd.Stdin = r.Stdin
 	if spec.Stdin != nil {
 		cmd.Stdin = spec.Stdin
 	}
 	configureCommandForTermination(cmd)
+	cmd.Cancel = nil
 
 	stdoutTail := newTailBuffer(64 * 1024)
 	stderrTail := newTailBuffer(64 * 1024)
@@ -122,17 +132,29 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	cmd.Stdout = stdoutSink
 	cmd.Stderr = stderrSink
 
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-runCtx.Done():
-			terminateCommand(cmd)
-		case <-done:
+	err := cmd.Start()
+	if err == nil {
+		done := make(chan struct{})
+		watcherDone := make(chan struct{})
+		var terminationErr error
+		// Descendants can hold the output pipes open after the leader exits.
+		// Watch for cancellation until Wait has drained the pipes.
+		go func() {
+			defer close(watcherDone)
+			select {
+			case <-runCtx.Done():
+				terminateCommand(cmd)
+				terminationErr = runCtx.Err()
+			case <-done:
+			}
+		}()
+		err = cmd.Wait()
+		close(done)
+		<-watcherDone
+		if err == nil {
+			err = terminationErr
 		}
-	}()
-
-	err := cmd.Run()
+	}
 	flushWriterIfSupported(r.Stdout)
 	flushWriterIfSupported(r.Stderr)
 	result := ExecResult{

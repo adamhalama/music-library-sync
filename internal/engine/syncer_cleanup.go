@@ -11,6 +11,8 @@ import (
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/output"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 type mediaFileSnapshot struct {
@@ -34,6 +36,9 @@ func snapshotMediaFiles(dir string) (map[string]mediaFileSnapshot, error) {
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if path != root && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() {
 			return nil
@@ -61,27 +66,6 @@ func snapshotMediaFiles(dir string) (map[string]mediaFileSnapshot, error) {
 		return nil, err
 	}
 	return snapshots, nil
-}
-
-func detectUpdatedMediaPath(before map[string]mediaFileSnapshot, after map[string]mediaFileSnapshot) string {
-	bestPath := ""
-	bestTime := time.Time{}
-	for path, current := range after {
-		previous, existed := before[path]
-		changed := !existed ||
-			current.Size != previous.Size ||
-			current.ModTime.After(previous.ModTime)
-		if !changed {
-			continue
-		}
-		if bestPath == "" ||
-			current.ModTime.After(bestTime) ||
-			(current.ModTime.Equal(bestTime) && path < bestPath) {
-			bestPath = path
-			bestTime = current.ModTime
-		}
-	}
-	return bestPath
 }
 
 func cleanupTempFile(path string) error {
@@ -195,6 +179,9 @@ func snapshotArtifacts(dir string, suffixes []string) (map[string]struct{}, erro
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if path != dir && d.IsDir() && fileops.IsStagingDirName(d.Name()) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() {
 			return nil

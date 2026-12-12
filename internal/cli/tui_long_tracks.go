@@ -45,9 +45,13 @@ func (list tuiLongTrackList) modal(result engine.SyncResult) *tuiModalState {
 	}
 }
 
-func tuiLongTrackRunLines(result engine.SyncResult) []string {
+func tuiSyncIssueLines(result engine.SyncResult) []string {
+	var lines []string
 	if count := len(result.SkippedLongTracks); count > 0 {
-		return []string{fmt.Sprintf("%d over 20 minutes skipped (s: view list)", count)}
+		lines = append(lines, fmt.Sprintf("%d over 20 minutes skipped (s: view list)", count))
 	}
-	return nil
+	for _, renamed := range result.RenamedOnClash {
+		lines = append(lines, renamed.String())
+	}
+	return lines
 }
