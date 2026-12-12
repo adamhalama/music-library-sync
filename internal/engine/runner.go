@@ -88,14 +88,6 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 
 	cmd := exec.CommandContext(runCtx, spec.Bin, spec.Args...)
 	cmd.Dir = spec.Dir
-	if spec.PrepareEnvironment != nil {
-		env, cleanup, err := spec.PrepareEnvironment(cmd.Environ())
-		if err != nil {
-			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
-		}
-		defer cleanup()
-		cmd.Env = env
-	}
 	inheritSourceLock(ctx, cmd)
 	if spec.prepareCommand != nil {
 		cleanup, err := spec.prepareCommand(cmd)
@@ -103,6 +95,14 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
 		}
 		defer cleanup()
+	}
+	if spec.PrepareEnvironment != nil {
+		env, cleanup, err := spec.PrepareEnvironment(cmd.Environ())
+		if err != nil {
+			return ExecResult{ExitCode: 1, Duration: time.Since(start), Err: err}
+		}
+		defer cleanup()
+		cmd.Env = env
 	}
 	cmd.Stdin = r.Stdin
 	if spec.Stdin != nil {
