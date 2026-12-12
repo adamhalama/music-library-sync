@@ -18,12 +18,16 @@ cargo test --locked
 
 ```sh
 udl-rbl-analyse --audio track.mp3 --mode rbxport --out /tmp/analysis \
-  --key-notation classic --existing /path/to/previous/analysis
+  --key-notation classic --existing /path/to/previous/analysis \
+  --bpm-min 108 --bpm-max 215
 ```
 
 `--existing` is optional. `--out` must not contain ANLZ0000 siblings already.
 Modes select RBxport's Rbxport or Rekordbox preset, with its default Analysis
-Settings (70–180 BPM, high precision). Both use RBxport's analyser, not the
+Settings (high precision). `--bpm-min`/`--bpm-max` set the BPM range
+(default 70–180, RBxport's default; allowed 40–300, min below max). udl passes
+its `rekordbox.analysis` range. `--placement attack|envelope` picks the beat
+placement (default attack). Both use RBxport's analyser, not the
 proprietary Rekordbox application. All stereo frames feed RBxport's wave creator;
 tempo/key use the first 30 minutes and the grid extends through longer audio.
 Existing cue and other preserved sections follow RBxport's ANLZ encoder.

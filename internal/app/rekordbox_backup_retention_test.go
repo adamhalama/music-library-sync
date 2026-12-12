@@ -303,11 +303,11 @@ func TestStandaloneAnalysisBackupRetention(t *testing.T) {
 				b.response.Rows[1].ID = "unexpected"
 			case "pre-bridge analyser failure", "all analysers fail":
 				run := u.RunAnalyser
-				u.RunAnalyser = func(ctx context.Context, bin, audio, mode, out, existing, notation string) (bridge.AnalysisResult, error) {
-					if audio == "b.mp3" || tc.name == "all analysers fail" {
+				u.RunAnalyser = func(ctx context.Context, call AnalyserCall) (bridge.AnalysisResult, error) {
+					if call.Audio == "b.mp3" || tc.name == "all analysers fail" {
 						return bridge.AnalysisResult{}, errors.New("decode failed")
 					}
-					return run(ctx, bin, audio, mode, out, existing, notation)
+					return run(ctx, call)
 				}
 				b.response.Rows = b.response.Rows[:1]
 			case "no changes":
