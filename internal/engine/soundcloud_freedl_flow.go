@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -384,6 +385,11 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			}
 			break
 		}
+		if originalName, publishedName := filepath.Base(detectedPath), filepath.Base(downloadedPath); originalName != publishedName {
+			outcome.RenamedOnClash = append(outcome.RenamedOnClash, SoundCloudRenamedDownload{
+				OriginalName: originalName, PublishedName: publishedName, SourceID: source.ID, TrackID: track.ID,
+			})
+		}
 
 		statePath := normalizeSoundCloudStatePath(targetDir, downloadedPath)
 		if appendErr := appendSoundCloudSyncStateEntry(sourceForExec.StateFile, track.ID, statePath); appendErr != nil {
@@ -462,9 +468,15 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 	if stuckLogCount > 0 && strings.TrimSpace(stuckLogPath) != "" {
 		finishedMessage = fmt.Sprintf("[%s] completed (stuck=%d log=%s)", source.ID, stuckLogCount, stuckLogPath)
 	}
+	finishedLevel := output.LevelInfo
+	if count := len(outcome.RenamedOnClash); count > 0 {
+		finishedLevel = output.LevelWarn
+		finishedDetails["renamed_on_clash_count"] = count
+		finishedDetails["renamed_on_clash"] = outcome.RenamedOnClash
+	}
 	_ = s.Emitter.Emit(output.Event{
 		Timestamp: s.Now(),
-		Level:     output.LevelInfo,
+		Level:     finishedLevel,
 		Event:     output.EventSourceFinished,
 		SourceID:  source.ID,
 		Message:   finishedMessage,

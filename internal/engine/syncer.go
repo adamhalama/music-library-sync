@@ -101,6 +101,7 @@ type sourceRunOutcome struct {
 	Stop               bool
 	DurationFiltered   bool
 	SkippedLongTracks  []SoundCloudLongTrack
+	RenamedOnClash     []SoundCloudRenamedDownload
 }
 
 func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) (SyncResult, error) {
@@ -268,6 +269,13 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 	if len(result.SkippedLongTracks) > 0 {
 		event.Message += "\n" + strings.Join(result.LongTrackSummaryLines(), "\n")
 		event.Details["skipped_long_tracks"] = result.SkippedLongTracks
+	}
+	if count := len(result.RenamedOnClash); count > 0 {
+		for _, renamed := range result.RenamedOnClash {
+			event.Message += "\n" + renamed.String()
+		}
+		event.Details["renamed_on_clash_count"] = count
+		event.Details["renamed_on_clash"] = result.RenamedOnClash
 	}
 	_ = s.Emitter.Emit(event)
 	if result.Interrupted {
@@ -510,6 +518,7 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	result.Skipped += outcome.Skipped
 	result.DependencyFailures += outcome.DependencyFailures
 	result.SkippedLongTracks = append(result.SkippedLongTracks, outcome.SkippedLongTracks...)
+	result.RenamedOnClash = append(result.RenamedOnClash, outcome.RenamedOnClash...)
 	if outcome.Interrupted {
 		result.Interrupted = true
 	}
