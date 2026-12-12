@@ -30,7 +30,10 @@ const (
 
 var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage, soundCloudSelectionMismatch}
 
-var errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
+var (
+	errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
+	errSCDLCompletedOutsideStage     = errors.New("completed scdl path is outside the stage")
+)
 
 type scdlDownloadStage struct {
 	downloadStage
@@ -226,8 +229,8 @@ func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, outcome *sour
 	if err == nil {
 		err = stage.publishCompleted(s, sourceID, completed, outcome)
 	}
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errSCDLCompletedOutsideStage) {
+		return err
 	}
 	stage.retain = true
 	markerErr := os.WriteFile(filepath.Join(stage.dir, scdlRetainedStage), nil, 0o600)
@@ -237,6 +240,15 @@ func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, outcome *sour
 type scdlCompleted struct {
 	ID   string
 	Path string
+}
+
+func (stage *scdlDownloadStage) hasCompletionRecords() bool {
+	if stage == nil {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(stage.dir, SCDLCompletedFile))
+	// Let finalization diagnose an unreadable or malformed report.
+	return !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular() || info.Size() > 0)
 }
 
 func (stage *scdlDownloadStage) completedFiles() ([]scdlCompleted, error) {
@@ -279,9 +291,27 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	byPath := map[string]string{}
 	var orderedPaths []string
 	seenIDs := idSet{}
+	outsidePaths := map[string]bool{}
+	outsideIDs := idSet{}
+	var outsideErr error
 	for _, entry := range completed {
-		rel, err := filepath.Rel(stage.dir, entry.Path)
-		if err != nil || !validStagePath(rel) || hasParentTraversal(entry.Path) {
+		path := entry.Path
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(stage.target, path)
+		}
+		rel, relErr := filepath.Rel(stage.dir, path)
+		resolved, err := fileops.ResolveSymlinks(path)
+		resolvedRel, resolvedErr := filepath.Rel(stage.dir, resolved)
+		if err != nil {
+			return fmt.Errorf("resolve completed scdl path %q: %w", entry.Path, err)
+		}
+		if resolvedErr != nil || !filepath.IsLocal(resolvedRel) {
+			outsidePaths[rel] = true
+			outsideIDs[entry.ID] = struct{}{}
+			outsideErr = errors.Join(outsideErr, fmt.Errorf("%w: %q", errSCDLCompletedOutsideStage, entry.Path))
+			continue
+		}
+		if relErr != nil || !validStagePath(rel) || hasParentTraversal(entry.Path) {
 			s.stageWarning(sourceID, fmt.Errorf("invalid completed scdl path %q", entry.Path))
 			continue
 		}
@@ -310,6 +340,9 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 
 	// Validate the full stage before publishing the first file.
 	for _, rel := range files {
+		if outsidePaths[rel] {
+			continue
+		}
 		if byPath[rel] == "" && !isDownloadSidecar(rel) {
 			return fmt.Errorf("staged file has no completion record: %s", rel)
 		}
@@ -334,6 +367,9 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	var publicationErr error
 	for _, rel := range orderedPaths {
 		id := byPath[rel]
+		if _, outside := outsideIDs[id]; outside {
+			continue
+		}
 		path, err := stage.publishTrack(id, rel)
 		if err != nil {
 			publicationErr = err
@@ -378,13 +414,13 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		}
 	}
 	for _, rel := range files {
-		if byPath[rel] == "" {
+		if byPath[rel] == "" && !outsidePaths[rel] {
 			if _, err := stage.publish(rel, rel); err != nil {
 				s.stageWarning(sourceID, err)
 			}
 		}
 	}
-	return nil
+	return outsideErr
 }
 
 func (stage *scdlDownloadStage) filterArchive(keep func(string) bool) error {

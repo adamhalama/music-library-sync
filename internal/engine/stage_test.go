@@ -489,8 +489,8 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	if err := stage.saveArchiveBaseline(); err != nil {
 		t.Fatal(err)
 	}
-	if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err != nil {
-		t.Fatal(err)
+	if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); !errors.Is(err, errSCDLCompletedOutsideStage) || !strings.Contains(err.Error(), external) || stage.retain {
+		t.Fatalf("finish stage: %v", err)
 	}
 	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, scdlStageControls...)
 	for _, name := range finished {
