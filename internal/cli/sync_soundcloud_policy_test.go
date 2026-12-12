@@ -109,6 +109,40 @@ for id in $ids; do
 done
 `
 
+const resolvedPathSCDL = `#!/usr/bin/env python3
+import json
+import pathlib
+import shlex
+import sys
+
+if sys.argv[1:] == ["--version"]:
+    print("3.0.9")
+    raise SystemExit(0)
+if sys.argv[1:] == ["-h"]:
+    print("--yt-dlp-args")
+    raise SystemExit(0)
+
+args = sys.argv[1:]
+resolved = pathlib.Path(args[args.index("--path") + 1]).resolve()
+state = pathlib.Path(args[args.index("--sync") + 1])
+words = shlex.split(args[args.index("--yt-dlp-args") + 1])
+archive = pathlib.Path(words[words.index("--download-archive") + 1])
+template, report = words[words.index("--print-to-file") + 1:][:2]
+if not template.startswith("after_move:"):
+    raise SystemExit("expected an after_move completion template")
+completed = pathlib.Path(report)
+
+track_id = "301"
+audio = resolved / (track_id + ".m4a")
+audio.write_text("resolved audio " + track_id + "\n")
+with state.open("a") as stream:
+    stream.write("soundcloud %s %s\n" % (track_id, audio))
+with archive.open("a") as stream:
+    stream.write("soundcloud %s\n" % track_id)
+with completed.open("a") as stream:
+    stream.write(json.dumps(track_id) + "\t" + json.dumps(str(audio)) + "\n")
+`
+
 type policyFixture struct {
 	target, state, archive, log, config string
 	stateBefore, archiveBefore          []byte
@@ -403,6 +437,45 @@ func TestSyncSoundCloudStagedOrdinaryPublish(t *testing.T) {
 			assertPolicyStageClean(t, f.target)
 		})
 	}
+}
+
+func TestSyncSoundCloudStagedPublishResolvesScdlPath(t *testing.T) {
+	f := newPolicyFixture(t, false, "")
+	root := filepath.Dir(f.target)
+	// Exercise two explicit symlinks even when the OS temp path has none.
+	parentAlias := filepath.Join(root, "parent-alias")
+	if err := os.Symlink(".", parentAlias); err != nil {
+		t.Fatal(err)
+	}
+	targetAlias := filepath.Join(parentAlias, "library-alias")
+	if err := os.Symlink(filepath.Base(f.target), targetAlias); err != nil {
+		t.Fatal(err)
+	}
+	config := string(policyRead(t, f.config))
+	config = strings.Replace(config, fmt.Sprintf("target_dir: %q", f.target), fmt.Sprintf("target_dir: %q", targetAlias), 1)
+	if err := os.WriteFile(f.config, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("UDL_SCDL_BIN"), []byte(resolvedPathSCDL), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out := runPolicySync(t)
+	if strings.Contains(out, "invalid completed scdl path") || strings.Contains(out, "outside") {
+		t.Fatalf("resolved completion path was rejected:\n%s", out)
+	}
+	realTarget, err := filepath.EvalSymlinks(f.target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := filepath.Join(realTarget, "301.m4a")
+	if got := string(policyRead(t, final)); got != "resolved audio 301\n" {
+		t.Fatalf("unexpected published audio: %q", got)
+	}
+	if got := string(policyRead(t, f.state)); got != string(f.stateBefore)+"soundcloud 301 "+final+"\n" {
+		t.Fatalf("state does not record resolved final path: %q", got)
+	}
+	assertPolicyStageClean(t, realTarget)
 }
 
 func TestSyncSoundCloudStagedOrdinaryFailureDiscardsNewRecords(t *testing.T) {
