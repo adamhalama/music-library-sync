@@ -148,6 +148,7 @@ var (
 	migrationISRC        = regexp.MustCompile(`^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$`)
 	migrationFeatBracket = regexp.MustCompile(`(?i)\s*\(\s*(?:feat\.?|ft\.?)\s+[^)]*\)|\s*\[\s*(?:feat\.?|ft\.?)\s+[^\]]*\]`)
 	migrationFeatSuffix  = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?)\s+`)
+	migrationVersionMark = regexp.MustCompile(` - |\(|\[`)
 )
 
 func spotifyMigrationTagID(raw string) string {
@@ -171,11 +172,10 @@ func migrationTitleKey(raw string) string {
 	// "Title - DJ Remix" and "Title (DJ Remix)" normalize to the same key.
 	title := migrationFeatBracket.ReplaceAllString(raw, "")
 	if feat := migrationFeatSuffix.FindStringIndex(title); feat != nil {
-		version := strings.Index(title[feat[1]:], " - ")
-		if version >= 0 {
-			title = title[:feat[0]] + title[feat[1]+version:]
-		} else {
-			title = title[:feat[0]]
+		tail := title[feat[1]:]
+		title = title[:feat[0]]
+		if version := migrationVersionMark.FindStringIndex(tail); version != nil {
+			title += tail[version[0]:]
 		}
 	}
 	return normalizeTrackKey(title)

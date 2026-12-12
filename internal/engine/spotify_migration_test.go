@@ -222,6 +222,34 @@ func TestSpotifyMigrationRefusesBeforeWritingIfAnyBackupFails(t *testing.T) {
 	}
 }
 
+func TestSpotifyMigrationRefusesISRCOnlyFileWhenCandidateLacksISRC(t *testing.T) {
+	f := newSpotifyMigrationFixture(t)
+	isrcOnly := filepath.Join(filepath.Dir(f.mediaPath), "ISRC only.mp3")
+	writeMigrationTestFile(t, isrcOnly, "audio")
+	readTags := f.deps.readTags
+	f.deps.readTags = func(ctx context.Context, path string) (spotifyMigrationLocal, error) {
+		if path == isrcOnly {
+			return spotifyMigrationLocal{spotifyMigrationTags: spotifyMigrationTags{ISRC: "USABC2600001"}}, nil
+		}
+		return readTags(ctx, path)
+	}
+	f.deps.lookup = func(_ context.Context, id string) spotifyMigrationTags {
+		if id != migrationNewTrack {
+			t.Fatalf("unexpected metadata lookup for %s", id)
+		}
+		return spotifyMigrationTags{}
+	}
+	before := migrationTestSnapshot(t, f.root)
+	var output bytes.Buffer
+	err := migrateSpotDLToDeemix(context.Background(), f.configPath, []string{"example"}, true, &output, f.deps)
+	if err == nil || !strings.Contains(err.Error(), "1 unmatched local files without enough tags") {
+		t.Fatalf("expected apply to refuse the ISRC-only file, got %v\n%s", err, &output)
+	}
+	if after := migrationTestSnapshot(t, f.root); !reflect.DeepEqual(before, after) {
+		t.Fatal("refusal changed files")
+	}
+}
+
 func TestSpotifyMigrationRefusesIneligibleSourcesAndDestinations(t *testing.T) {
 	tests := []struct {
 		name, want string
@@ -258,6 +286,47 @@ func TestSpotifyMigrationRefusesIneligibleSourcesAndDestinations(t *testing.T) {
 				t.Fatal("refusal changed files")
 			}
 		})
+	}
+}
+
+func TestMigrationTitleKeyKeepsVersionAfterFeaturedArtists(t *testing.T) {
+	want := migrationTitleKey("Song - Club Mix")
+	for _, title := range []string{
+		"Song (Club Mix)",
+		"Song feat. Guest - Club Mix",
+		"Song feat. Guest (Club Mix)",
+		"Song ft. Guest [Club Mix]",
+		"Song (feat. Guest) [Club Mix]",
+		"Song [ft. Guest] (Club Mix)",
+	} {
+		if got := migrationTitleKey(title); got != want {
+			t.Errorf("title key for %q = %q, want %q", title, got, want)
+		}
+	}
+	if migrationTitleKey("Song feat. Guest (Club Mix)") == migrationTitleKey("Song feat. Guest (Radio Edit)") {
+		t.Error("club mix and radio edit must have distinct title keys")
+	}
+	if migrationTitleKey("Song feat. Guest") != migrationTitleKey("Song") {
+		t.Error("unadorned featured artist suffix must be removed")
+	}
+}
+
+func TestRewriteSpotifyMigrationRemovesAdapterMinVersion(t *testing.T) {
+	f := newSpotifyMigrationFixture(t)
+	raw := strings.Replace(f.original, "      extra_args:", "      # spotDL version floor\n      min_version: '4.4.3' # spotDL release\n      extra_args:", 1)
+	data, err := rewriteSpotifyMigrationConfig([]byte(raw), map[string]string{"example": "example.sync.spotify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("min_version:")) || !bytes.Contains(data, []byte("# spotDL version floor")) || !bytes.Contains(data, []byte("# spotDL release")) {
+		t.Fatalf("expected min_version removed and its comments preserved:\n%s", data)
+	}
+	cfg, err := config.ParseSingleFile(f.configPath, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Validate(cfg); err != nil {
+		t.Fatal(err)
 	}
 }
 
