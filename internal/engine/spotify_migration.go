@@ -321,10 +321,12 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 	counts := map[string]int{}
 	used := map[int]bool{}
 	var state bytes.Buffer
+	allNewHaveISRC := true
 	for i, t := range p.tracks {
 		m, ok := matches[t.ID]
 		if !ok {
 			p.newIDs = append(p.newIDs, t.ID)
+			allNewHaveISRC = allNewHaveISRC && t.ISRC != ""
 			continue
 		}
 		local := files[m.Local]
@@ -352,7 +354,9 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 			duplicate = append(duplicate, file.Path)
 		} else {
 			unmatched = append(unmatched, file.Path)
-			if file.ID == "" && file.ISRC == "" && (file.Artist == "" || file.Title == "" || file.Duration <= 0) {
+			hasCompleteTags := file.Artist != "" && file.Title != "" && file.Duration > 0
+			hasComparableISRC := file.ISRC != "" && allNewHaveISRC
+			if file.ID == "" && !hasCompleteTags && !hasComparableISRC {
 				p.untagged++
 			}
 		}

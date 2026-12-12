@@ -41,18 +41,22 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 		}
 		adapter := migrationYAMLValue(source, "adapter")
 		kind := migrationYAMLValue(adapter, "kind")
+		minVersion := migrationYAMLValue(adapter, "min_version")
 		sourceType := migrationYAMLValue(source, "type")
 		if kind == nil || strings.TrimSpace(kind.Value) != "spotdl" || sourceType == nil || strings.TrimSpace(sourceType.Value) != "spotify" {
 			return nil, fmt.Errorf("source %q requires explicit spotify type and spotdl adapter fields", id.Value)
 		}
 		state := migrationYAMLValue(source, "state_file")
 		args := migrationYAMLValue(adapter, "extra_args")
-		for _, node := range []*yaml.Node{source, adapter, kind, state, args, sources, doc.Content[0]} {
+		for _, node := range []*yaml.Node{source, adapter, kind, state, args, minVersion, sources, doc.Content[0]} {
 			if node != nil && (node.Anchor != "" || node.Kind == yaml.AliasNode) {
 				return nil, fmt.Errorf("source %q uses a YAML anchor or alias on a migration field", id.Value)
 			}
 		}
 		kind.Value = "deemix"
+		if minVersion != nil {
+			removeMigrationAdapterField(adapter, kind, minVersion)
+		}
 		if state == nil {
 			state = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str"}
 			source.Content = append(source.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "state_file"}, state)
@@ -75,14 +79,7 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 				}
 			}
 			if len(kept) == 0 {
-				for i := 0; i < len(adapter.Content); i += 2 {
-					if adapter.Content[i+1] == args {
-						key := adapter.Content[i]
-						kind.FootComment = joinMigrationComments(kind.FootComment, key.HeadComment, key.LineComment, key.FootComment, args.HeadComment, args.LineComment, args.FootComment)
-						adapter.Content = append(adapter.Content[:i], adapter.Content[i+2:]...)
-						break
-					}
-				}
+				removeMigrationAdapterField(adapter, kind, args)
 			} else {
 				args.Content = kept
 			}
@@ -103,6 +100,17 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+func removeMigrationAdapterField(adapter, kind, value *yaml.Node) {
+	for i := 0; i < len(adapter.Content); i += 2 {
+		if adapter.Content[i+1] == value {
+			key := adapter.Content[i]
+			kind.FootComment = joinMigrationComments(kind.FootComment, key.HeadComment, key.LineComment, key.FootComment, value.HeadComment, value.LineComment, value.FootComment)
+			adapter.Content = append(adapter.Content[:i], adapter.Content[i+2:]...)
+			return
+		}
+	}
 }
 
 func migrationYAMLValue(mapping *yaml.Node, key string) *yaml.Node {
