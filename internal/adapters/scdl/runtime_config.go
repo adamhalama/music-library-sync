@@ -1,0 +1,107 @@
+package scdl
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode"
+
+	"github.com/jaa/update-downloads/internal/auth"
+)
+
+func prepareEnvironment(env []string, workDir string) ([]string, func(), error) {
+	childEnv := make([]string, 0, len(env)+2)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "SCDL_CLIENT_ID", "XDG_CONFIG_HOME", "XDG_CACHE_HOME":
+			continue
+		}
+		childEnv = append(childEnv, entry)
+	}
+	clientID, _ := resolveSoundCloudClientIDFn()
+	clientID = strings.TrimSpace(clientID)
+	if strings.ContainsAny(clientID, "\r\n") {
+		return nil, nil, fmt.Errorf("SoundCloud client ID must be a single line")
+	}
+
+	originalPath, err := auth.SCDLConfigPath(workDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	existing, err := os.ReadFile(originalPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, fmt.Errorf("read scdl config: %w", err)
+	}
+	if clientID != "" {
+		existing = []byte(withClientID(string(existing), clientID))
+	}
+
+	runtimeDir, err := os.MkdirTemp("", "udl-scdl-")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create scdl runtime directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(runtimeDir) }
+	configDir := filepath.Join(runtimeDir, "scdl")
+	if err := os.Mkdir(configDir, 0o700); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("create scdl config directory: %w", err)
+	}
+	configPath := filepath.Join(configDir, "scdl.cfg")
+	if err := os.WriteFile(configPath, existing, 0o600); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("write scdl config: %w", err)
+	}
+	return append(childEnv, "XDG_CONFIG_HOME="+runtimeDir, "XDG_CACHE_HOME="+runtimeDir), cleanup, nil
+}
+
+// Preserve scdl's other options, including the auth token and naming templates.
+func withClientID(config, clientID string) string {
+	config = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(config)
+	lines := strings.Split(config, "\n")
+	inSCDL := false
+	optionIndent := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace))
+		if optionIndent >= 0 && indent > optionIndent {
+			continue
+		}
+		optionIndent = -1
+		if section, _, ok := strings.Cut(trimmed, "]"); ok && strings.HasPrefix(section, "[") {
+			if inSCDL {
+				return strings.Join(lines[:i], "\n") + "\nclient_id = " + clientID + "\n" + strings.Join(lines[i:], "\n")
+			}
+			inSCDL = section == "[scdl"
+			continue
+		}
+		separator := strings.IndexAny(trimmed, "=:")
+		if !inSCDL || separator < 0 {
+			continue
+		}
+		optionIndent = indent
+		if !strings.EqualFold(strings.TrimSpace(trimmed[:separator]), "client_id") {
+			continue
+		}
+		lines[i] = line[:indent] + "client_id = " + clientID
+		for j := i + 1; j < len(lines); j++ {
+			continuation := strings.TrimSpace(lines[j])
+			if continuation == "" || strings.HasPrefix(continuation, "#") || strings.HasPrefix(continuation, ";") {
+				continue
+			}
+			if len(lines[j])-len(strings.TrimLeftFunc(lines[j], unicode.IsSpace)) <= indent {
+				break
+			}
+			lines[j] = ""
+		}
+		return strings.Join(lines, "\n")
+	}
+	if !inSCDL {
+		lines = append(lines, "[scdl]")
+	}
+	return strings.Join(append(lines, "client_id = "+clientID, ""), "\n")
+}

@@ -106,12 +106,14 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		displayArgs = append(displayArgs, "--sync", syncFilePath)
 	}
 
-	if clientID, err := resolveSoundCloudClientIDFn(); err == nil && strings.TrimSpace(clientID) != "" {
-		args = append(args, "--client-id", clientID)
-		displayArgs = append(displayArgs, "--client-id", "***")
-	}
-
 	extraArgs := stripManagedArgs(source.Adapter.ExtraArgs)
+	for _, arg := range extraArgs {
+		flag, _, _ := strings.Cut(arg, "=")
+		// docopt accepts unambiguous prefixes of long flags.
+		if len(flag) > 2 && strings.HasPrefix("--client-id", flag) {
+			return engine.ExecSpec{}, fmt.Errorf("scdl client ID must be provided through SCDL_CLIENT_ID, macOS Keychain, or scdl.cfg")
+		}
+	}
 	if engine.SoundCloudURLHasResourcePath(source.URL) {
 		filtered := make([]string, 0, len(extraArgs))
 		for _, arg := range extraArgs {
@@ -124,7 +126,7 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		extraArgs = filtered
 	}
 	if source.DownloadStageDir != "" {
-		extraArgs, err = stagedSCDLArgs(extraArgs, source.DownloadStageDir)
+		extraArgs, err = stagedSCDLArgs(extraArgs, source.DownloadStageDir, targetDir)
 		if err != nil {
 			return engine.ExecSpec{}, err
 		}
@@ -195,6 +197,9 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		Dir:            targetDir,
 		Timeout:        timeout,
 		DisplayCommand: formatCommand(runtimeInfo.Bin, displayArgs),
+		PrepareEnvironment: func(env []string) ([]string, func(), error) {
+			return prepareEnvironment(env, targetDir)
+		},
 	}, nil
 }
 

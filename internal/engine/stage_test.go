@@ -489,8 +489,8 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 	if err := stage.saveArchiveBaseline(); err != nil {
 		t.Fatal(err)
 	}
-	if err := stage.finish(syncer, source.ID, true); err != nil {
-		t.Fatal(err)
+	if publishErr, reconcileErr := stage.finish(syncer, source.ID, true); !errors.Is(publishErr, errSCDLCompletedOutsideStage) || !strings.Contains(publishErr.Error(), external) || reconcileErr != nil {
+		t.Fatalf("finish stage: publish = %v, reconcile = %v", publishErr, reconcileErr)
 	}
 	syncer.cleanupDownloadStage(source.ID, stage.downloadStage, SCDLCompletedFile, scdlArchiveBaselineFile)
 	for _, name := range finished {
@@ -505,9 +505,6 @@ func TestDownloadStageKeepsFinishedNamesAndWarnsAboutSkippedFiles(t *testing.T) 
 		if got := stageTestEvent(events.events, output.LevelWarn, fmt.Sprintf("discarding staged file %q", path)); got != wantWarning {
 			t.Errorf("discard warning for %s = %t, want %t", name, got, wantWarning)
 		}
-	}
-	if !stageTestEvent(events.events, output.LevelWarn, "invalid completed scdl path "+fmt.Sprintf("%q", external)) {
-		t.Error("missing warning for the out-of-stage completion")
 	}
 	if got := stageTestRead(t, stage.statePath); got != wantState.String() {
 		t.Errorf("unexpected sync state %q", got)
@@ -764,4 +761,65 @@ func TestPlannedSCDLGapRepairCommitsPublishedPath(t *testing.T) {
 		t.Fatal("gap repair did not preserve the existing media and publish the replacement")
 	}
 	assertNoDownloadStages(t, target)
+}
+
+func TestSCDLCompletionOutsideStageFailsSourceAndKeepsPublishedTrack(t *testing.T) {
+	for _, pathKind := range []string{"absolute", "symlink"} {
+		t.Run(pathKind, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "escape")
+			source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, TargetDir: target,
+				URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}}
+			escape := filepath.Join(t.TempDir(), "escape.m4a")
+			var reportedPath string
+			runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+				dir, state, archive := spec.Args[2], spec.Args[3], spec.Args[4]
+				audio := filepath.Join(dir, "track.m4a")
+				stageTestWrite(t, audio, "staged audio")
+				stageTestWrite(t, escape, "outside audio")
+				reportedPath = escape
+				if pathKind == "symlink" {
+					reportedPath = filepath.Join(dir, filepath.Base(escape))
+					if err := os.Symlink(escape, reportedPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stageTestWrite(t, state, fmt.Sprintf("soundcloud 20 %s\nsoundcloud 21 %s\n", reportedPath, audio))
+				stageTestWrite(t, archive, "soundcloud 20\nsoundcloud 21\n")
+				stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n%q\t%q\n", "20", reportedPath, "21", audio))
+				return ExecResult{}
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(nil, runner, events)
+			outcome := syncer.runSoundCloudSCDL(context.Background(), cfg, source, stagedSCDLTestAdapter{}, source, nil, nil,
+				soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{})
+			if outcome.Failed != 1 || outcome.Succeeded != 0 {
+				t.Fatalf("expected source failure, got %+v", outcome)
+			}
+			if !slices.ContainsFunc(events.events, func(event output.Event) bool {
+				return event.Event == output.EventSourceFailed && event.Level == output.LevelError &&
+					event.SourceID == source.ID && strings.Contains(event.Message, reportedPath)
+			}) {
+				t.Fatalf("expected source error naming %q in %+v", reportedPath, events.events)
+			}
+			if got := stageTestRead(t, escape); got != "outside audio" {
+				t.Errorf("stray file = %q", got)
+			}
+			resolvedTarget, err := resolveDownloadTarget(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := filepath.Join(resolvedTarget, "track.m4a")
+			if got := stageTestRead(t, final); got != "staged audio" {
+				t.Errorf("published file = %q", got)
+			}
+			if got := stageTestRead(t, filepath.Join(stateDir, source.StateFile)); got != "soundcloud 21 "+final+"\n" {
+				t.Errorf("sync state = %q", got)
+			}
+			if got := stageTestRead(t, filepath.Join(stateDir, "sample.archive.txt")); got != "soundcloud 21\n" {
+				t.Errorf("archive = %q", got)
+			}
+			assertNoDownloadStages(t, target)
+		})
+	}
 }

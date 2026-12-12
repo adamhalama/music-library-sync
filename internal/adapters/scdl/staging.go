@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 )
@@ -16,12 +17,13 @@ func validateStageDir(stage string) error {
 	return nil
 }
 
-func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
+func stagedSCDLArgs(extra []string, stage, workDir string) ([]string, error) {
 	var args []string
+	explicitFormats := map[string]string{}
 	for i := 0; i < len(extra); i++ {
 		name, value, inline := strings.Cut(extra[i], "=")
 		switch name {
-		case "--name-format", "--playlist-name-format", "--min-size", "--max-size", "--client-id", "--auth-token":
+		case "--name-format", "--playlist-name-format", "--min-size", "--max-size", "--auth-token":
 			if !inline && i+1 < len(extra) {
 				i++
 				value = extra[i]
@@ -29,8 +31,12 @@ func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
 			if value == "" || strings.HasPrefix(value, "-") {
 				return nil, fmt.Errorf("scdl adapter.extra_args requires a value for %s", name)
 			}
-			if (name == "--name-format" || name == "--playlist-name-format") && !safeNameFormat(value) {
-				return nil, fmt.Errorf("scdl staging requires a relative template for %s", name)
+			if name == "--name-format" || name == "--playlist-name-format" {
+				if !safeNameFormat(value) {
+					return nil, fmt.Errorf("scdl staging requires a relative template for %s", name)
+				}
+				explicitFormats[name] = value
+				continue
 			}
 			args = append(args, name, value)
 		case "-a", "-f", "-C", "-t", "-p", "-r", "-c", "--force-metadata", "--addtimestamp", "--addtofile",
@@ -45,12 +51,38 @@ func stagedSCDLArgs(extra []string, stage string) ([]string, error) {
 			return nil, fmt.Errorf("scdl staging cannot safely use adapter.extra_args %q", name)
 		}
 	}
-	return append(args, "--path", stage), nil
+	configFormats, err := auth.SCDLNameFormats(workDir)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, "--path", stage)
+	for _, format := range []struct {
+		flag, key, fallback string
+	}{
+		// Defaults from the scdl 3.0.9 package's scdl.cfg.
+		{"--name-format", "name_format", "[%(id)s] %(uploader)s - %(title)s.%(ext)s"},
+		{"--playlist-name-format", "playlist_name_format", "%(playlist_index)s. %(uploader)s - %(title)s.%(ext)s"},
+	} {
+		value, explicit := explicitFormats[format.flag]
+		if !explicit {
+			if configured, ok := configFormats[format.flag]; ok {
+				if !safeNameFormat(configured) {
+					path, _ := auth.SCDLConfigPath(workDir)
+					return nil, fmt.Errorf("%s: scdl staging requires a relative template for %s", path, format.key)
+				}
+				value = configured
+			} else {
+				value = format.fallback
+			}
+		}
+		args = append(args, format.flag, value)
+	}
+	return args, nil
 }
 
 func safeNameFormat(value string) bool {
 	slashPath := strings.ReplaceAll(value, "\\", "/")
-	if !filepath.IsLocal(value) || strings.HasPrefix(slashPath, "/") || strings.ContainsAny(value, "$~:\r\n") {
+	if strings.TrimSpace(value) == "" || strings.TrimSpace(value) == "-" || !filepath.IsLocal(value) || strings.HasPrefix(slashPath, "/") || strings.ContainsAny(value, "$~:\r\n") {
 		return false
 	}
 	for _, part := range strings.Split(slashPath, "/") {
