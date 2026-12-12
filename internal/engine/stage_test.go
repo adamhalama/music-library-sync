@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -302,6 +303,30 @@ func TestBrowserDownloadStaging(t *testing.T) {
 					t.Fatal("clash overwrote the competing file or went unreported")
 				}
 				final = filepath.Join(target, "track (1).wav")
+				want := []SoundCloudRenamedDownload{{OriginalName: "track.wav", PublishedName: "track (1).wav", SourceID: "sample", TrackID: "17"}}
+				if !slices.Equal(result.RenamedOnClash, want) {
+					t.Fatalf("unexpected clash summary: %+v", result.RenamedOnClash)
+				}
+				var sourceFinished bool
+				var printed bytes.Buffer
+				for _, event := range events.events {
+					switch event.Event {
+					case output.EventSourceFinished:
+						entries, _ := event.Details["renamed_on_clash"].([]SoundCloudRenamedDownload)
+						sourceFinished = event.Level == output.LevelWarn && event.Details["renamed_on_clash_count"] == 1 && slices.Equal(entries, want)
+					case output.EventSyncFinished:
+						if err := output.NewHumanEmitter(&printed, &printed, true, false).Emit(event); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if !sourceFinished {
+					t.Fatal("source-finished warning with structured clash details missing")
+				}
+				if !strings.Contains(printed.String(), "[sample] saved as 'track (1).wav' because 'track.wav' already exists\n") {
+					t.Fatalf("clash missing from printed summary: %s", &printed)
+				}
+				t.Log("\n" + strings.TrimSpace(printed.String()))
 			}
 			if stageTestRead(t, final) != "tagged audio" {
 				t.Fatal("tagged file was not published")
