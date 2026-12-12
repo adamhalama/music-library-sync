@@ -812,11 +812,13 @@ func (s *Syncer) runGenericAdapter(
 		}
 		spec.DisplayCommand = spec.RedactOutput(spec.DisplayCommand)
 		var selection []soundCloudRemoteTrack
-		if len(sourceForExec.SelectedPlaylistIDs) != 0 {
+		var mismatchPath string
+		if stage != nil && len(sourceForExec.SelectedPlaylistIDs) != 0 {
 			selection = plannedTracks
+			mismatchPath = filepath.Join(stage.dir, soundCloudSelectionMismatch)
 		}
 		spec.prepareCommand = func(cmd *exec.Cmd) (func(), error) {
-			return signIn.prepareCommand(cmd, true, selection, func() { provedSignIn = true })
+			return signIn.prepareCommand(cmd, true, selection, mismatchPath, func() { provedSignIn = true })
 		}
 	}
 
@@ -990,6 +992,15 @@ func (s *Syncer) runGenericAdapter(
 	}
 	execResult := s.Runner.Run(ctx, spec)
 	s.flushFlowParser(&flow, source)
+	if stage != nil {
+		if err := stage.checkSelectionMismatch(); err != nil {
+			_ = cleanupTempStateFiles(stateSwap)
+			failure := s.sourceSetupFailure(cfg, source.ID, "run scdl", err)
+			failure.Interrupted = execResult.Interrupted || ctx.Err() != nil
+			failure.Stop = failure.Stop || failure.Interrupted
+			return failure
+		}
+	}
 	if execResult.Interrupted || (stage != nil || source.Sync.AppendOnly) && ctx.Err() != nil {
 		return interruptDownload(execResult)
 	}

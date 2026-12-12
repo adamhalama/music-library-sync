@@ -28,7 +28,7 @@ const (
 	scdlPublicationComplete = "complete"
 )
 
-var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage}
+var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage, soundCloudSelectionMismatch}
 
 var errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
 

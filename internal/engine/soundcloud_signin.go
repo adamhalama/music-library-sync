@@ -92,7 +92,10 @@ func (a soundCloudSignIn) credentialInURL(raw string) bool {
 
 // Only the Python process gets the token, through an anonymous pipe. The
 // temporary directory holds the bootstrap and scdl's isolated settings.
-func (a soundCloudSignIn) prepareCommand(cmd *exec.Cmd, scdl bool, selection []soundCloudRemoteTrack, signedIn func()) (func(), error) {
+func (a soundCloudSignIn) prepareCommand(cmd *exec.Cmd, scdl bool, selection []soundCloudRemoteTrack, mismatchPath string, signedIn func()) (func(), error) {
+	if cmd.Err != nil {
+		return nil, cmd.Err
+	}
 	dir, err := os.MkdirTemp("", "udl-soundcloud-")
 	if err != nil {
 		return nil, errors.New("could not prepare private SoundCloud sign-in")
@@ -135,8 +138,16 @@ func (a soundCloudSignIn) prepareCommand(cmd *exec.Cmd, scdl bool, selection []s
 	if scdl {
 		env = append(env, "XDG_CONFIG_HOME="+dir, "UDL_SOUNDCLOUD_AUTH_MODE=scdl")
 	} else {
-		env = append(env, "UDL_SOUNDCLOUD_AUTH_MODE=yt-dlp")
+		// Pass the resolved executable, never argv[0] or a path relative to the
+		// child's working directory. Standard yt-dlp zipapps need it at startup.
+		launcher, err := filepath.Abs(cmd.Path)
+		if err != nil {
+			cleanup()
+			return nil, errors.New("could not resolve the SoundCloud downloader")
+		}
+		env = append(env, "UDL_SOUNDCLOUD_AUTH_MODE=yt-dlp", "UDL_SOUNDCLOUD_AUTH_LAUNCHER="+launcher)
 	}
+	env = append(env, "UDL_SOUNDCLOUD_SELECTION_MISMATCH="+mismatchPath)
 	cmd.Env = env
 	cmd.ExtraFiles = append(cmd.ExtraFiles, r)
 	return cleanup, nil
@@ -154,7 +165,7 @@ func (a soundCloudSignIn) lookup(ctx context.Context, resource, template string,
 	args = append(args, "--", resource)
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	signedIn := false
-	cleanup, err := a.prepareCommand(cmd, false, nil, func() { signedIn = true })
+	cleanup, err := a.prepareCommand(cmd, false, nil, "", func() { signedIn = true })
 	if err != nil {
 		return nil, false, err
 	}
@@ -188,6 +199,22 @@ func (a soundCloudSignIn) lookup(ctx context.Context, resource, template string,
 	return rows.Bytes(), bytes.Contains(log.Bytes(), []byte("WARNING:")), nil
 }
 
+const soundCloudSelectionMismatch = ".udl-scdl-selection-mismatch"
+
+var errSoundCloudSelectionMismatch = errors.New("SoundCloud track order changed after selection; rebuild the plan")
+
+func (stage downloadStage) checkSelectionMismatch() error {
+	_, err := os.Lstat(filepath.Join(stage.dir, soundCloudSelectionMismatch))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("check SoundCloud selection: %w", err)
+	default:
+		return errSoundCloudSelectionMismatch
+	}
+}
+
 func (stage *scdlDownloadStage) verifySelectedTracks(planned []soundCloudRemoteTrack) error {
 	selected := idSet{}
 	for _, track := range planned {
@@ -199,7 +226,7 @@ func (stage *scdlDownloadStage) verifySelectedTracks(planned []soundCloudRemoteT
 	}
 	for _, track := range completed {
 		if _, ok := selected[track.ID]; !ok {
-			return errors.New("SoundCloud track order changed after selection; rebuild the plan")
+			return errSoundCloudSelectionMismatch
 		}
 	}
 	return nil

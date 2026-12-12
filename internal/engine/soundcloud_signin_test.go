@@ -1,10 +1,16 @@
 package engine
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/jaa/update-downloads/internal/auth"
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 func TestSoundCloudPrivateOAuthTransport(t *testing.T) {
@@ -69,16 +75,19 @@ urllib.request.OpenerDirector.open = lambda self, request, *args, **kwargs: requ
 
 bootstrap, proof = sys.argv[1:]
 pathlib.Path(proof).with_name("selection").write_text("301")
-runpy.run_path(bootstrap)["install"](token, "yt-dlp", proof)
+mismatch = pathlib.Path(proof).with_name("mismatch")
+runpy.run_path(bootstrap)["install"](token, "yt-dlp", proof, mismatch)
 opts = Downloader({"match_filter": lambda info, **kwargs: "too long"}).params
 assert opts["username"] == "oauth" and opts["password"] == token
 assert opts["match_filter"]({"id": "301"}) == "too long"
+assert not mismatch.exists()
 try:
     opts["match_filter"]({"id": "302"})
 except RuntimeError as err:
     assert "track order changed" in str(err)
 else:
     raise AssertionError("an unselected track passed the download filter")
+assert mismatch.is_file()
 
 sc = Extractor()
 sc._verify_oauth_token(token)
@@ -129,5 +138,194 @@ assert RequestsSession().send(types.SimpleNamespace(url=api, body=None, headers=
 	output, err := exec.Command(python, "-I", "-S", "-c", fixture, path, filepath.Join(dir, "proof")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("private OAuth transport fixture: %v\n%s", err, output)
+	}
+}
+
+func writeSoundCloudPythonFixture(t *testing.T, dir string) {
+	t.Helper()
+	for path, content := range map[string]string{
+		"yt_dlp/__init__.py":           "class YoutubeDL:\n    def __init__(self, params):\n        self.params = params\n",
+		"yt_dlp/extractor/__init__.py": "",
+		"yt_dlp/extractor/soundcloud.py": `
+class SoundcloudBaseIE:
+    def _verify_oauth_token(self, value):
+        assert value == "fixture-only-oauth"
+        self.report_login()
+    def report_login(self):
+        pass
+`,
+		"yt_dlp/networking/__init__.py": "",
+		"yt_dlp/networking/_urllib.py":  "from urllib.request import HTTPRedirectHandler as RedirectHandler\n",
+		"yt_dlp/utils.py":               "class DownloadError(Exception): pass\n",
+		"scdl/__init__.py":              "",
+		"scdl/scdl.py": `
+def _get_config(path):
+    from configparser import ConfigParser
+    config = ConfigParser()
+    config["scdl"] = {}
+    return config
+`,
+	} {
+		stageTestWrite(t, filepath.Join(dir, path), content)
+	}
+}
+
+func TestSoundCloudSelectionMismatchFailsEvenWhenSCDLExitsZero(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	for _, mode := range []string{"mismatch", "interrupted mismatch", "duration skip"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			writeSoundCloudPythonFixture(t, root)
+			t.Setenv("PYTHONPATH", root)
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("FIXTURE_SELECTION_MODE", mode)
+			const fixture = `
+import json
+import os
+import pathlib
+import sys
+from scdl.scdl import _get_config
+from yt_dlp import YoutubeDL
+from yt_dlp.extractor.soundcloud import SoundcloudBaseIE
+from yt_dlp.utils import DownloadError
+
+SoundcloudBaseIE()._verify_oauth_token(_get_config(None)["scdl"]["auth_token"])
+stage = pathlib.Path(sys.argv[-1])
+opts = YoutubeDL({"match_filter": lambda info, **kwargs: "too long"}).params
+if os.environ["FIXTURE_SELECTION_MODE"] == "duration skip":
+    assert opts["match_filter"]({"id": "301"}) == "too long"
+else:
+    audio = stage / "selected.mp3"
+    audio.write_text("unpublished audio")
+    (stage / ".udl-scdl-completed").write_text(json.dumps("301") + "\t" + json.dumps(str(audio)) + "\n")
+    try:
+        opts["match_filter"]({"id": "302"})
+    except DownloadError:
+        pass
+    else:
+        raise AssertionError("the selection filter accepted the wrong track")
+`
+			if err := os.WriteFile(filepath.Join(root, "fakebin"), []byte("#!"+python+"\n"+fixture), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target, stateDir := syncerTestDirs(t, root, "selection")
+			state := filepath.Join(stateDir, "source.scdl")
+			archive := filepath.Join(stateDir, "source-archive.txt")
+			tempState := filepath.Join(stateDir, "pending.scdl")
+			oldAudio := filepath.Join(target, "old.mp3")
+			stageTestWrite(t, oldAudio, "old audio")
+			stageTestWrite(t, state, "soundcloud 900 old.mp3\n")
+			stageTestWrite(t, archive, "soundcloud 900\n")
+			if mode != "duration skip" {
+				stageTestWrite(t, tempState, "soundcloud 800 pending.mp3\n")
+			}
+
+			source := config.Source{ID: "source", Type: config.SourceTypeSoundCloud,
+				TargetDir: target, URL: "https://soundcloud.com/example/sets/fixture", StateFile: "source.scdl",
+				DownloadArchivePath: archive, Adapter: config.AdapterSpec{Kind: "scdl"}}
+			execution := source
+			execution.SelectedPlaylistIDs = []int{1}
+			cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}}
+			planned := []soundCloudRemoteTrack{{ID: "301"}}
+			swap := soundCloudStateSwap{OriginalSyncPath: state, OriginalArchivePath: archive, RemoteTracks: planned}
+			if mode != "duration skip" {
+				swap.CanRemoveDeparted, swap.TempSyncPath = true, tempState
+			}
+			resolve := resolveSoundCloudClientIDWithSourceFn
+			t.Cleanup(func() { resolveSoundCloudClientIDWithSourceFn = resolve })
+			resolveSoundCloudClientIDWithSourceFn = func() (string, auth.CredentialStorageSource, error) {
+				t.Fatal("mismatched selection reached membership verification")
+				return "", auth.CredentialStorageSourceNone, nil
+			}
+			opts := SyncOptions{ConfirmSongChanges: func(string, bool) (bool, error) {
+				t.Fatal("mismatched selection reached removal confirmation")
+				return true, nil
+			}}
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), soundCloudSignInKey{}, soundCloudSignIn{token: "fixture-only-oauth"}))
+			defer cancel()
+			runner := stageTestRunner(func(ctx context.Context, spec ExecSpec) ExecResult {
+				result := NewSubprocessRunner(nil, nil, nil).Run(ctx, spec)
+				if result.ExitCode != 0 {
+					t.Fatalf("fixture process exit = %d: %v\n%s", result.ExitCode, result.Err, result.StderrTail)
+				}
+				if mode == "interrupted mismatch" {
+					cancel()
+				}
+				return result
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(nil, runner, events)
+			outcome := syncer.runSoundCloudSCDL(ctx, cfg, source, fakeAdapter{}, execution, nil, planned, swap, DownloadOrderNewestFirst, opts)
+			if mode == "duration skip" {
+				if outcome.Succeeded != 1 || outcome.Failed != 0 {
+					t.Fatalf("duration skip failed: %+v, %+v", outcome, events.events)
+				}
+			} else if outcome.Succeeded != 0 || outcome.Failed != 1 || outcome.Interrupted != (mode == "interrupted mismatch") ||
+				!stageTestEvent(events.events, output.LevelError, "track order changed") {
+				t.Fatalf("mismatch did not fail the source: %+v, %+v", outcome, events.events)
+			}
+			stageTestAbsent(t, filepath.Join(target, "selected.mp3"))
+			stageTestAbsent(t, tempState)
+			assertNoDownloadStages(t, target)
+			if stageTestRead(t, oldAudio) != "old audio" || stageTestRead(t, state) != "soundcloud 900 old.mp3\n" ||
+				stageTestRead(t, archive) != "soundcloud 900\n" {
+				t.Fatal("published, removed, or committed data despite a skipped download")
+			}
+		})
+	}
+}
+
+func TestSoundCloudSignedLookupWithYTDLPEntryPoints(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	root := t.TempDir()
+	venv := filepath.Join(root, "venv")
+	if output, err := exec.Command(python, "-I", "-m", "venv", "--without-pip", venv).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture Python environment: %v\n%s", err, output)
+	}
+	python = filepath.Join(venv, "bin", "python")
+	t.Setenv("PYTHONPATH", "")
+	if output, err := exec.Command(python, "-c", `import importlib.util; assert importlib.util.find_spec("yt_dlp") is None`).CombinedOutput(); err != nil {
+		t.Fatalf("yt-dlp must be absent outside the fixture: %v\n%s", err, output)
+	}
+
+	packages := filepath.Join(root, "packages")
+	writeSoundCloudPythonFixture(t, packages)
+	const entry = `
+from yt_dlp import YoutubeDL
+from yt_dlp.extractor.soundcloud import SoundcloudBaseIE
+opts = YoutubeDL({}).params
+assert opts["username"] == "oauth"
+SoundcloudBaseIE()._verify_oauth_token(opts["password"])
+print("udl-track\t301")
+`
+	stageTestWrite(t, filepath.Join(packages, "__main__.py"), entry)
+	for _, kind := range []string{"installed entry point", "executable zip"} {
+		t.Run(kind, func(t *testing.T) {
+			bin := t.TempDir()
+			launcher := filepath.Join(bin, "yt-dlp")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if kind == "executable zip" {
+				out, err := exec.Command(python, "-m", "zipapp", packages, "-p", python, "-o", launcher).CombinedOutput()
+				if err != nil {
+					t.Fatalf("create executable yt-dlp zip fixture: %v\n%s", err, out)
+				}
+			} else {
+				t.Setenv("PYTHONPATH", packages)
+				if err := os.WriteFile(launcher, []byte(fmt.Sprintf("#!%s\n%s", python, entry)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			signIn := soundCloudSignIn{token: "fixture-only-oauth"}
+			rows, warnings, err := signIn.lookup(context.Background(), "https://soundcloud.com/example/song", "%(id)s")
+			if err != nil || warnings || string(rows) != "301\n" {
+				t.Fatalf("signed lookup: rows = %q, warnings = %v, error = %v", rows, warnings, err)
+			}
+		})
 	}
 }
