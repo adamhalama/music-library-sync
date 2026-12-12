@@ -159,7 +159,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 		if stderr.Len() != 0 || !complete {
 			return tracks, fmt.Errorf("%w (yt-dlp returned warnings or invalid track rows)", errIncompleteSoundCloudList)
 		}
-		return tracks, verifySoundCloudMembership(ctx, listURL, tracks)
+		return tracks, nil
 	}
 	return parseSoundCloudTrackList(output), nil
 }

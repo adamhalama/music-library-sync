@@ -241,7 +241,7 @@ func TestSignedInSoundCloudSyncDoesNotOfferRemovals(t *testing.T) {
 				if strings.Contains(event.Message, token) {
 					t.Fatal("an event exposed the token")
 				}
-				if event.Level == output.LevelWarn && strings.Contains(event.Message, "SoundCloud sign-in is configured; udl can't verify the signed-in track list; no removals offered") {
+				if event.Level == output.LevelWarn && strings.Contains(event.Message, "udl can't verify the signed-in track list") && strings.Contains(event.Message, "no removals offered") {
 					foundWarning = true
 				}
 			}

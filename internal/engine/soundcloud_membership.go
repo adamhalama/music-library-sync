@@ -7,25 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/jaa/update-downloads/internal/auth"
-	"github.com/jaa/update-downloads/internal/config"
 )
-
-func verifySoundCloudAnonymousDownloads(source config.Source, stage string) error {
-	tokens, err := auth.SCDLAuthTokens(source.Adapter.ExtraArgs, filepath.Join(stage, "downloads"))
-	if len(tokens) > 0 {
-		return fmt.Errorf("SoundCloud sign-in is configured; udl can't verify the signed-in track list")
-	}
-	if err != nil {
-		return fmt.Errorf("udl can't verify SoundCloud sign-in settings")
-	}
-	return nil
-}
 
 func verifySoundCloudMembership(ctx context.Context, listURL string, tracks []soundCloudRemoteTrack) error {
 	resource, err := url.Parse(listURL)
@@ -45,7 +30,7 @@ func verifySoundCloudMembership(ctx context.Context, listURL string, tracks []so
 	}
 	resource.Fragment = ""
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := soundCloudMembershipClient(10 * time.Second)
 	clientID, _, _ := resolveSoundCloudClientIDWithSourceFn()
 	if clientID == "" {
 		clientID = soundCloudWebClientID(ctx, client)

@@ -16,6 +16,9 @@ import (
 type policySoundCloudTransport struct{}
 
 func (policySoundCloudTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if scenario := os.Getenv("UDL_TEST_SC_SIGNED"); scenario != "" {
+		return signedPolicyResponse(req, scenario)
+	}
 	wantResource := os.Getenv("UDL_TEST_SC_RESOURCE")
 	if req.URL.Host != "api-v2.soundcloud.com" || req.URL.Path != "/resolve" ||
 		req.URL.Query().Get("url") != wantResource || req.URL.Query().Get("client_id") != "test-client-id" {
@@ -62,9 +65,27 @@ while [ "$#" -gt 0 ]; do
   --sync) state=$2; shift;;
   --path) dir=$2; shift;;
   --yt-dlp-args) yargs=$2; shift;;
+  --auth-token) auth=$2; shift;;
  esac
  shift
 done
+if [ -n "$UDL_TEST_SC_SIGNED" ]; then
+ case "$UDL_TEST_SC_SIGNED" in
+  ambiguous) ;;
+  *) [ "$auth" = fixture-auth-token ] || exit 91;;
+ esac
+ if [ "$UDL_TEST_SC_SIGNED" != no-login ]; then
+  echo "[soundcloud:user] Logging in" >&2
+ fi
+ if [ "$UDL_TEST_SC_SIGNED" = guest ]; then
+  echo 'WARNING: Provided authorization token is invalid. Continuing as guest' >&2
+ fi
+ # Exercise the adapter's redaction with a credential split over two writes.
+ if [ -n "$auth" ]; then
+  printf 'auth=%s' "${auth%token}"
+  printf 'token\n'
+ fi
+fi
 case "$yargs" in
  *--download-archive\ *) archive=${yargs#*--download-archive }; archive=${archive%% *};;
 esac

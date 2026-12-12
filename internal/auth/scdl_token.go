@@ -48,6 +48,64 @@ func SCDLAuthTokens(args []string, workDir string) ([]string, error) {
 	return tokens, err
 }
 
+// SCDLVerificationToken resolves the credential scdl passes to yt-dlp.
+// An empty token with no error means the supported settings are anonymous.
+func SCDLVerificationToken(args []string, workDir string) (token string, pin bool, err error) {
+	unsupported := errors.New("udl can't verify the signed-in track list with these SoundCloud sign-in settings")
+	var explicit []string
+	for i := 0; i < len(args); i++ {
+		rawFlag, value, inline := strings.Cut(args[i], "=")
+		flag := strings.TrimSpace(rawFlag)
+		switch {
+		case len(flag) > 2 && strings.HasPrefix("--auth-token", flag):
+			if flag != "--auth-token" || flag != rawFlag {
+				return "", false, unsupported
+			}
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			explicit = append(explicit, value)
+		case len(flag) > 2 && strings.HasPrefix("--yt-dlp-args", flag):
+			if flag != "--yt-dlp-args" || flag != rawFlag {
+				return "", false, unsupported
+			}
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if _, signedIn := ytdlpCredentials(value); signedIn {
+				return "", false, unsupported
+			}
+		}
+	}
+	var candidates []string
+	if len(explicit) != 0 {
+		candidates = explicit
+	} else {
+		values, err := scdlConfigValues(workDir, "auth_token")
+		if err != nil {
+			return "", false, unsupported
+		}
+		candidates = values["auth_token"]
+		if len(candidates) == 0 || len(candidates) == 1 && candidates[0] == "" {
+			return "", false, nil
+		}
+	}
+	if len(candidates) != 1 || strings.ContainsAny(candidates[0], "\r\n") {
+		return "", false, unsupported
+	}
+	token = candidates[0]
+	if prefix, value, ok := strings.Cut(token, " "); ok && prefix == "OAuth" {
+		token = strings.TrimSpace(value)
+	}
+	if token == "" || len(token) > 2048 || strings.ContainsAny(token, " \t") || strings.HasPrefix(token, "OAuth") ||
+		strings.Trim(token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~") != "" {
+		return "", false, unsupported
+	}
+	return token, len(explicit) == 0, nil
+}
+
 // yt-dlp uses optparse after scdl splits the nested string with shlex.
 func ytdlpCredentials(raw string) ([]string, bool) {
 	fields := splitYTDLPArgs(raw)
