@@ -288,7 +288,7 @@ func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) 
 func (s *Syncer) planAndRunSource(ctx context.Context, cfg config.Config, source config.Source, adapter Adapter, opts SyncOptions) sourceRunOutcome {
 	switch source.Adapter.Kind {
 	case "scdl", "scdl-freedl", "deemix":
-		statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
+		statePath, err := resolveStageStatePath(source, cfg.Defaults)
 		if err != nil {
 			return s.sourceSetupFailure(cfg, source.ID, "resolve lock path", err)
 		}
@@ -846,9 +846,8 @@ func (s *Syncer) runGenericAdapter(
 
 	finishStage := func(publish bool) error {
 		publishErr, reconcileErr := stage.finish(s, source.ID, publish)
-		if reconcileErr == nil && errors.Is(publishErr, errSCDLCompletedOutsideStage) {
-			// Keep successfully published tracks in the source state even
-			// when another track escaped the stage.
+		if reconcileErr == nil && (errors.Is(publishErr, errSCDLCompletedOutsideStage) || errors.Is(publishErr, errSCDLPublishMedia)) {
+			// Preserve the records of successful tracks on partial publication.
 			reconcileErr = commitTempStateFiles(stateSwap)
 		}
 		err := errors.Join(publishErr, reconcileErr)

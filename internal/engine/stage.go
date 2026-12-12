@@ -35,6 +35,19 @@ func stagePrefix(id string) string {
 	return ".udl-stage-" + safe + "-"
 }
 
+// Lock and recover a stage using the same state file, even through a symlink.
+func resolveStageStatePath(source config.Source, defaults config.Defaults) (string, error) {
+	path, err := config.ResolveStateFile(defaults.StateDir, source.StateFile)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return fileops.ResolveSymlinks(path)
+}
+
 func resolveDownloadTarget(target string) (string, error) {
 	target, err := config.ResolveTargetDir(target)
 	if err != nil {

@@ -368,7 +368,7 @@ func TestStagedSourceLockAllowsOtherSources(t *testing.T) {
 			other.ID, other.StateFile = "available", "available.state"
 			other.Type, other.Sync.AppendOnly = config.SourceTypeSoundCloud, false
 			other.Adapter.Kind = "fake"
-			lockPath := filepath.Join(stateDir, source.StateFile) + ".lock"
+			lockPath := filepath.Join(stageTestCanonical(t, stateDir), source.StateFile) + ".lock"
 			lock, busy, err := trySourceLock(lockPath)
 			if err != nil || busy {
 				t.Fatalf("acquire first lock: %v", err)
@@ -392,6 +392,77 @@ func TestStagedSourceLockAllowsOtherSources(t *testing.T) {
 				t.Fatalf("lock did not isolate source: %+v, %v, %+v", result, err, events.events)
 			}
 		})
+	}
+}
+
+func TestStateFileAliasRespectsActiveStageLock(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "alias")
+	state := filepath.Join(stateDir, "sample.scdl")
+	stageTestWrite(t, state, "")
+	if err := os.Symlink(state, filepath.Join(stateDir, "alias.scdl")); err != nil {
+		t.Fatal(err)
+	}
+	lock, busy, err := trySourceLock(state + ".lock")
+	if err != nil || busy {
+		t.Fatalf("lock state: %v, busy %t", err, busy)
+	}
+	defer lock.release()
+	active := filepath.Join(target, ".udl-stage-sample-123", "active.part")
+	stageTestWrite(t, active, "downloading")
+	source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: target,
+		URL: "https://soundcloud.com/sample", StateFile: "alias.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}, Sources: []config.Source{source}}
+	original := enumerateSoundCloudTracksFn
+	t.Cleanup(func() { enumerateSoundCloudTracksFn = original })
+	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) { return nil, nil }
+	events := &captureEventEmitter{}
+	syncer := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, noOpRunner{}, events)
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+	if result.Failed != 1 || err != nil || !stageTestEvent(events.events, output.LevelError, "already syncing") {
+		t.Errorf("alias bypassed lock: failed=%d err=%v", result.Failed, err)
+	}
+	if got := stageTestRead(t, active); got != "downloading" {
+		t.Errorf("active stage changed: %q", got)
+	}
+}
+
+func TestSCDLMediaPublicationFailureFailsSource(t *testing.T) {
+	target, stateDir := syncerTestDirs(t, t.TempDir(), "publish")
+	source := config.Source{ID: "sample", Type: config.SourceTypeSoundCloud, TargetDir: target,
+		URL: "https://soundcloud.com/sample", StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	cfg := config.Config{Defaults: config.Defaults{StateDir: stateDir}}
+	// A regular file blocks creation of the destination directory even when run as root.
+	blocked := filepath.Join(target, "album")
+	stageTestWrite(t, blocked, "existing")
+	runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+		dir, state, archive := spec.Args[2], spec.Args[3], spec.Args[4]
+		first, second := filepath.Join(dir, "good.m4a"), filepath.Join(dir, "album", "blocked.m4a")
+		stageTestWrite(t, first, "good")
+		stageTestWrite(t, second, "blocked")
+		stageTestWrite(t, state, fmt.Sprintf("soundcloud 20 %s\nsoundcloud 21 %s\n", first, second))
+		stageTestWrite(t, archive, "soundcloud 20\nsoundcloud 21\n")
+		stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n%q\t%q\n", "20", first, "21", second))
+		return ExecResult{}
+	})
+	events := &captureEventEmitter{}
+	syncer := NewSyncer(nil, runner, events)
+	outcome := syncer.runSoundCloudSCDL(context.Background(), cfg, source, stagedSCDLTestAdapter{}, source, nil, nil,
+		soundCloudStateSwap{}, DownloadOrderNewestFirst, SyncOptions{})
+	if outcome.Failed != 1 || outcome.Succeeded != 0 || !stageTestEvent(events.events, output.LevelError, "album") {
+		t.Errorf("publication failure: failed=%d succeeded=%d", outcome.Failed, outcome.Succeeded)
+	}
+	if got := stageTestRead(t, blocked); got != "existing" {
+		t.Errorf("existing file changed: %q", got)
+	}
+	final := filepath.Join(stageTestCanonical(t, target), "good.m4a")
+	if got := stageTestRead(t, final); got != "good" {
+		t.Errorf("published track: %q", got)
+	}
+	if got := stageTestRead(t, filepath.Join(stateDir, source.StateFile)); got != "soundcloud 20 "+final+"\n" {
+		t.Errorf("state: %q", got)
+	}
+	if got := stageTestRead(t, filepath.Join(stateDir, "sample.archive.txt")); got != "soundcloud 20\n" {
+		t.Errorf("archive: %q", got)
 	}
 }
 

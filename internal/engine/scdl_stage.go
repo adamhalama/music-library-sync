@@ -22,6 +22,7 @@ const scdlArchiveBaselineFile = ".udl-scdl-archive-baseline"
 var (
 	errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
 	errSCDLCompletedOutsideStage     = errors.New("completed scdl path is outside the stage")
+	errSCDLPublishMedia              = errors.New("failed to publish completed scdl media")
 )
 
 type scdlDownloadStage struct {
@@ -56,15 +57,7 @@ func openSCDLDownloadStage(source config.Source, defaults config.Defaults) (*scd
 }
 
 func resolveSCDLStageStatePaths(source config.Source, defaults config.Defaults) (string, string, error) {
-	statePath, err := config.ResolveStateFile(defaults.StateDir, source.StateFile)
-	if err != nil {
-		return "", "", err
-	}
-	statePath, err = filepath.Abs(statePath)
-	if err != nil {
-		return "", "", err
-	}
-	statePath, err = fileops.ResolveSymlinks(statePath)
+	statePath, err := resolveStageStatePath(source, defaults)
 	if err != nil {
 		return "", "", err
 	}
@@ -289,7 +282,7 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	}
 	byPath := map[string]string{}
 	outsideIDs := idSet{}
-	var outsideErr error
+	var publishErr error
 	for _, entry := range completed {
 		path := entry.Path
 		if !filepath.IsAbs(path) {
@@ -298,13 +291,13 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		resolvedPath, resolveErr := fileops.ResolveSymlinks(path)
 		if resolveErr != nil {
 			outsideIDs[entry.ID] = struct{}{}
-			outsideErr = errors.Join(outsideErr, fmt.Errorf("resolve completed scdl path %q: %w", entry.Path, resolveErr))
+			publishErr = errors.Join(publishErr, fmt.Errorf("resolve completed scdl path %q: %w", entry.Path, resolveErr))
 			continue
 		}
 		rel, err := filepath.Rel(resolvedStage, resolvedPath)
 		if err != nil || !filepath.IsLocal(rel) {
 			outsideIDs[entry.ID] = struct{}{}
-			outsideErr = errors.Join(outsideErr, fmt.Errorf("%w: %q", errSCDLCompletedOutsideStage, entry.Path))
+			publishErr = errors.Join(publishErr, fmt.Errorf("%w: %q", errSCDLCompletedOutsideStage, entry.Path))
 			continue
 		}
 		if !validStagePath(rel) || hasParentTraversal(entry.Path) {
@@ -332,6 +325,10 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		}
 		path, err := stage.publish(rel, rel)
 		if err != nil {
+			if id != "" && !errors.Is(err, os.ErrExist) {
+				publishErr = errors.Join(publishErr, fmt.Errorf("%w %q: %w", errSCDLPublishMedia, rel, err))
+				continue
+			}
 			s.stageWarning(sourceID, err)
 			continue
 		}
@@ -339,7 +336,7 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 			published[id] = path
 		}
 	}
-	return published, outsideErr
+	return published, publishErr
 }
 
 func (stage *scdlDownloadStage) filterArchive(keep func(string) bool) error {
