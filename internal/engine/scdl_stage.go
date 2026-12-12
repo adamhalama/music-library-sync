@@ -329,6 +329,8 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 			return err
 		}
 	}
+	var stateRecords, archiveRecords []string
+	replacedStateRows := map[string]string{}
 	for _, rel := range orderedPaths {
 		id := byPath[rel]
 		path, err := stage.publishTrack(id, rel)
@@ -346,19 +348,20 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		row := fmt.Sprintf("soundcloud %s %s", id, path)
 		if old, exists := stage.beforeState.ByID[id]; exists {
 			if old.RawLine != row {
-				if err := editSoundCloudStateRows(stage.statePath, map[string]string{old.RawLine: row}); err != nil {
-					return err
-				}
+				replacedStateRows[old.RawLine] = row
 			}
-		} else if err := appendSoundCloudPreservingLines(stage.statePath, row+"\n"); err != nil {
-			return err
+		} else {
+			stateRecords = append(stateRecords, row)
 		}
 		if _, known := stage.beforeArchive[id]; !known {
-			if err := appendSoundCloudPreservingLines(stage.archivePath, fmt.Sprintf("soundcloud %s\n", id)); err != nil {
-				return err
-			}
-			stage.beforeArchive[id] = struct{}{}
+			archiveRecords = append(archiveRecords, "soundcloud "+id)
 		}
+	}
+	if err := writeSCDLRecords(stage.statePath, stateRecords, replacedStateRows); err != nil {
+		return err
+	}
+	if err := writeSCDLRecords(stage.archivePath, archiveRecords, nil); err != nil {
+		return err
 	}
 	if len(orderedPaths) > 0 {
 		marker := filepath.Join(stage.dir, scdlPublicationsDir, scdlPublicationComplete)
