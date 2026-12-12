@@ -20,20 +20,20 @@ type LoadOptions struct {
 }
 
 type fileConfig struct {
-	Version   *int                 `yaml:"version"`
+	Version   *yamlInteger         `yaml:"version"`
 	Defaults  fileDefaults         `yaml:"defaults"`
 	Sources   *[]fileSource        `yaml:"sources"`
 	Rekordbox *fileRekordboxConfig `yaml:"rekordbox"`
 }
 
 type fileDefaults struct {
-	SCDL                  SCDLNames      `yaml:"scdl"`
-	Deemix                DeemixSettings `yaml:"deemix"`
-	StateDir              *string        `yaml:"state_dir"`
-	ArchiveFile           *string        `yaml:"archive_file"`
-	Threads               *int           `yaml:"threads"`
-	ContinueOnError       *bool          `yaml:"continue_on_error"`
-	CommandTimeoutSeconds *int           `yaml:"command_timeout_seconds"`
+	SCDL                  SCDLNames          `yaml:"scdl"`
+	Deemix                fileDeemixSettings `yaml:"deemix"`
+	StateDir              *string            `yaml:"state_dir"`
+	ArchiveFile           *string            `yaml:"archive_file"`
+	Threads               *int               `yaml:"threads"`
+	ContinueOnError       *bool              `yaml:"continue_on_error"`
+	CommandTimeoutSeconds *int               `yaml:"command_timeout_seconds"`
 }
 
 type fileSource struct {
@@ -45,7 +45,7 @@ type fileSource struct {
 	StateFile       string                `yaml:"state_file"`
 	Sync            fileSyncPolicy        `yaml:"sync"`
 	RekordboxImport RekordboxImportPolicy `yaml:"rekordbox_import"`
-	Adapter         AdapterSpec           `yaml:"adapter"`
+	Adapter         fileAdapterSpec       `yaml:"adapter"`
 }
 
 type fileSyncPolicy struct {
@@ -54,6 +54,28 @@ type fileSyncPolicy struct {
 	LocalIndexCache *bool  `yaml:"local_index_cache"`
 	AppendOnly      bool   `yaml:"append_only"`
 	DownloadOrder   string `yaml:"download_order"`
+}
+
+// yaml.v3 otherwise truncates a floating point scalar assigned to an int.
+type yamlInteger int
+
+func (v *yamlInteger) UnmarshalYAML(node *yaml.Node) error {
+	if node.ShortTag() != "!!int" {
+		return fmt.Errorf("line %d: expected an integer", node.Line)
+	}
+	return node.Decode((*int)(v))
+}
+
+type fileDeemixSettings struct {
+	BitrateKbps *yamlInteger `yaml:"bitrate_kbps"`
+}
+
+type fileAdapterSpec struct {
+	SCDLNames          `yaml:",inline"`
+	fileDeemixSettings `yaml:",inline"`
+	Kind               string   `yaml:"kind"`
+	ExtraArgs          []string `yaml:"extra_args"`
+	MinVersion         string   `yaml:"min_version"`
 }
 
 type fileRekordboxConfig struct {
@@ -143,9 +165,9 @@ func parseFileConfig(payload []byte, path string) (fileConfig, error) {
 
 func applyFileConfig(cfg *Config, fc fileConfig) {
 	cfg.Defaults.SCDL = fc.Defaults.SCDL
-	cfg.Defaults.Deemix = fc.Defaults.Deemix
+	cfg.Defaults.Deemix.BitrateKbps = (*int)(fc.Defaults.Deemix.BitrateKbps)
 	if fc.Version != nil {
-		cfg.Version = *fc.Version
+		cfg.Version = int(*fc.Version)
 	}
 	if fc.Defaults.StateDir != nil {
 		cfg.Defaults.StateDir = strings.TrimSpace(*fc.Defaults.StateDir)
@@ -188,7 +210,7 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 				RekordboxImport: RekordboxImportPolicy{NewOnly: copyBoolPtr(fs.RekordboxImport.NewOnly)},
 				Adapter: AdapterSpec{
 					SCDLNames:      fs.Adapter.SCDLNames,
-					DeemixSettings: fs.Adapter.DeemixSettings,
+					DeemixSettings: DeemixSettings{BitrateKbps: (*int)(fs.Adapter.BitrateKbps)},
 					Kind:           strings.TrimSpace(fs.Adapter.Kind),
 					ExtraArgs:      append([]string{}, fs.Adapter.ExtraArgs...),
 					MinVersion:     strings.TrimSpace(fs.Adapter.MinVersion),

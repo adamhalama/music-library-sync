@@ -132,7 +132,7 @@ func TestConfigMigration(t *testing.T) {
 		if err != nil || len(entries) != 1 || readConfigTest(t, path) != old {
 			t.Fatal("preview or rejection changed files")
 		}
-		for _, want := range []string{"likes: scdl.cfg names -> new tracks", "protected: append-only", "streaming: deemix 320 kbps -> deemix 320 kbps", "legacy: spotdl -> spotdl"} {
+		for _, want := range []string{"likes: scdl.cfg names -> track {title} [{id}]", "protected: append-only", "streaming: deemix 320 kbps -> deemix 320 kbps", "legacy: spotdl -> spotdl"} {
 			if !strings.Contains(out.String(), want) || strings.Contains(out.String(), "hidden") {
 				t.Fatal(out.String())
 			}
@@ -210,5 +210,51 @@ func TestConfigMigrationNonDefaultBitrate(t *testing.T) {
 	result := readConfigTest(t, path)
 	if !strings.Contains(result, "bitrate_kbps: 128") || !strings.Contains(result, "--portable # portable") || strings.Contains(result, "name_format") {
 		t.Fatal(result)
+	}
+}
+
+func TestEditorReservesUnchangedIDsBeforeMatchingRenames(t *testing.T) {
+	raw := []byte("version: 2\nsources:\n  - id: first # first comment\n  - id: second # second comment\n")
+	before, err := ParseSingleFile("test", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := before
+	after.Sources = []Source{before.Sources[1], before.Sources[0]}
+	after.Sources[0].ID = "renamed"
+	data, err := editYAML(raw, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "id: renamed # second comment\n  - id: first # first comment") {
+		t.Fatal(string(data))
+	}
+}
+
+func TestMigrationPreservesLegacyNameOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := strings.Replace(fmt.Sprintf(exampleV1, "/tmp/state"), "[--yt-dlp-args, --no-overwrites]", `[--name-format, "{title}", "--playlist-name-format={playlist[title]}_{title}", --yt-dlp-args, --no-overwrites]`, 1)
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := MigrateV2(path, true, &out, func() (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadSingleFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Sources[0].Adapter
+	if *a.NameFormat != "{title}" || *a.PlaylistNameFormat != "{playlist[title]}_{title}" || strings.Join(a.ExtraArgs, " ") != "--yt-dlp-args --no-overwrites" || strings.Count(out.String(), "track {title}, playlist {playlist[title]}_{title}") != 2 {
+		t.Fatal(a, out.String())
+	}
+}
+
+func TestConfigRejectsFractionalSettings(t *testing.T) {
+	for _, input := range []string{"version: 2.5", "defaults: {deemix: {bitrate_kbps: 320.5}}", "sources: [{adapter: {bitrate_kbps: 128.2}}]"} {
+		if _, err := ParseSingleFile("test", []byte(input)); err == nil || !strings.Contains(err.Error(), "integer") {
+			t.Fatal(input, err)
+		}
 	}
 }

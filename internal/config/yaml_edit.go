@@ -103,24 +103,33 @@ func patchNode(dst, old, next *yaml.Node) {
 	if dst.Kind == next.Kind && next.Kind == yaml.SequenceNode && old != nil {
 		// Match sources/jobs by ID and retained arguments by value, so their
 		// comments follow them when a preceding entry is removed.
-		var items []*yaml.Node
+		matches := make([]int, len(next.Content))
 		used := make([]bool, len(dst.Content))
 		for i, want := range next.Content {
-			index := -1
+			matches[i] = -1
 			for j, entry := range old.Content {
 				if j < len(used) && !used[j] && sequenceKey(entry) == sequenceKey(want) {
-					index = j
+					matches[i], used[j] = j, true
 					break
 				}
 			}
-			if index < 0 && len(next.Content) == len(old.Content) && i < len(used) && !used[i] {
-				index = i
+		}
+		// Reserve exact matches before pairing renamed entries in their old order.
+		var items []*yaml.Node
+		for i, want := range next.Content {
+			index := matches[i]
+			if index < 0 && len(next.Content) == len(old.Content) {
+				for j, taken := range used {
+					if !taken && j < len(old.Content) {
+						index, used[j] = j, true
+						break
+					}
+				}
 			}
 			if index < 0 {
 				items = append(items, want)
 				continue
 			}
-			used[index] = true
 			item := dst.Content[index]
 			patchNode(item, old.Content[index], want)
 			items = append(items, item)

@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
 )
@@ -28,13 +27,9 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		interaction = NoopInteraction{}
 	}
 
-	path := strings.TrimSpace(req.ConfigPath)
-	if path == "" {
-		userPath, err := config.UserConfigPath()
-		if err != nil {
-			return InitResult{}, err
-		}
-		path = userPath
+	path, err := config.SelectPath(req.ConfigPath, "")
+	if err != nil {
+		return InitResult{}, err
 	}
 
 	if err := config.EnsureConfigDir(path); err != nil {

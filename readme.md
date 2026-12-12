@@ -481,7 +481,8 @@ make smoke-all SMOKE_MAIN_ARGS="--scdl-url https://soundcloud.com/<user>/<track>
 
 Preview a copy first. Use `--title-id` to set both scdl patterns to
 `{title} [{id}]` for future ordinary downloads. Omit it to keep inheriting
-scdl names. Existing music files keep their names.
+scdl names. Supported `--name-format` and `--playlist-name-format` flags become
+source overrides and take precedence over the new defaults. Existing music files keep their names.
 
 ```shell
 udl -c /path/to/copy.yaml config migrate --title-id

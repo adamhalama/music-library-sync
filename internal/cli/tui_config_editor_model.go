@@ -287,6 +287,12 @@ func (s *tuiConfigEditorSourceState) normalizeInteractiveCompatibility() {
 	if !tuiConfigEditorAdapterSupportedByType(s.Source.Type, s.Source.Adapter.Kind) {
 		s.Source.Adapter.Kind = tuiConfigEditorDefaultAdapterKind(s.Source.Type)
 	}
+	if s.Source.Adapter.Kind != "deemix" {
+		s.Source.Adapter.BitrateKbps = nil
+	}
+	if s.Source.Adapter.Kind != "scdl" {
+		s.Source.Adapter.SCDLNames = config.SCDLNames{}
+	}
 	supportsBreakAsk, supportsLocalIndex := tuiConfigEditorSyncSupport(s.Source)
 	if !supportsBreakAsk {
 		s.Source.Sync.BreakOnExisting = nil

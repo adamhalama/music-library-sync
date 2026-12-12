@@ -64,12 +64,15 @@ func MigrateV2(path string, titleID bool, out io.Writer, confirm func() (bool, e
 			}
 			to = fmt.Sprintf("deemix %d kbps", s.Adapter.Bitrate(after.Defaults))
 		case "scdl":
-			from, to = "scdl.cfg names", "scdl.cfg names"
 			if s.Sync.AppendOnly {
 				from = "append-only, fixed title [ID]"
 				to = from
-			} else if titleID {
-				to = "new tracks and playlist tracks: {title} [{id}]"
+			} else {
+				if err := liftNameFlags(&s.Adapter); err != nil {
+					return fmt.Errorf("source %q: %w", s.ID, err)
+				}
+				from = describeNames(s.Adapter.SCDLNames)
+				to = describeNames(s.NameFormats(after.Defaults))
 			}
 		}
 		fmt.Fprintf(&preview, "  %s: %s -> %s\n", s.ID, from, to)
@@ -93,6 +96,46 @@ func MigrateV2(path string, titleID bool, out io.Writer, confirm func() (bool, e
 		return err
 	}
 	return replaceV1(path, original, updated, out)
+}
+
+func describeNames(names SCDLNames) string {
+	if names == (SCDLNames{}) {
+		return "scdl.cfg names"
+	}
+	value := func(setting *string) string {
+		if setting == nil {
+			return "scdl.cfg"
+		}
+		return *setting
+	}
+	return fmt.Sprintf("track %s, playlist %s", value(names.NameFormat), value(names.PlaylistNameFormat))
+}
+
+func liftNameFlags(a *AdapterSpec) error {
+	var kept []string
+	for i := 0; i < len(a.ExtraArgs); i++ {
+		flag, value, inline := strings.Cut(a.ExtraArgs[i], "=")
+		var dest **string
+		switch flag {
+		case "--name-format":
+			dest = &a.NameFormat
+		case "--playlist-name-format":
+			dest = &a.PlaylistNameFormat
+		default:
+			kept = append(kept, a.ExtraArgs[i])
+			continue
+		}
+		if *dest != nil {
+			return fmt.Errorf("duplicate %s", flag)
+		}
+		if !inline && i+1 < len(a.ExtraArgs) {
+			i++
+			value = a.ExtraArgs[i]
+		}
+		*dest = &value
+	}
+	a.ExtraArgs = kept
+	return nil
 }
 
 func legacyBitrate(args []string) (int, []string, error) {

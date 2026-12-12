@@ -556,7 +556,7 @@ func tuiResolveInitConfigPath(app *AppContext) (string, error) {
 	if app != nil && strings.TrimSpace(app.Opts.ConfigPath) != "" {
 		return config.ExpandPath(strings.TrimSpace(app.Opts.ConfigPath))
 	}
-	return config.UserConfigPath()
+	return config.SelectPath("", "")
 }
 
 func firstNonEmpty(values ...string) string {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jaa/update-downloads/internal/config"
 )
 
@@ -103,5 +104,73 @@ sources:
 		if err != nil || test.applied != strings.Contains(string(data), "version: 2") {
 			t.Fatal(err, string(data))
 		}
+	}
+}
+
+func TestSetupRoutesBrokenYAMLToConfirmedReset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "broken.yaml")
+	if err := os.WriteFile(path, []byte("version: [oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := newTUIRootModel(&AppContext{Opts: GlobalOptions{ConfigPath: path}}, false)
+	if root.screen != tuiScreenConfigEditor || root.configModel.parseErr == nil {
+		t.Fatal("expected config editor recovery")
+	}
+	editor, _ := root.configModel.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if editor.modal == nil || editor.modal.Kind != tuiConfigEditorModalReset {
+		t.Fatal("expected reset confirmation")
+	}
+	editor, _ = editor.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	editor.defaults.StateDir = filepath.Join(t.TempDir(), "state")
+	editor.addSource()
+	saved, _ := editor.performSave()
+	if saved.saveErr != nil || saved.saveResult == nil {
+		t.Fatal(saved.saveErr, saved.validationProblems)
+	}
+	if _, err := config.LoadSingleFile(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdapterChangeClearsIncompatibleSettings(t *testing.T) {
+	for _, kind := range []string{"spotdl", "scdl-freedl"} {
+		state := tuiConfigEditorSourceState{}
+		state.Source.Type = config.SourceTypeSpotify
+		if kind == "scdl-freedl" {
+			state.Source.Type = config.SourceTypeSoundCloud
+		}
+		state.Source.Adapter.Kind = kind
+		state.Source.Adapter.BitrateKbps = new(int)
+		state.Source.Adapter.NameFormat = new(string)
+		state.normalizeInteractiveCompatibility()
+		if state.Source.Adapter.BitrateKbps != nil || state.Source.Adapter.NameFormat != nil {
+			t.Fatal(state)
+		}
+	}
+}
+
+func TestInitSelectsExistingProject(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("UDL_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(wd)
+	if err := os.WriteFile("udl.yaml", []byte("version: 2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := newRootCommand(&AppContext{})
+	root.SetArgs([]string{"init", "--no-input"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "udl.yaml") {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "xdg")); !os.IsNotExist(err) {
+		t.Fatal("init created second config")
 	}
 }
