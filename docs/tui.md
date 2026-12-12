@@ -276,7 +276,10 @@ or Spotify playlist. The prompt shows each file path and the reason for
 removal. SoundCloud verifies the full listing against SoundCloud's own playlist
 track IDs or the source's track count, even when the plan shows only the first
 few tracks. If Sync cannot verify complete membership, it warns and offers no
-removals. This includes sources using scdl with SoundCloud sign-in configured.
+removals. For signed-in likes, tracks, and playlists, Sync checks the full list
+against SoundCloud using the same OAuth token as scdl. If scdl runs, its
+downloader must also report a successful SoundCloud sign-in. Unsupported
+sign-in settings, missing pages, or differing track IDs prevent removals.
 Spotify checks departures against complete playlist membership and
 keeps entries it cannot verify. Regular SoundCloud downloads use a per-source
 staging directory inside the source target folder. A retained staging directory blocks that source before

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jaa/update-downloads/internal/auth"
@@ -105,6 +106,8 @@ type sourceRunOutcome struct {
 	DurationFiltered   bool
 	SkippedLongTracks  []SoundCloudLongTrack
 	RenamedOnClash     []SoundCloudRenamedDownload
+	soundCloudRan      bool
+	soundCloudSignedIn bool
 }
 
 func (s *Syncer) Sync(ctx context.Context, cfg config.Config, opts SyncOptions) (SyncResult, error) {
@@ -694,21 +697,39 @@ func (s *Syncer) runSoundCloudSCDL(
 		verificationErr = fmt.Errorf("%w (SoundCloud membership evidence is unavailable for this source type)", errIncompleteSoundCloudList)
 	}
 
-	if !opts.DryRun {
-		target, err := resolveDownloadTarget(source.TargetDir)
-		if err != nil {
-			return s.sourceSetupFailure(cfg, source.ID, "resolve target directory", err)
+	workDir, err := config.ExpandPath(source.TargetDir)
+	var token string
+	if stateSwap.CanRemoveDeparted && err != nil {
+		verificationErr = errors.New("udl can't verify SoundCloud sign-in settings")
+	}
+	if stateSwap.CanRemoveDeparted && verificationErr == nil {
+		var pin bool
+		token, pin, verificationErr = auth.SCDLVerificationToken(sourceForExec.Adapter.ExtraArgs, workDir)
+		if pin {
+			sourceForExec.Adapter.ExtraArgs = append(append([]string{}, sourceForExec.Adapter.ExtraArgs...), "--auth-token="+token)
 		}
-		if err := verifySoundCloudAnonymousDownloads(source, target); err != nil {
-			stateSwap.CanRemoveDeparted = false
-			verificationErr = err
+	}
+	outcome := s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
+	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && verificationErr == nil && ctx.Err() == nil {
+		listURL := effectiveSoundCloudListURL(source)
+		switch {
+		case token != "" && (!outcome.soundCloudRan || outcome.soundCloudSignedIn):
+			verificationErr = verifySignedSoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks, token)
+		case token != "" || outcome.soundCloudSignedIn:
+			verificationErr = errors.New("udl can't verify the signed-in track list because the downloader sign-in differs")
+		default:
+			currentToken, _, authErr := auth.SCDLVerificationToken(source.Adapter.ExtraArgs, workDir)
+			if authErr != nil || currentToken != "" {
+				verificationErr = errors.New("udl can't verify the signed-in track list because SoundCloud sign-in settings changed")
+			} else {
+				verificationErr = verifySoundCloudMembership(ctx, listURL, stateSwap.RemoteTracks)
+			}
 		}
 	}
 	if verificationErr != nil {
 		s.stageWarning(source.ID, fmt.Errorf("%v; no removals offered", verificationErr))
 	}
-	outcome := s.runGenericAdapter(ctx, cfg, source, adapter, sourceForExec, sourcePreflight, plannedTracks, stateSwap, downloadOrder, opts)
-	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && ctx.Err() == nil {
+	if outcome.Succeeded > 0 && stateSwap.CanRemoveDeparted && verificationErr == nil && ctx.Err() == nil {
 		if err := s.removeDepartedSoundCloud(ctx, source, stateSwap, opts, &outcome); err != nil {
 			outcome.Succeeded--
 			outcome.Failed++
@@ -932,7 +953,22 @@ func (s *Syncer) runGenericAdapter(
 		_ = cleanupTempStateFiles(stateSwap)
 		return s.sourceSetupFailure(cfg, source.ID, "run scdl", errors.New("download staging is required"))
 	}
+	var signedIn, guestFallback atomic.Bool
+	if ordinarySCDL {
+		observe := func(line string) {
+			if soundCloudLoginConfirmed(line) {
+				signedIn.Store(true)
+			}
+			if strings.Contains(line, "Provided authorization token is invalid. Continuing as guest") {
+				guestFallback.Store(true)
+			}
+		}
+		spec.StdoutObservers = append(spec.StdoutObservers, observe)
+		spec.StderrObservers = append(spec.StderrObservers, observe)
+	}
 	execResult := s.Runner.Run(ctx, spec)
+	outcome.soundCloudRan = ordinarySCDL
+	outcome.soundCloudSignedIn = signedIn.Load() && !guestFallback.Load()
 	s.flushFlowParser(&flow, source)
 	if execResult.Interrupted || (stage != nil || source.Sync.AppendOnly) && ctx.Err() != nil {
 		return interruptDownload(execResult)
