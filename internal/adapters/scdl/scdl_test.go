@@ -458,6 +458,7 @@ func TestBuildExecSpecAddsSoundCloudDurationGuard(t *testing.T) {
 		name       string
 		extraArgs  []string
 		appendOnly bool
+		staged     bool
 		want       []string
 	}{
 		{name: "default", want: []string{"--match-filter 'duration<=?1200'"}},
@@ -466,12 +467,20 @@ func TestBuildExecSpecAddsSoundCloudDurationGuard(t *testing.T) {
 			"--yt-dlp-args", `--match-filter 'like_count>?100' --match-filters="!is_live"`,
 		}, want: []string{`--match-filter 'like_count>?100'' & duration<=?1200'`, `--match-filters="!is_live"' & duration<=?1200'`}},
 		{name: "scdl no playlist", extraArgs: []string{"--no-playlist"}, want: []string{"--match-filter '!playlist_uploader & duration<=?1200'"}},
+		{name: "staged default", staged: true, want: []string{"--match-filter 'duration<=?1200'"}},
+		{name: "staged custom filters", staged: true, extraArgs: []string{
+			"--yt-dlp-args", `--match-filter 'like_count>?100' --match-filters="!is_live"`,
+		}, want: []string{`--match-filter like_count>?100' & duration<=?1200'`, `--match-filters !is_live' & duration<=?1200'`}},
+		{name: "staged scdl no playlist", staged: true, extraArgs: []string{"--no-playlist"}, want: []string{"--match-filter '!playlist_uploader & duration<=?1200'"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source, defaults := setupSCDLTest(t)
 			source.Adapter.ExtraArgs = tc.extraArgs
 			source.Sync.AppendOnly = tc.appendOnly
 			source.AppendOnlyStaging = tc.appendOnly
+			if tc.staged {
+				source.DownloadStageDir = t.TempDir()
+			}
 			spec, err := New().BuildExecSpec(source, defaults, time.Minute)
 			if err != nil {
 				t.Fatal(err)

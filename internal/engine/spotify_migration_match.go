@@ -14,6 +14,8 @@ import (
 	"time"
 
 	id3 "github.com/bogem/id3v2/v2"
+
+	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 const spotifyMigrationDurationTolerance = 3 * time.Second
@@ -52,6 +54,9 @@ func scanSpotifyMigrationMedia(ctx context.Context, root string, read spotifyMig
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if entry.IsDir() && fileops.IsStagingDirName(entry.Name()) {
+			return fs.SkipDir
 		}
 		if entry.IsDir() || !isMediaExt(strings.ToLower(filepath.Ext(path))) {
 			return nil
