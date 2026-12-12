@@ -55,7 +55,11 @@ if [ "$UDL_TEST_SC_LONG_ONLY" = 1 ]; then
  case "$yargs" in *--playlist-items*) exit 92;; esac
  case "$yargs" in *'duration<=?1200'*) ;; *) exit 93;; esac
  [ "$state" = "$UDL_TEST_SC_STATE" ] || exit 94
- rm -f "$dir/vanished.m4a" || exit 95
+ case "$dir" in */.udl-stage-*) ;; *) exit 97;; esac
+ case "$yargs" in *after_move:*) ;; *) exit 98;; esac
+ while read -r provider id file; do
+  if [ "$id" = 101 ]; then rm -f "$file" || exit 95; fi
+ done < "$state"
  sed '/^soundcloud 101 /d' "$state" > "$state.tmp" && mv "$state.tmp" "$state" || exit 96
  echo '[download] Extended Mix does not pass filter (duration<=?1200), skipping ..'
  exit 0
@@ -328,7 +332,11 @@ fi
 		}
 	}
 	t.Setenv("UDL_TEST_SC_LONG_ONLY", "1")
-	t.Setenv("UDL_TEST_SC_STATE", f.state)
+	state, err := filepath.EvalSymlinks(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UDL_TEST_SC_STATE", state)
 	for run := 1; run <= 2; run++ {
 		if output := runPolicySync(t); !strings.Contains(output, "Skipped 1 SoundCloud track(s) over 20 minutes") ||
 			!strings.Contains(output, "[sample] completed") {
@@ -343,6 +351,7 @@ fi
 			!bytes.Equal(policyRead(t, f.archive), f.archiveBefore) {
 			t.Fatalf("run %d: expected only the vanished file and its state entry to be removed", run)
 		}
+		assertPolicyStageClean(t, f.target)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,84 @@ func TestSoundCloudLongTrackSkipRepeatsWithoutWrites(t *testing.T) {
 			files, err := os.ReadDir(source.TargetDir)
 			if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(existingPath) {
 				t.Fatalf("unexpected target contents: %v, %v", files, err)
+			}
+		})
+	}
+}
+
+func TestSoundCloudStagesReconciliationWithNoPlannedDownloads(t *testing.T) {
+	const longID = "123"
+	for _, tc := range []struct {
+		name        string
+		skipLong    bool
+		dryRun      bool
+		completedID string
+	}{
+		{name: "duration changed during reconciliation", skipLong: true, completedID: longID},
+		{name: "new track appeared during reconciliation", skipLong: true, completedID: "789"},
+		{name: "up to date"},
+		{name: "dry run", skipLong: true, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := longTrackTestConfig(t, "scdl")
+			source := cfg.Sources[0]
+			var tracks []soundCloudRemoteTrack
+			if tc.skipLong {
+				tracks = []soundCloudRemoteTrack{{ID: longID, Title: "Extended Mix", URL: "https://soundcloud.com/artist/extended-mix"}}
+			}
+			stubLongTrackListing(t, tracks)
+			stubTrackDuration(t, func(_ context.Context, track soundCloudRemoteTrack) (float64, string) {
+				return 1201, track.Title
+			})
+
+			adapter := &captureSoundCloudExecSource{}
+			target := stageTestCanonical(t, source.TargetDir)
+			final := filepath.Join(target, "track.m4a")
+			calls := 0
+			runner := stageTestRunner(func(_ context.Context, spec ExecSpec) ExecResult {
+				calls++
+				if tc.completedID == "" {
+					t.Fatal("scdl ran without downloads to reconcile")
+				}
+				staged := adapter.source
+				index := slices.Index(spec.Args, "--path")
+				if staged.DownloadStageDir == "" || index < 0 || index+1 == len(spec.Args) {
+					t.Fatalf("reconciliation ran without staging: stage %q, args %v", staged.DownloadStageDir, spec.Args)
+				}
+				dir := spec.Args[index+1]
+				if dir != staged.DownloadStageDir || filepath.Dir(dir) != target || !strings.HasPrefix(filepath.Base(dir), ".udl-stage-") {
+					t.Fatalf("unexpected download path %q for stage %q", dir, staged.DownloadStageDir)
+				}
+				audio := filepath.Join(dir, "track.m4a")
+				stageTestWrite(t, audio, "audio")
+				stageTestWrite(t, staged.DownloadArchivePath, "soundcloud "+tc.completedID+"\n")
+				stageTestWrite(t, filepath.Join(dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", tc.completedID, audio))
+				stageTestAbsent(t, final)
+				return ExecResult{}
+			})
+			events := &captureEventEmitter{}
+			syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, events)
+			result, err := syncer.Sync(context.Background(), cfg, SyncOptions{DryRun: tc.dryRun})
+			if err != nil || result.Succeeded != 1 || result.Failed != 0 {
+				t.Fatalf("sync failed: %+v, %v, events: %+v", result, err, events.events)
+			}
+			if !stageTestEvent(events.events, output.LevelInfo, "planned=0") || len(result.SkippedLongTracks) != len(tracks) {
+				t.Fatalf("expected zero planned downloads and %d skips: %+v, events: %+v", len(tracks), result, events.events)
+			}
+			assertNoDownloadStages(t, target)
+			if tc.completedID == "" {
+				if calls != 0 || adapter.source.DownloadStageDir != "" {
+					t.Fatalf("unexpected downloader calls %d or stage %q", calls, adapter.source.DownloadStageDir)
+				}
+				stageTestAbsent(t, final)
+				return
+			}
+			if calls != 1 || stageTestRead(t, final) != "audio" {
+				t.Fatalf("expected one reconciliation run and published audio, got %d calls", calls)
+			}
+			statePath := filepath.Join(cfg.Defaults.StateDir, source.StateFile)
+			if got, want := stageTestRead(t, statePath), "soundcloud "+tc.completedID+" "+final+"\n"; got != want {
+				t.Fatalf("sync state = %q, want %q", got, want)
 			}
 		})
 	}
@@ -528,7 +607,11 @@ type captureSoundCloudExecSource struct {
 
 func (a *captureSoundCloudExecSource) BuildExecSpec(source config.Source, defaults config.Defaults, timeout time.Duration) (ExecSpec, error) {
 	a.source = source
-	return a.fakeAdapter.BuildExecSpec(source, defaults, timeout)
+	spec, err := a.fakeAdapter.BuildExecSpec(source, defaults, timeout)
+	if source.DownloadStageDir != "" {
+		spec.Args = append(spec.Args, "--path", source.DownloadStageDir)
+	}
+	return spec, err
 }
 
 func longTrackTestConfig(t *testing.T, kind string) config.Config {
