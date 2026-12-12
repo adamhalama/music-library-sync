@@ -442,7 +442,7 @@ func TestSoundCloudRetriesUnresolvedDurationAfterDownload(t *testing.T) {
 	}
 }
 
-func TestSoundCloudStagedCancellationDuringDurationRetryDiscardsDownloads(t *testing.T) {
+func TestSoundCloudStagedCancellationDuringDurationRetryPreservesDownloads(t *testing.T) {
 	cfg := longTrackTestConfig(t, "scdl")
 	cfg.Defaults.ContinueOnError = true
 	source := &cfg.Sources[0]
@@ -493,10 +493,15 @@ func TestSoundCloudStagedCancellationDuringDurationRetryDiscardsDownloads(t *tes
 	if err != ErrInterrupted || !result.Interrupted || result.Attempted != 1 || result.Succeeded != 0 || result.Failed != 0 || runs != 1 {
 		t.Fatalf("result %+v, error %v, downloader calls %d", result, err, runs)
 	}
-	for _, path := range []string{audioPath, filepath.Join(cfg.Defaults.StateDir, source.StateFile), archivePath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("interrupted run left %s: %v", path, err)
-		}
+	if got, err := os.ReadFile(audioPath); err != nil || string(got) != "audio" {
+		t.Errorf("published audio: %q, %v", got, err)
+	}
+	statePath := filepath.Join(cfg.Defaults.StateDir, source.StateFile)
+	if got, err := os.ReadFile(statePath); err != nil || string(got) != "soundcloud 101 "+stageTestCanonical(t, audioPath)+"\n" {
+		t.Errorf("state path: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(archivePath); err != nil || string(got) != "soundcloud 101\n" {
+		t.Errorf("archive: %q, %v", got, err)
 	}
 	assertNoDownloadStages(t, source.TargetDir)
 }
