@@ -331,11 +331,13 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	}
 	var stateRecords, archiveRecords []string
 	replacedStateRows := map[string]string{}
+	var publicationErr error
 	for _, rel := range orderedPaths {
 		id := byPath[rel]
 		path, err := stage.publishTrack(id, rel)
 		if err != nil {
-			return err
+			publicationErr = err
+			break
 		}
 		if path == "" {
 			continue
@@ -358,10 +360,13 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		}
 	}
 	if err := writeSCDLRecords(stage.statePath, stateRecords, replacedStateRows); err != nil {
-		return err
+		return errors.Join(publicationErr, err)
 	}
 	if err := writeSCDLRecords(stage.archivePath, archiveRecords, nil); err != nil {
-		return err
+		return errors.Join(publicationErr, err)
+	}
+	if publicationErr != nil {
+		return publicationErr
 	}
 	if len(orderedPaths) > 0 {
 		marker := filepath.Join(stage.dir, scdlPublicationsDir, scdlPublicationComplete)
