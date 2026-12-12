@@ -80,12 +80,13 @@ func TestDeemixDownloadStaging(t *testing.T) {
 	const trackID = "9abc234def"
 	const nextTrackID = "8abc234def"
 	for _, test := range []struct {
-		name     string
-		result   ExecResult
-		clash    bool
-		cancel   bool
-		wholeURL bool
-		noMedia  bool
+		name           string
+		result         ExecResult
+		clash          bool
+		cancel         bool
+		wholeURL       bool
+		noMedia        bool
+		publishFailure bool
 	}{
 		{name: "complete"},
 		{name: "failure", result: ExecResult{ExitCode: 1}},
@@ -94,6 +95,7 @@ func TestDeemixDownloadStaging(t *testing.T) {
 		{name: "clash continues playlist", clash: true},
 		{name: "whole URL fallback", wholeURL: true},
 		{name: "whole URL fallback with clash", wholeURL: true, clash: true},
+		{name: "whole URL fallback with publication failure", wholeURL: true, publishFailure: true},
 		{name: "no media", noMedia: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -138,6 +140,10 @@ func TestDeemixDownloadStaging(t *testing.T) {
 					stageTestWrite(t, filepath.Join(spec.Args[2], nextRel), "next track bytes")
 					return ExecResult{}
 				}
+				if test.publishFailure {
+					stageTestWrite(t, filepath.Join(target, "Blocked"), "blocking file")
+					stageTestWrite(t, filepath.Join(spec.Args[2], "Blocked", "bad.flac"), "bad download bytes")
+				}
 				if !test.noMedia {
 					stageTestWrite(t, filepath.Join(spec.Args[2], rel), "download bytes")
 				}
@@ -159,6 +165,17 @@ func TestDeemixDownloadStaging(t *testing.T) {
 			stageTestAbsent(t, final+".part")
 
 			switch {
+			case test.publishFailure:
+				if result.Failed != 1 || result.Succeeded != 0 || err != nil || stageTestRead(t, final) != "download bytes" {
+					t.Fatalf("expected publication failure after preserving successful media: %+v, %v, %+v", result, err, events.events)
+				}
+				if !stageTestEvent(events.events, output.LevelError, "bad.flac") {
+					t.Fatalf("expected publication error: %+v", events.events)
+				}
+				if got := stageTestRead(t, filepath.Join(target, "Blocked")); got != "blocking file" {
+					t.Fatalf("blocked destination changed: %q", got)
+				}
+				stageTestAbsent(t, statePath)
 			case test.clash:
 				if result.Succeeded != 1 || result.Failed != 0 || err != nil || stageTestRead(t, final) != "existing audio" {
 					t.Fatalf("unexpected clash result: %+v, %v, %+v", result, err, events.events)
