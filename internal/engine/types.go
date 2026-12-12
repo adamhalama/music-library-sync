@@ -4,18 +4,22 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os/exec"
 	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 type ExecSpec struct {
+	prepareCommand     func(*exec.Cmd) (func(), error)
 	PrepareEnvironment func(env []string) ([]string, func(), error)
 	Bin                string
 	Args               []string
 	Dir                string
 	Timeout            time.Duration
 	DisplayCommand     string
+	RedactOutput       func(string) string
 	Stdin              io.Reader
 	StdoutObservers    []func(line string)
 	StderrObservers    []func(line string)
@@ -41,24 +45,27 @@ type Adapter interface {
 }
 
 type SyncOptions struct {
-	SourceIDs           []string
-	DryRun              bool
-	TimeoutOverride     time.Duration
-	Plan                bool
-	FreeDLCapture       bool
-	PlanLimit           int
-	PlanWindow          PlanWindow
-	PlanWindowBySource  map[string]PlanWindow
-	AskOnExisting       bool
-	AskOnExistingSet    bool
-	ScanGaps            bool
-	NoPreflight         bool
-	AllowPrompt         bool
-	SelectPlanRows      func(sourceID string, rows []PlanRow) (PlanSelectionResult, error)
-	PromptOnExisting    func(sourceID string, preflight SoundCloudPreflight) (bool, error)
-	PromptOnSpotifyAuth func(sourceID string) (bool, error)
-	PromptOnDeemixARL   func(sourceID string) (string, error)
-	TrackStatus         TrackStatusMode
+	SourceIDs            []string
+	DryRun               bool
+	TimeoutOverride      time.Duration
+	Plan                 bool
+	FreeDLCapture        bool
+	PlanLimit            int
+	PlanWindow           PlanWindow
+	PlanWindowBySource   map[string]PlanWindow
+	AskOnExisting        bool
+	AskOnExistingSet     bool
+	ScanGaps             bool
+	NoPreflight          bool
+	AllowPrompt          bool
+	SelectPlanRows       func(sourceID string, rows []PlanRow) (PlanSelectionResult, error)
+	ConfirmSongChanges   songchange.Confirmer
+	PromptOnExisting     func(sourceID string, preflight SoundCloudPreflight) (bool, error)
+	PromptOnSpotifyAuth  func(sourceID string) (bool, error)
+	PromptOnDeemixARL    func(sourceID string) (string, error)
+	TrackStatus          TrackStatusMode
+	appendOnlyTargets    config.AppendOnlyTargets
+	appendOnlyTargetsErr error
 }
 
 type PlanSelectionResult struct {
@@ -80,6 +87,7 @@ type SyncResult struct {
 	Failed             int
 	Skipped            int
 	DependencyFailures int
+	KeptSongs          []songchange.Item
 	Interrupted        bool
 	SkippedLongTracks  []SoundCloudLongTrack       `json:"skipped_long_tracks,omitempty"`
 	RenamedOnClash     []SoundCloudRenamedDownload `json:"renamed_on_clash,omitempty"`

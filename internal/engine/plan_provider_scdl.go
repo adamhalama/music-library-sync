@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jaa/update-downloads/internal/config"
@@ -14,15 +15,18 @@ func NewSCDLPlanProvider() *SCDLPlanProvider {
 }
 
 type scdlSourcePlan struct {
-	rows          []PlanRow
-	sourceForExec config.Source
-	preflight     SoundCloudPreflight
-	tracks        []soundCloudRemoteTrack
-	state         soundCloudSyncState
-	statePath     string
-	knownGapIDs   map[string]struct{}
-	newIDs        idSet
-	archivePath   string
+	rows                 []PlanRow
+	sourceForExec        config.Source
+	preflight            SoundCloudPreflight
+	tracks               []soundCloudRemoteTrack
+	state                soundCloudSyncState
+	statePath            string
+	knownGapIDs          map[string]struct{}
+	newIDs               idSet
+	archivePath          string
+	canRemoveDeparted    bool
+	departuresUnverified error
+	departureTracks      []soundCloudRemoteTrack
 }
 
 func (p *SCDLPlanProvider) Build(
@@ -31,14 +35,43 @@ func (p *SCDLPlanProvider) Build(
 	source config.Source,
 	opts SyncOptions,
 ) (SourcePlan, error) {
-	enumerateStage, err := enumerateSoundCloudStage(ctx, soundCloudEnumerateStageInput{
-		Source: source,
-		Limit:  opts.PlanLimit,
-	})
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
 	if err != nil {
 		return nil, err
 	}
-	return p.BuildWithTracks(ctx, cfg, source, opts, enumerateStage.Tracks)
+	checkDepartures := canCheckSoundCloudDepartures(source, opts)
+	limit := opts.PlanLimit
+	if checkDepartures {
+		ctx = context.WithValue(ctx, completeSoundCloudListKey{}, true)
+		limit = 0
+	}
+	var fullTracks []soundCloudRemoteTrack
+	if opts.PlanLimit > 0 {
+		fullTracks, err = enumerateSoundCloudTracksWithLimitFn(ctx, source, limit)
+	} else {
+		fullTracks, err = enumerateSoundCloudTracksFn(ctx, source)
+	}
+	var departuresUnverified error
+	if errors.Is(err, errIncompleteSoundCloudList) {
+		departuresUnverified = err
+		checkDepartures = false
+	} else if err != nil {
+		return nil, err
+	}
+	tracks := fullTracks
+	if opts.PlanLimit > 0 && len(tracks) > opts.PlanLimit {
+		tracks = tracks[:opts.PlanLimit]
+	}
+	plan, err := p.buildWithTracks(ctx, cfg, source, opts, tracks, nil)
+	if err != nil {
+		return nil, err
+	}
+	if checkDepartures {
+		plan.departureTracks = fullTracks
+	}
+	plan.canRemoveDeparted = checkDepartures
+	plan.departuresUnverified = departuresUnverified
+	return plan, nil
 }
 
 func (p *SCDLPlanProvider) BuildWithTracks(
@@ -71,7 +104,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 	opts SyncOptions,
 	tracks []SoundCloudRemoteTrack,
 	suppliedLocalIndex map[string]int,
-) (SourcePlan, error) {
+) (*scdlSourcePlan, error) {
 	if source.Type != config.SourceTypeSoundCloud {
 		return nil, fmt.Errorf("scdl plan provider only supports soundcloud sources")
 	}
@@ -231,17 +264,21 @@ func (p *scdlSourcePlan) ApplySelection(manifest ExecutionManifest, opts PlanApp
 		SourcePreflight:         &preflight,
 		PlannedSoundCloudTracks: plannedTracks,
 		DownloadOrder:           downloadOrder,
+		StateSwap: soundCloudStateSwap{
+			OriginalSyncPath: p.statePath, RemoteTracks: p.departureTracks, priorEntries: p.state.Entries, CanRemoveDeparted: p.canRemoveDeparted && !opts.DryRun,
+			departuresUnverified: p.departuresUnverified,
+		},
 	}
 
+	if sourceForExec.Adapter.Kind == "scdl" {
+		out.StateSwap.archiveGapRepairs = selectedKnownGapIDs
+		return out, nil
+	}
 	if opts.DryRun || len(orderedSelectedPlaylistIDs) == 0 || sourceForExec.Sync.AppendOnly {
 		return out, nil
 	}
 
-	allStateIDs := map[string]struct{}{}
-	for id := range p.state.ByID {
-		allStateIDs[id] = struct{}{}
-	}
-	tempSyncFile, err := writeFilteredSyncStateFile(p.statePath, p.state, allStateIDs)
+	tempSyncFile, err := writeFilteredSyncStateFile(p.statePath, soundCloudSyncState{}, nil)
 	if err != nil {
 		return sourcePlanExecution{}, fmt.Errorf("prepare temporary sync state file: %w", err)
 	}

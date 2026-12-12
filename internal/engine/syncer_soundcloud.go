@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
@@ -10,10 +12,15 @@ import (
 )
 
 type soundCloudStateSwap struct {
-	OriginalSyncPath    string
-	TempSyncPath        string
-	OriginalArchivePath string
-	TempArchivePath     string
+	OriginalSyncPath     string
+	TempSyncPath         string
+	OriginalArchivePath  string
+	TempArchivePath      string
+	RemoteTracks         []soundCloudRemoteTrack
+	priorEntries         []soundCloudSyncEntry
+	CanRemoveDeparted    bool
+	departuresUnverified error
+	archiveGapRepairs    idSet
 }
 
 type soundCloudExecutionPlan struct {
@@ -87,6 +94,10 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 	opts SyncOptions,
 ) (soundCloudExecutionPlan, error) {
 	plan := soundCloudExecutionPlan{Source: source, DownloadOrder: DownloadOrderForSource(source)}
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return plan, err
+	}
 
 	stateFilePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 	if err != nil {
@@ -128,8 +139,16 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 		return plan, nil
 	}
 
+	checkDepartures := canCheckSoundCloudDepartures(source, opts)
+	if checkDepartures {
+		ctx = context.WithValue(ctx, completeSoundCloudListKey{}, true)
+	}
 	enumerateStage, err := enumerateSoundCloudStage(ctx, soundCloudEnumerateStageInput{Source: source})
-	if err != nil {
+	var departuresUnverified error
+	if errors.Is(err, errIncompleteSoundCloudList) {
+		checkDepartures = false
+		departuresUnverified = err
+	} else if err != nil {
 		return plan, err
 	}
 	tracks := enumerateStage.Tracks
@@ -233,7 +252,7 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			plan.Source.SelectedPlaylistIDs = append(plan.Source.SelectedPlaylistIDs, indexByID[track.ID])
 		}
 	}
-	if opts.DryRun || (orderedSelection && preflight.PlannedDownloadCount == 0 && len(preflight.SkippedLongTracks) > 0) {
+	if opts.DryRun {
 		return plan, nil
 	}
 
@@ -243,36 +262,55 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 			plannedKnownGapIDs[id] = struct{}{}
 		}
 	}
-	if len(plannedKnownGapIDs) > 0 || orderedSelection {
-		removeStateIDs := plannedKnownGapIDs
-		if orderedSelection {
-			// scdl --sync deletes entries it does not visit. As in interactive
-			// selection, a partial ordered run must start with an empty sync state.
-			removeStateIDs = map[string]struct{}{}
-			for id := range state.ByID {
-				removeStateIDs[id] = struct{}{}
-			}
+	if source.Adapter.Kind == "scdl" {
+		plan.StateSwap = soundCloudStateSwap{
+			OriginalSyncPath: stateFilePath, RemoteTracks: tracks, priorEntries: state.Entries,
+			CanRemoveDeparted: checkDepartures, departuresUnverified: departuresUnverified,
+			archiveGapRepairs: plannedKnownGapIDs,
 		}
-		tempStateFile, tempErr := writeFilteredSyncStateFile(stateFilePath, state, removeStateIDs)
+		return plan, nil
+	}
+	if len(plannedKnownGapIDs) > 0 {
+		tempStateFile, tempErr := writeFilteredSyncStateFile(stateFilePath, soundCloudSyncState{}, nil)
 		if tempErr != nil {
 			return plan, fmt.Errorf("prepare temporary sync state file: %w", tempErr)
 		}
-		tempArchiveFile, archiveErr := writeFilteredArchiveFile(archivePath, plannedKnownGapIDs)
-		if archiveErr != nil {
-			_ = cleanupTempFile(tempStateFile)
-			return plan, fmt.Errorf("prepare temporary archive file: %w", archiveErr)
-		}
 		plan.Source.StateFile = tempStateFile
-		plan.Source.DownloadArchivePath = tempArchiveFile
 		plan.StateSwap = soundCloudStateSwap{
-			OriginalSyncPath:    stateFilePath,
-			TempSyncPath:        tempStateFile,
-			OriginalArchivePath: archivePath,
-			TempArchivePath:     tempArchiveFile,
+			OriginalSyncPath: stateFilePath, TempSyncPath: tempStateFile,
+			RemoteTracks: tracks, priorEntries: state.Entries, CanRemoveDeparted: checkDepartures,
+			departuresUnverified: departuresUnverified,
+		}
+		if len(plannedKnownGapIDs) > 0 {
+			tempArchiveFile, archiveErr := writeFilteredArchiveFile(archivePath, plannedKnownGapIDs)
+			if archiveErr != nil {
+				_ = cleanupTempFile(tempStateFile)
+				return plan, fmt.Errorf("prepare temporary archive file: %w", archiveErr)
+			}
+			plan.Source.DownloadArchivePath = tempArchiveFile
+			plan.StateSwap.OriginalArchivePath = archivePath
+			plan.StateSwap.TempArchivePath = tempArchiveFile
 		}
 	}
 
 	return plan, nil
+}
+
+func canCheckSoundCloudDepartures(source config.Source, opts SyncOptions) bool {
+	if source.Adapter.Kind != "scdl" || source.Sync.AppendOnly || opts.DryRun || opts.NoPreflight {
+		return false
+	}
+	if SoundCloudURLHasResourcePath(source.URL) {
+		parsed, err := url.Parse(source.URL)
+		if err != nil {
+			return false
+		}
+		segments := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+		// A user's sets page lists playlists, which cannot establish track membership.
+		return len(segments) != 2 || segments[1] != "sets"
+	}
+	mode := detectSoundCloudMode(source.Adapter.ExtraArgs)
+	return mode != "-a" && mode != "-p"
 }
 
 func orderPlannedSoundCloudTracks(tracks []soundCloudRemoteTrack, plannedIDs map[string]struct{}) []soundCloudRemoteTrack {

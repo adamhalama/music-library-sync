@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -526,78 +527,21 @@ func TestPromoteFreeDLReportsAmbiguousMatchSkip(t *testing.T) {
 	}
 }
 
-func TestPromoteFreeDLApplyInPlaceAutoReplacesLibraryPath(t *testing.T) {
-	tmp := t.TempDir()
-	freeDir := filepath.Join(tmp, "free")
-	libraryDir := filepath.Join(tmp, "library")
-	if err := os.MkdirAll(freeDir, 0o755); err != nil {
-		t.Fatalf("mkdir free: %v", err)
-	}
-	if err := os.MkdirAll(libraryDir, 0o755); err != nil {
-		t.Fatalf("mkdir library: %v", err)
-	}
-	freePath := filepath.Join(freeDir, "track one.wav")
-	libraryPath := filepath.Join(libraryDir, "track one.m4a")
-	if err := os.WriteFile(freePath, []byte("source"), 0o644); err != nil {
-		t.Fatalf("write free file: %v", err)
-	}
-	if err := os.WriteFile(libraryPath, []byte("target"), 0o644); err != nil {
-		t.Fatalf("write library file: %v", err)
-	}
-
-	origLookPath := lookPathFn
-	origProbe := probeAudioFn
-	origTags := probeTagsFn
-	origRun := runPromoteFFmpeg
-	lookPathFn = func(bin string) (string, error) { return "/usr/bin/" + bin, nil }
-	probeAudioFn = func(ctx context.Context, path string) (promoteAudioProbe, error) {
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".wav":
-			return promoteAudioProbe{Codec: "pcm_s16le", Bitrate: 0}, nil
-		default:
-			return promoteAudioProbe{Codec: "aac", Bitrate: 192000}, nil
-		}
-	}
-	probeTagsFn = func(ctx context.Context, path string) (promoteTagProbe, error) {
-		return promoteTagProbe{}, nil
-	}
-	runPromoteFFmpeg = func(ctx context.Context, opts promoteFreeDLOptions, assignment promoteAssignment, outputPath string, decision promoteDecision) error {
-		if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+func TestPromoteFreeDLPublishPreservesConcurrentOutput(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "song.m4a")
+	originalRunner := runPromoteFFmpeg
+	t.Cleanup(func() { runPromoteFFmpeg = originalRunner })
+	runPromoteFFmpeg = func(_ context.Context, _ promoteFreeDLOptions, _ promoteAssignment, stage string, _ promoteDecision) error {
+		if err := os.WriteFile(target, []byte("other audio"), 0o600); err != nil {
 			return err
 		}
-		return os.WriteFile(outputPath, []byte("upgraded"), 0o644)
+		return os.WriteFile(stage, []byte("promoted audio"), 0o600)
 	}
-	t.Cleanup(func() {
-		lookPathFn = origLookPath
-		probeAudioFn = origProbe
-		probeTagsFn = origTags
-		runPromoteFFmpeg = origRun
-	})
-
-	stdout := &bytes.Buffer{}
-	stderr := &bytes.Buffer{}
-	app := &AppContext{
-		Build: BuildInfo{Version: "test"},
-		IO:    IOStreams{In: strings.NewReader(""), Out: stdout, ErrOut: stderr},
+	err := applyPromoteReplacement(context.Background(), promoteFreeDLOptions{}, promoteAssignment{}, target, promoteDecision{}, nil)
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("publishing over concurrent output: %v", err)
 	}
-	root := newRootCommand(app)
-	root.SetArgs([]string{
-		"promote-freedl",
-		"--free-dl-dir", freeDir,
-		"--library-dir", libraryDir,
-		"--target-format", "auto",
-		"--apply",
-		"--probe-timeout", "20ms",
-	})
-
-	if err := root.Execute(); err != nil {
-		t.Fatalf("promote-freedl in-place apply failed: %v", err)
-	}
-	payload, err := os.ReadFile(libraryPath)
-	if err != nil {
-		t.Fatalf("read replaced file: %v", err)
-	}
-	if string(payload) != "upgraded" {
-		t.Fatalf("expected in-place file replacement, got %q", string(payload))
+	if got := string(policyRead(t, target)); got != "other audio" {
+		t.Fatalf("concurrent output was replaced: %q", got)
 	}
 }

@@ -42,6 +42,13 @@ func PrepareRuntimeConfig(source config.Source) (string, error) {
 		return "", fmt.Errorf("create deemix config dir: %w", err)
 	}
 
+	// The portable CLI loads settings from config/config.json.
+	settings := []byte(`{"overwriteFile":"n","executeCommand":""}`)
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), settings, 0o600); err != nil {
+		_ = os.RemoveAll(runtimeDir)
+		return "", fmt.Errorf("write deemix settings: %w", err)
+	}
+
 	arlPath := filepath.Join(configDir, ".arl")
 	if err := os.WriteFile(arlPath, []byte(arl), 0o600); err != nil {
 		_ = os.RemoveAll(runtimeDir)

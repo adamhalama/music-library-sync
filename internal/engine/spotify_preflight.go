@@ -241,7 +241,7 @@ func enumerateSpotifyPlaylistTracksViaEmbed(
 	if contentsErr == nil {
 		return mergeSpotifyPlaylistContents(items, embed.Tracks)
 	}
-	if embed.ListedCount < spotifyEmbedTrackLimit {
+	if len(embed.Tracks) > 0 && embed.ListedCount < spotifyEmbedTrackLimit {
 		return embed.Tracks, nil
 	}
 	return nil, fmt.Errorf(
@@ -328,8 +328,8 @@ func parseSpotifyEmbedPlaylistPage(document string) (spotifyEmbedPlaylist, error
 			Position: i + 1,
 		})
 	}
-	if len(tracks) == 0 {
-		return spotifyEmbedPlaylist{}, fmt.Errorf("spotify embed page did not expose track IDs")
+	if len(tracks) == 0 && strings.TrimSpace(data.Props.PageProps.State.Settings.Session.AccessToken) == "" {
+		return spotifyEmbedPlaylist{}, fmt.Errorf("spotify embed page did not expose track IDs or an access token")
 	}
 	return spotifyEmbedPlaylist{
 		Tracks:      tracks,

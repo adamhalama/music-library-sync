@@ -63,6 +63,7 @@ type tuiFreeDLModel struct {
 	jobCursor          int
 	rowCursor          int
 	promoCursor        int
+	confirmOffset      int
 	formatCursor       int
 	planLimit          int
 	formats            []string
@@ -372,14 +373,25 @@ func (m tuiFreeDLModel) updateKey(msg tea.KeyMsg) (tuiFreeDLModel, tea.Cmd) {
 			m.formatCursor = (m.formatCursor + 1) % len(m.formats)
 			return m, m.buildPromotionPlanCmd()
 		case "enter":
+			if m.promoPlan != nil && (len(m.promoPlan.SongChanges()) == 0 ||
+				(m.app != nil && (m.app.Opts.NoInput || m.app.tuiSongPromptUnavailable))) {
+				return m.startApply(false)
+			}
+			m.confirmOffset = 0
 			m.phase = tuiFreeDLPhaseConfirm
 		}
 	case tuiFreeDLPhaseConfirm:
 		switch msg.String() {
-		case "y", "enter":
-			return m.startApply()
-		case "n", "esc":
-			m.phase = tuiFreeDLPhasePromote
+		case "y":
+			return m.startApply(true)
+		case "n", "enter", "esc":
+			return m.startApply(false)
+		case "j", "down":
+			if m.promoPlan != nil && m.confirmOffset+1 < len(m.promoPlan.SongChanges()) {
+				m.confirmOffset++
+			}
+		case "k", "up":
+			m.confirmOffset = max(0, m.confirmOffset-1)
 		}
 	case tuiFreeDLPhaseDone, tuiFreeDLPhaseFailed:
 		if msg.String() == "r" {
@@ -535,12 +547,12 @@ func (m tuiFreeDLModel) buildPromotionPlanCmd() tea.Cmd {
 	format := m.formats[m.formatCursor]
 	job := m.plan.Job
 	return func() tea.Msg {
-		plan, err := freedl.Service{}.BuildPromotionPlan(context.Background(), job, m.plan.RunID, format)
+		plan, err := freedl.Service{}.BuildPromotionPlan(context.Background(), m.mainConfig, job, m.plan.RunID, format)
 		return tuiFreeDLPromotionPlanMsg{Plan: plan, Err: err}
 	}
 }
 
-func (m tuiFreeDLModel) startApply() (tuiFreeDLModel, tea.Cmd) {
+func (m tuiFreeDLModel) startApply(confirmed bool) (tuiFreeDLModel, tea.Cmd) {
 	if m.promoPlan == nil {
 		return m, nil
 	}
@@ -549,7 +561,7 @@ func (m tuiFreeDLModel) startApply() (tuiFreeDLModel, tea.Cmd) {
 	m.phase = tuiFreeDLPhaseApplying
 	plan := *m.promoPlan
 	return m, func() tea.Msg {
-		result := freedl.Service{}.ApplyPromotionPlan(ctx, plan)
+		result := freedl.Service{}.ApplyPromotionPlan(ctx, plan, func(string, bool) (bool, error) { return confirmed, nil })
 		return tuiFreeDLApplyMsg{Result: result}
 	}
 }

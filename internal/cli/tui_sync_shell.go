@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/songchange"
 )
 
 func buildSyncShellState(m tuiRootModel, layout tuiShellLayout) tuiShellState {
@@ -388,11 +389,16 @@ func (m tuiSyncModel) interactionPromptModal() *tuiModalState {
 		if state.defaultYes {
 			defaultLabel = "yes"
 		}
-		lines = append(lines,
-			fmt.Sprintf("[%s] confirm", state.sourceID),
-			state.prompt,
-			fmt.Sprintf("y: yes  n: no  enter: default (%s)  esc/q: cancel run", defaultLabel),
-		)
+		if state.songChanges {
+			prompt := strings.Split(state.prompt, "\n")
+			lines = append(lines, prompt[0])
+			lines = append(lines, songChangePage(prompt[1:], state.offset, m.height)...)
+			lines = append(lines, "y: approve  n/enter/esc: keep files (default)")
+			return &tuiModalState{Title: "Confirm Song Changes", Lines: lines, Tone: "warning"}
+		} else {
+			lines = append(lines, fmt.Sprintf("[%s] confirm", state.sourceID), state.prompt)
+		}
+		lines = append(lines, fmt.Sprintf("y: yes  n: no  enter: default (%s)  esc/q: cancel run", defaultLabel))
 	case tuiPromptKindInput:
 		displayInput := state.input
 		if state.maskInput {
@@ -485,6 +491,10 @@ func (m tuiSyncModel) standardSelectionLines() []string {
 
 func (m tuiSyncModel) standardRunLines(layout tuiShellLayout) []string {
 	lines := append([]string{m.standardCurrentSourceHeadline()}, tuiSyncIssueLines(m.result)...)
+	if len(m.result.KeptSongs) > 0 {
+		lines = append(lines, "", fmt.Sprintf("Kept song files (%d)", len(m.result.KeptSongs)))
+		lines = append(lines, songchange.Lines(m.result.KeptSongs)...)
+	}
 	if progressLines := m.progressLines(); len(progressLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, progressLines...)

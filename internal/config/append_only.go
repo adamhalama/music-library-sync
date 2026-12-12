@@ -12,7 +12,7 @@ func ValidateAppendOnlySource(source Source) error {
 		switch arg {
 		case "-f", "-t", "-r", "-C", "--no-playlist-folder", "--onlymp3", "--no-original", "--only-original", "--original-metadata", "--no-album-tag", "--original-art", "--opus", "--flac", "--hide-progress", "--hidewarnings":
 		default:
-			return fmt.Errorf("sync.append_only cannot safely use adapter.extra_args %q; remove custom paths, templates, overwrite flags, and yt-dlp arguments", arg)
+			return fmt.Errorf("sync.append_only cannot safely use adapter.extra_args; remove custom paths, templates, overwrite flags, and yt-dlp arguments")
 		}
 	}
 	return nil

@@ -99,11 +99,17 @@ func TestApplyReplacementKeepsOriginalWhenCreationTimeRestoreFails(t *testing.T)
 		restorePromotionCreationTime = originalRestore
 	})
 
+	original, statErr := os.Lstat(libraryPath)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+
 	err := applyReplacement(
 		context.Background(),
 		PromotionPlan{},
 		PromotionRow{LibraryPath: libraryPath},
 		fileops.CreationTime{Available: true},
+		original,
 	)
 	if err == nil {
 		t.Fatal("expected creation time restoration failure")
