@@ -65,7 +65,7 @@ func soundCloudSignInStillAnonymous(source config.Source) bool {
 func (a soundCloudSignIn) trustedURL(raw string) bool {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Fragment != "" ||
-		parsed.RawPath != "" || strings.Contains(raw, a.token) || strings.ContainsAny(parsed.Path, "\\\r\n\t") {
+		parsed.RawPath != "" || a.credentialInURL(raw) || strings.ContainsAny(parsed.Path, "\\\r\n\t") {
 		return false
 	}
 	switch parsed.Host {
@@ -83,6 +83,11 @@ func (a soundCloudSignIn) trustedURL(raw string) bool {
 		return err == nil && id != 0
 	}
 	return false
+}
+
+func (a soundCloudSignIn) credentialInURL(raw string) bool {
+	decoded, err := url.PathUnescape(raw)
+	return strings.Contains(raw, a.token) || err == nil && strings.Contains(decoded, a.token)
 }
 
 // Only the Python process gets the token, through an anonymous pipe. The

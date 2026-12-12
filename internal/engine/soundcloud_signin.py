@@ -105,6 +105,8 @@ def install(token, mode, proof):
     def verified_login(self, value):
         if os.path.exists(proof):
             os.unlink(proof)
+        if value != token:
+            raise ValueError("SoundCloud downloader attempted a different sign-in identity")
         return verify_token(self, value)
 
     def record_login(self):

@@ -234,6 +234,7 @@ func TestSignedInSoundCloudRefusesUntrustedSourceBeforeLaunching(t *testing.T) {
 		"https://soundcloud.com.untrusted.invalid/example",
 		"http://soundcloud.com/example",
 		"https://soundcloud.com/example?key=fixture-auth-token",
+		"https://soundcloud.com/example?key=%66ixture-auth-token",
 	} {
 		t.Run(strings.Split(resource, "?")[0], func(t *testing.T) {
 			f := newPolicyFixture(t, false, "")

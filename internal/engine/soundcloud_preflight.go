@@ -143,7 +143,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 			return nil, errors.New("signed-in SoundCloud lookup returned unrecognized track rows")
 		}
 		for _, track := range tracks {
-			if strings.Contains(track.Title, signIn.token) || strings.Contains(track.URL, signIn.token) {
+			if strings.Contains(track.Title, signIn.token) || signIn.credentialInURL(track.URL) {
 				return nil, errors.New("signed-in SoundCloud lookup returned unsafe track metadata")
 			}
 		}
