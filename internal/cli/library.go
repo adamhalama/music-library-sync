@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/signal"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/x/term"
 	"github.com/jaa/update-downloads/internal/exitcode"
 	"github.com/jaa/update-downloads/internal/librarysync"
 	"github.com/jaa/update-downloads/internal/output"
@@ -130,17 +128,9 @@ func newLibraryDeleteCommand(app *AppContext) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
-			return runLibraryDelete(ctx, app, library, paths, librarySongConfirmer(app))
+			return runLibraryDelete(ctx, app, library, paths, cliSongConfirmer(app))
 		},
 	}
-}
-
-func librarySongConfirmer(app *AppContext) songchange.Confirmer {
-	input, ok := app.IO.In.(*os.File)
-	if app.Opts.NoInput || app.Opts.JSON || !ok || !term.IsTerminal(input.Fd()) {
-		return nil
-	}
-	return (cliInteraction{app: app}).Confirm
 }
 
 func runLibraryDelete(ctx context.Context, app *AppContext, library *librarysync.Library, paths []string, ask songchange.Confirmer) error {
