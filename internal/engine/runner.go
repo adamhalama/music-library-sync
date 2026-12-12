@@ -101,6 +101,10 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		cmd.Stdin = spec.Stdin
 	}
 	configureCommandForTermination(cmd)
+	cmd.Cancel = func() error {
+		terminateCommand(cmd)
+		return nil
+	}
 
 	stdoutTail := newTailBuffer(64 * 1024)
 	stderrTail := newTailBuffer(64 * 1024)
@@ -130,16 +134,6 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	stderrSink = newLineObserverWriter(stderrSink, joinLineObservers(abortForRateLimit, spec.StderrObservers))
 	cmd.Stdout = stdoutSink
 	cmd.Stderr = stderrSink
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-runCtx.Done():
-			terminateCommand(cmd)
-		case <-done:
-		}
-	}()
 
 	err := cmd.Run()
 	flushWriterIfSupported(r.Stdout)
