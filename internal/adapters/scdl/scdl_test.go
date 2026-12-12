@@ -32,6 +32,7 @@ func setupSCDLTest(t *testing.T) (config.Source, config.Defaults) {
 		t.Fatalf("write fake scdl: %v", err)
 	}
 	t.Setenv("PATH", binDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
 
 	source := config.Source{
 		ID:        "soundcloud-a",
@@ -49,7 +50,7 @@ func setupSCDLTest(t *testing.T) (config.Source, config.Defaults) {
 	return source, defaults
 }
 
-func TestBuildExecSpecRedactsClientID(t *testing.T) {
+func TestBuildExecSpecKeepsClientIDOutOfArgv(t *testing.T) {
 	t.Setenv("SCDL_CLIENT_ID", "secret-client-id")
 
 	source, defaults := setupSCDLTest(t)
@@ -59,11 +60,16 @@ func TestBuildExecSpecRedactsClientID(t *testing.T) {
 		t.Fatalf("build exec spec: %v", err)
 	}
 
-	if !strings.Contains(strings.Join(spec.Args, " "), "secret-client-id") {
-		t.Fatalf("expected real client id in executable args")
+	for _, command := range []string{strings.Join(spec.Args, " "), spec.DisplayCommand} {
+		if strings.Contains(command, "secret-client-id") || strings.Contains(command, "--client-id") {
+			t.Fatal("client ID exposed in scdl command")
+		}
 	}
-	if strings.Contains(spec.DisplayCommand, "secret-client-id") {
-		t.Fatalf("expected redacted display command, got %s", spec.DisplayCommand)
+	for _, extra := range [][]string{{"--client-id", "secret-client-id"}, {"--client-id=secret-client-id"}, {"--cl=secret-client-id"}} {
+		source.Adapter.ExtraArgs = extra
+		if _, err := adapter.BuildExecSpec(source, defaults, time.Minute); err == nil || strings.Contains(err.Error(), "secret-client-id") {
+			t.Fatal("client ID argument was accepted or included in the error")
+		}
 	}
 }
 
@@ -498,27 +504,75 @@ func TestBuildExecSpecAddsSoundCloudDurationGuard(t *testing.T) {
 	}
 }
 
-func TestStagedSCDLLeavesNamingToConfigUnlessExplicit(t *testing.T) {
-	t.Setenv("SCDL_CLIENT_ID", "test-client-id")
+func TestStagedSCDLNameFormatPrecedence(t *testing.T) {
 	source, defaults := setupSCDLTest(t)
 	source.DownloadStageDir = t.TempDir()
-	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if containsArg(spec.Args, "--name-format") || containsArg(spec.Args, "--playlist-name-format") {
-		t.Fatalf("staging overrode scdl configuration: %v", spec.Args)
-	}
+	t.Setenv("XDG_CONFIG_HOME", "relative-xdg")
 
-	source.Adapter.ExtraArgs = []string{"--name-format", "{title}", "--playlist-name-format={playlist[title]}_{title}"}
-	spec, err = New().BuildExecSpec(source, defaults, time.Minute)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name, config, track, playlist string
+		extra                         []string
+	}{
+		{
+			name:     "defaults",
+			track:    "[%(id)s] %(uploader)s - %(title)s.%(ext)s",
+			playlist: "%(playlist_index)s. %(uploader)s - %(title)s.%(ext)s",
+		},
+		{
+			name:     "config",
+			config:   "[scdl]\n# ignored\n; ignored\nNAME_FORMAT: {title} [{id}]\n",
+			track:    "{title} [{id}]",
+			playlist: "%(playlist_index)s. %(uploader)s - %(title)s.%(ext)s",
+		},
+		{
+			name:     "extra args",
+			config:   "[scdl]\nname_format = /ignored\nplaylist_name_format = {playlist[title]}/{title}\n",
+			extra:    []string{"--name-format", "{title}", "--playlist-name-format={playlist[title]}_{title}"},
+			track:    "{title}",
+			playlist: "{playlist[title]}_{title}",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.config != "" {
+				writeTestSCDLConfig(t, filepath.Join(source.TargetDir, "relative-xdg"), tc.config)
+			}
+			source.Adapter.ExtraArgs = tc.extra
+			spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for flag, value := range map[string]string{
+				"--path":                 source.DownloadStageDir,
+				"--name-format":          tc.track,
+				"--playlist-name-format": tc.playlist,
+			} {
+				count := 0
+				for i, arg := range spec.Args {
+					if arg == flag {
+						count++
+						if i+1 == len(spec.Args) || spec.Args[i+1] != value {
+							t.Fatalf("expected %s %q in %v", flag, value, spec.Args)
+						}
+					}
+				}
+				if count != 1 {
+					t.Fatalf("expected exactly one %s in %v", flag, spec.Args)
+				}
+			}
+		})
 	}
-	joined := strings.Join(spec.Args, " ")
-	for _, value := range []string{"--path " + source.DownloadStageDir, "--name-format {title}", "--playlist-name-format {playlist[title]}_{title}"} {
-		if !strings.Contains(joined, value) {
-			t.Errorf("missing %q in %v", value, spec.Args)
+}
+
+func TestStagedSCDLRejectsUnsafeConfigFormats(t *testing.T) {
+	source, defaults := setupSCDLTest(t)
+	source.DownloadStageDir = t.TempDir()
+	for _, key := range []string{"name_format", "playlist_name_format"} {
+		for _, value := range []string{"/escape/{title}", "nested/../{title}", "", "-", "$HOME/{title}", "~/{title}", "Title\n  continuation", "title\n" + strings.ToUpper(key) + ": duplicate"} {
+			path := writeTestSCDLConfig(t, os.Getenv("XDG_CONFIG_HOME"), "[scdl]\n"+key+" = "+value+"\n")
+			_, err := New().BuildExecSpec(source, defaults, time.Minute)
+			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), key) {
+				t.Errorf("expected error naming the config path and key for %q = %q, got %v", key, value, err)
+			}
 		}
 	}
 }
@@ -529,7 +583,7 @@ func TestStagedSCDLRejectsOutputRedirection(t *testing.T) {
 		{"--path", "/other"}, {"-o", "2"}, {"--name-format", "../%(title)s"},
 		{"--playlist-name-format", "/other/%(title)s"},
 	} {
-		if _, err := stagedSCDLArgs(args, stage); err == nil {
+		if _, err := stagedSCDLArgs(args, stage, stage); err == nil {
 			t.Errorf("accepted unsafe scdl args %v", args)
 		}
 	}

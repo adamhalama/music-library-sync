@@ -19,7 +19,10 @@ const SCDLCompletedFile = ".udl-scdl-completed"
 
 const scdlArchiveBaselineFile = ".udl-scdl-archive-baseline"
 
-var errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
+var (
+	errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
+	errSCDLCompletedOutsideStage     = errors.New("completed scdl path is outside the stage")
+)
 
 type scdlDownloadStage struct {
 	downloadStage
@@ -172,16 +175,15 @@ func recoverSCDLDownloadStage(dir downloadStage, source config.Source, defaults 
 
 // finish reconciles the downloader's live state and archive without restoring
 // rows that scdl removed for vanished tracks.
-func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, publish bool) error {
+func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, publish bool) (publishErr, reconcileErr error) {
 	if stage == nil {
-		return nil
+		return nil, nil
 	}
 	state, err := parseSoundCloudSyncState(stage.statePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var completed []scdlCompleted
-	var publishErr error
 	publishedIDs := map[string]string{}
 	if publish {
 		completed, publishErr = stage.completedFiles()
@@ -226,7 +228,7 @@ func (stage *scdlDownloadStage) finish(s *Syncer, sourceID string, publish bool)
 	if stateErr != nil {
 		publishedIDs = nil
 	}
-	return errors.Join(publishErr, stateErr, stage.filterArchive(func(id string) bool {
+	return publishErr, errors.Join(stateErr, stage.filterArchive(func(id string) bool {
 		return publishedIDs[id] != ""
 	}))
 }
@@ -273,10 +275,31 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	if err != nil {
 		return nil, err
 	}
+	resolvedStage, err := fileops.ResolveSymlinks(stage.dir)
+	if err != nil {
+		return nil, err
+	}
 	byPath := map[string]string{}
+	outsideIDs := idSet{}
+	var outsideErr error
 	for _, entry := range completed {
-		rel, err := filepath.Rel(stage.dir, entry.Path)
-		if err != nil || !validStagePath(rel) || hasParentTraversal(entry.Path) {
+		path := entry.Path
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(stage.target, path)
+		}
+		resolvedPath, resolveErr := fileops.ResolveSymlinks(path)
+		if resolveErr != nil {
+			outsideIDs[entry.ID] = struct{}{}
+			outsideErr = errors.Join(outsideErr, fmt.Errorf("resolve completed scdl path %q: %w", entry.Path, resolveErr))
+			continue
+		}
+		rel, err := filepath.Rel(resolvedStage, resolvedPath)
+		if err != nil || !filepath.IsLocal(rel) {
+			outsideIDs[entry.ID] = struct{}{}
+			outsideErr = errors.Join(outsideErr, fmt.Errorf("%w: %q", errSCDLCompletedOutsideStage, entry.Path))
+			continue
+		}
+		if !validStagePath(rel) || hasParentTraversal(entry.Path) {
 			s.stageWarning(sourceID, fmt.Errorf("invalid completed scdl path %q", entry.Path))
 			continue
 		}
@@ -292,6 +315,9 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 	published := map[string]string{}
 	for _, rel := range files {
 		id := byPath[rel]
+		if _, outside := outsideIDs[id]; outside {
+			continue
+		}
 		if id == "" && !isDownloadSidecar(rel) {
 			s.stageWarning(sourceID, fmt.Errorf("skipping staged file without a completion record: %s", rel))
 			continue
@@ -305,7 +331,7 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 			published[id] = path
 		}
 	}
-	return published, nil
+	return published, outsideErr
 }
 
 func (stage *scdlDownloadStage) filterArchive(keep func(string) bool) error {

@@ -406,6 +406,9 @@ func buildExecFailureDetails(source config.Source, spec ExecSpec, execResult Exe
 		"timed_out":    execResult.TimedOut,
 		"interrupted":  execResult.Interrupted,
 	}
+	if execResult.Err != nil {
+		details["error"] = execResult.Err.Error()
+	}
 	if stdoutTail := strings.TrimSpace(execResult.StdoutTail); stdoutTail != "" {
 		details["stdout_tail"] = stdoutTail
 	}
@@ -842,8 +845,14 @@ func (s *Syncer) runGenericAdapter(
 	}
 
 	finishStage := func(publish bool) error {
-		err := stage.finish(s, source.ID, publish)
-		if err != nil {
+		publishErr, reconcileErr := stage.finish(s, source.ID, publish)
+		if reconcileErr == nil && errors.Is(publishErr, errSCDLCompletedOutsideStage) {
+			// Keep successfully published tracks in the source state even
+			// when another track escaped the stage.
+			reconcileErr = commitTempStateFiles(stateSwap)
+		}
+		err := errors.Join(publishErr, reconcileErr)
+		if err != nil && !publish {
 			s.stageWarning(source.ID, fmt.Errorf("finalize scdl staging: %w", err))
 		}
 		return err
@@ -1242,7 +1251,8 @@ func scdlClientIDFailureDetails(source config.Source, execResult ExecResult) (st
 	}
 
 	combined := strings.ToLower(execResult.StdoutTail + "\n" + execResult.StderrTail)
-	if strings.Contains(combined, "invalid client_id specified by --client-id argument") &&
+	if (strings.Contains(combined, "invalid client_id specified by --client-id argument") ||
+		strings.Contains(combined, "invalid client_id in ")) &&
 		strings.Contains(combined, "clientidgenerationerror") {
 		return "invalid_client_id", fmt.Sprintf(
 			"[%s] scdl rejected the configured SCDL_CLIENT_ID, and automatic client_id generation also failed; refresh SCDL_CLIENT_ID and rerun",

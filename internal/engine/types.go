@@ -10,14 +10,15 @@ import (
 )
 
 type ExecSpec struct {
-	Bin             string
-	Args            []string
-	Dir             string
-	Timeout         time.Duration
-	DisplayCommand  string
-	Stdin           io.Reader
-	StdoutObservers []func(line string)
-	StderrObservers []func(line string)
+	PrepareEnvironment func(env []string) ([]string, func(), error)
+	Bin                string
+	Args               []string
+	Dir                string
+	Timeout            time.Duration
+	DisplayCommand     string
+	Stdin              io.Reader
+	StdoutObservers    []func(line string)
+	StderrObservers    []func(line string)
 }
 
 type ExecResult struct {
