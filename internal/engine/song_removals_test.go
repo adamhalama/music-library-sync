@@ -284,3 +284,60 @@ func TestSongRemovalsKeepSharedAppendOnlyFile(t *testing.T) {
 		t.Fatalf("append-only file changed: %q, %v", got, err)
 	}
 }
+
+func TestSpotDLDepartureRequiresFileIdentity(t *testing.T) {
+	const departedID = "1111111111111111111111"
+	const unrelatedID = "2222222222222222222222"
+	for _, tc := range []struct {
+		name, taggedID                 string
+		statePath, shared, wantRemoval bool
+	}{
+		{name: "unrelated same filename", taggedID: unrelatedID},
+		{name: "untagged same filename"},
+		{name: "legacy Spotify tag", taggedID: departedID, wantRemoval: true},
+		{name: "stored ID and path", statePath: true, wantRemoval: true},
+		{name: "conflicting tag and stored path", taggedID: unrelatedID, statePath: true},
+		{name: "same file claimed by current snapshot", taggedID: departedID, shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := t.TempDir()
+			probe := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '%s'\n", fmt.Sprintf(`{"format":{"tags":{"spotify_id":%q}}}`, tc.taggedID))
+			if err := os.WriteFile(filepath.Join(bin, "ffprobe"), []byte(probe), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			playlist := serveSpotDLPlaylist(t, `{"length":1,"contents":{"items":[{"uri":"spotify:track:2222222222222222222222"}]}}`)
+			audio := filepath.Join(root, "Artist - Song.m4a")
+			stageTestWrite(t, audio, "original audio")
+			departed := json.RawMessage(`{"song_id":"1111111111111111111111","name":"Song","artist":"Artist"}`)
+			currentSong := json.RawMessage(`{"song_id":"2222222222222222222222"}`)
+			if tc.shared {
+				currentSong = json.RawMessage(`{"song_id":"2222222222222222222222","name":"Song","artist":"Artist"}`)
+			}
+			old := spotDLSnapshot{Query: []string{playlist}, Songs: []json.RawMessage{departed}}
+			current := spotDLSnapshot{Query: []string{playlist}, Songs: []json.RawMessage{currentSong}}
+			state := spotifySyncState{}
+			if tc.statePath {
+				state.Entries = map[string]spotifyStateEntry{departedID: {LocalPath: filepath.Base(audio)}}
+			}
+			asked := false
+			opts := SyncOptions{ConfirmSongChanges: func(string, bool) (bool, error) {
+				asked = true
+				return true, nil
+			}}
+			NewSyncer(nil, nil, nil).retainSpotDLSongs(context.Background(), config.Source{URL: playlist}, root, old, &current, state, opts, &sourceRunOutcome{})
+			if asked != tc.wantRemoval {
+				t.Fatalf("confirmation requested = %v, want %v", asked, tc.wantRemoval)
+			}
+			if tc.wantRemoval {
+				stageTestAbsent(t, audio)
+				if len(current.Songs) != 1 {
+					t.Fatalf("removed song remains in snapshot: %+v", current)
+				}
+			} else if stageTestRead(t, audio) != "original audio" || len(current.Songs) != 2 || !bytes.Equal(current.Songs[1], departed) {
+				t.Fatalf("unverified or shared song was changed: %+v", current)
+			}
+		})
+	}
+}

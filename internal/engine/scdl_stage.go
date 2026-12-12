@@ -24,9 +24,11 @@ const (
 	scdlPrivateState        = ".udl-scdl-state"
 	scdlPrivateArchive      = ".udl-scdl-archive"
 	scdlRetainedStage       = ".udl-scdl-retained"
+	scdlPublicationsDir     = ".udl-scdl-publications"
+	scdlPublicationComplete = "complete"
 )
 
-var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock"}
+var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage}
 
 var errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
 
@@ -109,23 +111,11 @@ func (stage *scdlDownloadStage) saveArchiveBaseline() error {
 }
 
 func recoverSCDLDownloadStage(dir downloadStage, source config.Source, defaults config.Defaults) error {
-	path := filepath.Join(dir.dir, scdlArchiveBaselineFile)
-	info, err := os.Lstat(path)
+	baseline, err := readSCDLArchiveBaseline(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("scdl archive baseline is not a regular file")
-	}
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var baseline scdlArchiveBaseline
-	if err := json.Unmarshal(payload, &baseline); err != nil {
 		return err
 	}
 	statePath, archivePath, err := resolveSCDLStageStatePaths(source, defaults)
@@ -137,6 +127,28 @@ func recoverSCDLDownloadStage(dir downloadStage, source config.Source, defaults 
 	}
 
 	stage := scdlDownloadStage{downloadStage: dir, statePath: statePath, archivePath: archivePath, beforeArchive: baseline.KnownIDs}
+	return stage.discardPendingRecords()
+}
+
+func readSCDLArchiveBaseline(dir downloadStage) (scdlArchiveBaseline, error) {
+	var baseline scdlArchiveBaseline
+	path := filepath.Join(dir.dir, scdlArchiveBaselineFile)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return baseline, err
+	}
+	if !info.Mode().IsRegular() {
+		return baseline, fmt.Errorf("scdl archive baseline is not a regular file")
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return baseline, err
+	}
+	err = json.Unmarshal(payload, &baseline)
+	return baseline, err
+}
+
+func (stage *scdlDownloadStage) discardPendingRecords() error {
 	state, err := parseSoundCloudSyncState(stage.statePath)
 	if err != nil {
 		return err
@@ -273,7 +285,7 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 			s.stageWarning(sourceID, fmt.Errorf("invalid completed scdl path %q", entry.Path))
 			continue
 		}
-		if slices.Contains(scdlStageControls, rel) || rel == scdlRetainedStage {
+		if slices.Contains(scdlStageControls, rel) {
 			return fmt.Errorf("completion record references a SoundCloud staging control file")
 		}
 		if isIncompleteStageFile(rel) || fileops.IsInStagingDir(rel) {
@@ -305,11 +317,26 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 			return err
 		}
 	}
+	if len(orderedPaths) > 0 {
+		if _, err := stage.publicationsDir(); errors.Is(err, os.ErrNotExist) {
+			if err := stage.saveArchiveBaseline(); err != nil {
+				return err
+			}
+			if err := os.Mkdir(filepath.Join(stage.dir, scdlPublicationsDir), 0o700); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
 	for _, rel := range orderedPaths {
 		id := byPath[rel]
-		path, err := stage.publishNumbered(rel)
+		path, err := stage.publishTrack(id, rel)
 		if err != nil {
 			return err
+		}
+		if path == "" {
+			continue
 		}
 		if name, published := filepath.Base(rel), filepath.Base(path); name != published {
 			outcome.RenamedOnClash = append(outcome.RenamedOnClash, SoundCloudRenamedDownload{
@@ -318,7 +345,7 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		}
 		row := fmt.Sprintf("soundcloud %s %s", id, path)
 		if old, exists := stage.beforeState.ByID[id]; exists {
-			if !stateEntryHasLocalFile(old.FilePath, stage.target) {
+			if old.RawLine != row {
 				if err := editSoundCloudStateRows(stage.statePath, map[string]string{old.RawLine: row}); err != nil {
 					return err
 				}
@@ -331,6 +358,15 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 				return err
 			}
 			stage.beforeArchive[id] = struct{}{}
+		}
+	}
+	if len(orderedPaths) > 0 {
+		marker := filepath.Join(stage.dir, scdlPublicationsDir, scdlPublicationComplete)
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			return err
+		}
+		for _, rel := range orderedPaths {
+			_ = os.Remove(filepath.Join(stage.dir, rel))
 		}
 	}
 	for _, rel := range files {

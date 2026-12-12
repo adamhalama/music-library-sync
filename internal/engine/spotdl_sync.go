@@ -120,6 +120,8 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 	type row struct {
 		id, display, path string
 		info              os.FileInfo
+		isrc              string
+		storedPath        bool
 	}
 	files := map[string][]string{}
 	media, err := snapshotMediaFiles(root)
@@ -131,10 +133,7 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 		}
 	}
 	lookup := func(raw json.RawMessage) row {
-		var song struct {
-			spotDLSyncSong
-			URL string `json:"url"`
-		}
+		var song spotDLSyncSong
 		if json.Unmarshal(raw, &song) != nil {
 			return row{}
 		}
@@ -142,7 +141,7 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 		if id == "" {
 			id = extractSpotifyTrackID(song.SongID)
 		}
-		display := spotDLDisplayName(song.spotDLSyncSong)
+		display := spotDLDisplayName(song)
 		knownPath := state.Entries[id].LocalPath
 		path, info := localSong(root, knownPath)
 		if knownPath == "" && song.Name != "" && (song.Artist != "" || len(parseSpotDLArtists(song.Artists)) > 0) {
@@ -150,10 +149,19 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 				path, info = localSong(root, matches[0])
 			}
 		}
-		return row{id: id, display: display, path: path, info: info}
+		return row{id: id, display: display, path: path, info: info, isrc: normalizeMigrationISRC(song.ISRC), storedPath: knownPath != ""}
 	}
 	snapshotIDs := map[string]bool{}
 	protected := map[string]bool{}
+	stateOwners := map[string]string{}
+	for id, entry := range state.Entries {
+		if path, _ := localSong(root, entry.LocalPath); path != "" {
+			if owner, known := stateOwners[path]; known && owner != id {
+				protected[path] = true
+			}
+			stateOwners[path] = id
+		}
+	}
 	for _, raw := range current.Songs {
 		song := lookup(raw)
 		snapshotIDs[song.id] = true
@@ -190,8 +198,17 @@ func (s *Syncer) retainSpotDLSongs(ctx context.Context, source config.Source, ro
 		case song.id == "" || members[song.id]:
 			current.Songs = append(current.Songs, old.Songs[i])
 			continue
-		case protected[song.path] || song.path == "":
+		case protected[song.path] || song.path == "" || stateOwners[song.path] != "" && stateOwners[song.path] != song.id:
 			reason = "track left the Spotify playlist; matching file not found or shared, kept"
+		default:
+			// A skipped spotDL download can still write the song to its snapshot.
+			// A filename therefore only locates a candidate for the identity check.
+			local, _ := readSpotifyMigrationTags(ctx, song.path)
+			if local.ID != "" && local.ID != song.id ||
+				local.ID == "" && song.isrc != "" && local.ISRC != "" && song.isrc != local.ISRC ||
+				local.ID == "" && !song.storedPath && (song.isrc == "" || song.isrc != local.ISRC) {
+				reason = "track left the Spotify playlist; matching file not found or shared, kept"
+			}
 		}
 		if reason != "" {
 			label := song.path

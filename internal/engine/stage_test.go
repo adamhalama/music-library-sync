@@ -877,3 +877,69 @@ func TestPlannedSCDLUsesCompletionRecordsWithoutProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverOrdinarySCDLPartialPublication(t *testing.T) {
+	for _, failure := range []string{"state", "archive", "changed destination"} {
+		t.Run(failure, func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "publication")
+			source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			defaults := config.Defaults{StateDir: stateDir}
+			stage, err := openSCDLDownloadStage(source, defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := filepath.Join(target, "track.mp3")
+			stageTestWrite(t, original, "other track")
+			staged := filepath.Join(stage.dir, "track.mp3")
+			stageTestWrite(t, staged, "new track")
+			stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", staged))
+			blocked := stage.archivePath
+			if failure == "state" {
+				blocked = stage.statePath
+			}
+			if err := os.Mkdir(blocked, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			syncer := NewSyncer(nil, noOpRunner{}, nil)
+			if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err == nil || !stage.retain {
+				t.Fatalf("publication succeeded despite blocked %s or did not retain its stage: %v", failure, err)
+			}
+			published := filepath.Join(stage.target, "track (1).mp3")
+			if stageTestRead(t, published) != "new track" || stageTestRead(t, staged) != "new track" || stageTestRead(t, original) != "other track" {
+				t.Fatal("publication failed to retain the staged identity or changed the existing track")
+			}
+			if err := os.Remove(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if failure == "changed destination" {
+				if err := os.Remove(published); err != nil {
+					t.Fatal(err)
+				}
+				stageTestWrite(t, published, "external replacement")
+				err := syncer.recoverDownloadStages(defaults, source, true)
+				if err == nil || !strings.Contains(err.Error(), "destination changed") || stageTestRead(t, published) != "external replacement" {
+					t.Fatalf("recovery touched the replaced file or missed the change: %v", err)
+				}
+				stageTestAbsent(t, filepath.Join(stage.target, "track (2).mp3"))
+				return
+			}
+			// A gap in the numbering must not cause another publication on retry.
+			if err := os.Remove(original); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertNoDownloadStages(t, target)
+			stageTestAbsent(t, original)
+			stageTestAbsent(t, filepath.Join(stage.target, "track (2).mp3"))
+			if stageTestRead(t, published) != "new track" ||
+				stageTestRead(t, stage.statePath) != "soundcloud 20 "+published+"\n" ||
+				stageTestRead(t, stage.archivePath) != "soundcloud 20\n" {
+				t.Fatal("retry did not commit exactly one file, state row and archive record")
+			}
+		})
+	}
+}

@@ -68,6 +68,9 @@ func (s *Syncer) discardDownloadStage(sourceID, dir string, rootControlFiles ...
 			return err
 		}
 		if filepath.Dir(path) == dir && slices.Contains(rootControlFiles, d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if d.Type().IsRegular() {
@@ -130,13 +133,21 @@ func (s *Syncer) recoverDownloadStages(defaults config.Defaults, source config.S
 			rootControlFiles = []string{appendOnlyStageSyncFile, appendOnlyStageArchiveFile}
 		case source.Adapter.Kind == "scdl":
 			rootControlFiles = scdlStageControls
+			stage := downloadStage{dir: path, target: target}
+			resumed, err := s.resumeSCDLPublications(stage, source, defaults)
+			if err != nil {
+				return fmt.Errorf("resume SoundCloud publication in %s: %w", path, err)
+			}
+			if resumed {
+				s.cleanupDownloadStage(source.ID, stage, rootControlFiles...)
+				continue
+			}
 			if _, err := os.Lstat(filepath.Join(path, scdlRetainedStage)); !errors.Is(err, os.ErrNotExist) {
 				if err != nil {
 					return err
 				}
 				return fmt.Errorf("retained SoundCloud staging directory %s: move or delete the retained files before retrying", path)
 			}
-			stage := downloadStage{dir: path, target: target}
 			if err := recoverSCDLDownloadStage(stage, source, defaults); err != nil {
 				recoveryErr := fmt.Errorf("recover state for leftover stage %s: %w", path, err)
 				if !errors.Is(err, errSCDLStageStateLocationChanged) {
@@ -227,6 +238,16 @@ func (stage downloadStage) regularPath(rel string) (string, error) {
 }
 
 func (stage downloadStage) publish(srcRel, destRel string) (string, error) {
+	dest, err := stage.linkStaged(srcRel, destRel, nil)
+	if err != nil {
+		return "", err
+	}
+	// Cleanup also removes the staged name if unlinking it here fails.
+	_ = os.Remove(filepath.Join(stage.dir, srcRel))
+	return dest, nil
+}
+
+func (stage downloadStage) linkStaged(srcRel, destRel string, beforeLink func() error) (string, error) {
 	src, err := stage.regularPath(srcRel)
 	if err != nil {
 		return "", err
@@ -251,26 +272,15 @@ func (stage downloadStage) publish(srcRel, destRel string) (string, error) {
 		}
 	}
 	dest := filepath.Join(dir, filepath.Base(destRel))
-	if err := os.Link(src, dest); err != nil {
-		return "", fmt.Errorf("cannot publish %s without overwriting: %w", dest, err)
-	}
-	// Cleanup also removes the staged name if unlinking it here fails.
-	_ = os.Remove(src)
-	return dest, nil
-}
-
-// publishNumbered preserves existing files and reserves each candidate atomically.
-func (stage downloadStage) publishNumbered(rel string) (string, error) {
-	ext := filepath.Ext(rel)
-	stem := strings.TrimSuffix(rel, ext)
-	candidate := rel
-	for suffix := 1; ; suffix++ {
-		path, err := stage.publish(rel, candidate)
-		if !errors.Is(err, os.ErrExist) {
-			return path, err
+	if beforeLink != nil {
+		if err := beforeLink(); err != nil {
+			return "", err
 		}
-		candidate = fmt.Sprintf("%s (%d)%s", stem, suffix, ext)
 	}
+	if err := os.Link(src, dest); err != nil {
+		return dest, fmt.Errorf("cannot publish %s without overwriting: %w", dest, err)
+	}
+	return dest, nil
 }
 
 // stagedFiles leaves validation to publish so a symlink produces a warning.
@@ -282,7 +292,7 @@ func (stage downloadStage) stagedFiles() ([]string, error) {
 		}
 		atRoot := filepath.Dir(path) == stage.dir
 		if d.IsDir() {
-			if atRoot && fileops.IsStagingDirName(d.Name()) {
+			if atRoot && (fileops.IsStagingDirName(d.Name()) || d.Name() == scdlPublicationsDir) {
 				return filepath.SkipDir
 			}
 			return nil
