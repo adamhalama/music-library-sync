@@ -391,7 +391,7 @@ func (m tuiConfigEditorModel) reviewBody(layout tuiShellLayout, saveMode bool) s
 		if m.saveResult != nil {
 			summaryLines = append(summaryLines, "Saved: "+m.saveResult.Path, "State dir ensured: "+m.saveResult.StateDir)
 		} else {
-			summaryLines = append(summaryLines, "Press s or enter to write the canonical YAML file.")
+			summaryLines = append(summaryLines, "Press s or enter to write the YAML file.")
 		}
 	}
 	validationLines := []string{"No blocking issues. Press `s` to save or `esc` to return."}
@@ -402,7 +402,7 @@ func (m tuiConfigEditorModel) reviewBody(layout tuiShellLayout, saveMode bool) s
 		validationLines = append(validationLines, "Save error: "+m.saveErr.Error())
 	}
 	if layout.Compact && !m.previewVisible {
-		yamlLines = []string{"preview hidden", "press p to toggle canonical YAML"}
+		yamlLines = []string{"preview hidden", "press p to toggle YAML"}
 	}
 	if layout.Compact {
 		if !m.previewVisible {
@@ -602,7 +602,13 @@ func (m tuiConfigEditorModel) reviewNextActionLines(saveMode bool) []string {
 
 func (m tuiConfigEditorModel) reviewPreviewYAML() ([]string, error) {
 	if m.reviewSourceCursor <= 0 || m.reviewSourceCursor > len(m.sources) {
-		payload, err := config.MarshalCanonical(m.buildConfig())
+		var payload []byte
+		var err error
+		if m.resetInvalid {
+			payload, err = config.MarshalCanonical(m.buildConfig())
+		} else {
+			payload, err = config.EditorYAML(m.targetPath, m.buildConfig())
+		}
 		if err != nil {
 			return nil, err
 		}

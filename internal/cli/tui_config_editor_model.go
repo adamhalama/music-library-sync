@@ -97,6 +97,8 @@ type tuiConfigEditorModel struct {
 	fileExists         bool
 	prepareErr         error
 	parseErr           error
+	resetInvalid       bool
+	version            int
 	defaults           config.Defaults
 	rekordbox          *config.RekordboxConfig
 	sources            []tuiConfigEditorSourceState
@@ -187,6 +189,7 @@ func (m *tuiConfigEditorModel) loadTarget() {
 	m.targetPath = path
 	m.targetKind = kind
 	base := config.DefaultConfig()
+	base.Version = 2
 	m.defaults = base.Defaults
 	m.sources = nil
 	info, statErr := os.Stat(path)
@@ -217,6 +220,7 @@ func (m *tuiConfigEditorModel) loadTarget() {
 }
 
 func (m *tuiConfigEditorModel) applyConfig(cfg config.Config, dirty bool) {
+	m.version = cfg.Version
 	m.defaults = cfg.Defaults
 	m.rekordbox = cloneRekordboxConfig(cfg.Rekordbox)
 	m.sources = make([]tuiConfigEditorSourceState, 0, len(cfg.Sources))
@@ -314,7 +318,7 @@ func tuiResolveConfigEditorTargetPath(app *AppContext) (string, tuiConfigEditorT
 		path, err := config.ExpandPath(strings.TrimSpace(app.Opts.ConfigPath))
 		return path, tuiConfigEditorTargetExplicit, err
 	}
-	path, err := config.UserConfigPath()
+	path, err := config.SelectPath("", "")
 	return path, tuiConfigEditorTargetUser, err
 }
 
@@ -334,14 +338,13 @@ func (m *tuiConfigEditorModel) revalidate() {
 
 func (m tuiConfigEditorModel) buildConfig() config.Config {
 	cfg := config.Config{
-		Version:   1,
+		Version:   m.version,
 		Defaults:  m.defaults,
 		Rekordbox: cloneRekordboxConfig(m.rekordbox),
 		Sources:   make([]config.Source, 0, len(m.sources)),
 	}
 	for _, source := range m.sources {
 		item := source
-		item.syncAdapterExtraArgs()
 		item.applyCompatibilityDefaults()
 		cfg.Sources = append(cfg.Sources, item.Source)
 	}
@@ -427,7 +430,10 @@ func (m tuiConfigEditorModel) updateModal(msg tea.KeyMsg) (tuiConfigEditorModel,
 			return m, nil
 		case tuiConfigEditorModalReset:
 			m.parseErr = nil
-			m.applyConfig(config.DefaultConfig(), true)
+			m.resetInvalid = true
+			cfg := config.DefaultConfig()
+			cfg.Version = 2
+			m.applyConfig(cfg, true)
 			m.phase = tuiConfigEditorPhaseDefaults
 			m.modal = nil
 			return m, nil
@@ -598,7 +604,7 @@ func (m tuiConfigEditorModel) updateTargetPhase(msg tea.KeyMsg) (tuiConfigEditor
 			return m, nil
 		}
 		if !m.fileExists {
-			m.applyConfig(config.DefaultConfig(), true)
+			m.dirty = true
 		}
 		m.phase = tuiConfigEditorPhaseDefaults
 		return m, nil
@@ -889,11 +895,16 @@ func (m tuiConfigEditorModel) performSave() (tuiConfigEditorModel, tea.Cmd) {
 		m.validationErr = "fix validation issues before saving"
 		return m, nil
 	}
-	stateDir, err := config.SaveSingleFile(m.targetPath, m.buildConfig())
+	save := config.SaveSingleFile
+	if m.resetInvalid {
+		save = config.ResetSingleFile
+	}
+	stateDir, err := save(m.targetPath, m.buildConfig())
 	if err != nil {
 		m.saveErr = err
 		return m, nil
 	}
+	m.resetInvalid = false
 	m.saveResult = &tuiConfigEditorSaveState{
 		Path:     m.targetPath,
 		StateDir: stateDir,

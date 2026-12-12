@@ -54,7 +54,7 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		}
 	}
 
-	if err := os.WriteFile(path, []byte(config.DefaultTemplate()), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(config.DefaultTemplate()), 0o600); err != nil {
 		return InitResult{}, fmt.Errorf("write config file: %w", err)
 	}
 

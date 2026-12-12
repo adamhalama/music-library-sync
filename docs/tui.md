@@ -10,6 +10,8 @@
 - `Check System`
 - `Advanced Config`
 
+The TUI is additive. Existing CLI commands (`udl sync`, `udl doctor`, etc.) remain unchanged.
+
 The current TUI uses a shared shell:
 - home screen with outcome-focused navigation
 - shared titlebar, badges, command summary, shortcuts, body panel, and footer
@@ -164,16 +166,16 @@ Cancellation also works while waiting in plan selection or prompt dialogs.
 ### Target behavior
 
 - if `--config` is set, the editor targets that file
-- otherwise it targets the user config path (`$XDG_CONFIG_HOME/udl/config.yaml` or `~/.config/udl/config.yaml`)
-- it edits one concrete file, not the merged runtime config view
-- saves rewrite canonical YAML and ensure `defaults.state_dir` exists
+- otherwise it uses the single project or user config and stops if both exist
+- new files use version 2 and default to the user config path
+- saves preserve the version, comments and key order, set mode `0600` and ensure `defaults.state_dir` exists
 
 ### Flow
 
 - `Target`: inspect the target file and recover from invalid YAML
 - `Defaults`: edit global defaults such as `state_dir`, `archive_file`, threads, and timeout
 - `Sources`: add, duplicate, delete, reorder, enable, and edit sources
-- `Review`: inspect human-readable summary, validation issues, and canonical YAML
+- `Review`: inspect human-readable summary, validation issues, and YAML
 - `Save`: write the config and show next-step guidance
 
 ### Controls
@@ -185,7 +187,7 @@ Cancellation also works while waiting in plan selection or prompt dialogs.
 - `d`: duplicate source
 - `D`: delete source
 - `[` / `]`: reorder source
-- `p`: toggle canonical YAML preview in review/save
+- `p`: toggle YAML preview in review/save
 - `s`: save from review or save step
 - `esc`: back, or prompt to discard unsaved changes
 
@@ -267,38 +269,4 @@ Folder mappings and reusable destinations live in the separate `rekordbox.yaml` 
 - `version`, `validate`, and low-level `init` are not exposed on the public TUI home screen.
 - `sync` output style controls (`progress`, `preflight-summary`, `track-status`) are not currently configurable from TUI.
 - Workflow sidebar/top-nav switching is not active yet; use `esc` to return to the landing screen first.
-- The config editor rewrites canonical YAML; it does not preserve hand-written comments or original layout.
-
-## Song file confirmations
-
-Sync asks before removing a local song whose track left its SoundCloud source
-or Spotify playlist. The prompt shows each file path and the reason for
-removal. SoundCloud verifies the full listing against SoundCloud's own playlist
-track IDs or the source's track count, even when the plan shows only the first
-few tracks. If Sync cannot verify complete membership, it warns and offers no
-removals. For signed-in likes, tracks, and playlists, Sync checks the full list
-against SoundCloud using the same OAuth token as scdl. If scdl runs, its
-downloader must also report a successful SoundCloud sign-in. Unsupported
-sign-in settings, missing pages, or differing track IDs prevent removals.
-Spotify checks departures against complete playlist membership and
-keeps entries it cannot verify. Regular SoundCloud downloads use a per-source
-staging directory inside the source target folder. A retained staging directory blocks that source before
-preflight. Move or delete the retained files and remove the staging directory
-before retrying that source. If a filename already exists,
-Sync keeps it and adds the new download under a numbered filename. Append-only
-sources only add tracks.
-
-Apply Promotion asks before replacing files and lists the selected library
-paths. Promotion skips files inside append-only source folders, including
-when accessed through a symlink. Press `y` to approve the listed changes, or
-`Enter` to keep the files.
-Declined sync removals stay in state so the next run can ask again. The TUI
-shows kept files in the result. It exits with code 5 when a successful run kept
-files, or with the failure status if a sync or promotion failed.
-
-The same confirmation applies to `udl sync` and `udl promote-freedl --apply`
-at an interactive terminal. In a CLI run without a terminal on stdin, or with
-`--no-input` or `--json`, udl keeps the files, reports them in the summary, and returns
-exit code 5 if the rest of the run succeeded. With `--write-dir --overwrite`,
-promotion still asks before replacing existing outputs. A new output can be
-published without a prompt. There is no option to approve the prompt in advance.
+- Edit version 2 naming and bitrate values in YAML. The editor keeps these settings when you save other changes. YAML spacing and quoting can change.

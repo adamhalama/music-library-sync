@@ -124,3 +124,32 @@ func ResolveArchiveFile(defaultStateDir string, archiveFile string, sourceID str
 
 	return filepath.Clean(filepath.Join(expandedStateDir, expandedArchiveFile)), nil
 }
+
+// SelectPath returns one config, including the user path for first-run setup.
+func SelectPath(explicit, cwd string) (string, error) {
+	if path := strings.TrimSpace(explicit); path != "" {
+		return ExpandPath(path)
+	}
+	user, err := UserConfigPath()
+	if err != nil {
+		return "", err
+	}
+	if cwd == "" {
+		cwd, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	project := ProjectConfigPath(cwd)
+	if _, err := os.Stat(project); os.IsNotExist(err) {
+		return user, nil
+	} else if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(user); os.IsNotExist(err) {
+		return project, nil
+	} else if err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("found both %s and %s; select one with --config", user, project)
+}

@@ -29,6 +29,12 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 	if sources == nil || sources.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("expected an explicit YAML sources list")
 	}
+	var header struct {
+		Version int `yaml:"version"`
+	}
+	if err := doc.Decode(&header); err != nil {
+		return nil, err
+	}
 	updated := 0
 	for _, source := range sources.Content {
 		id := migrationYAMLValue(source, "id")
@@ -84,6 +90,12 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 				args.Content = kept
 			}
 		}
+		// v2 inherits defaults.deemix. Older files need an explicit request.
+		if header.Version < 2 {
+			if err := ensureLegacyDeemixBitrate(adapter); err != nil {
+				return nil, err
+			}
+		}
 		updated++
 	}
 	if updated != len(states) {
@@ -121,6 +133,27 @@ func migrationYAMLValue(mapping *yaml.Node, key string) *yaml.Node {
 		if mapping.Content[i].Value == key {
 			return mapping.Content[i+1]
 		}
+	}
+	return nil
+}
+
+func ensureLegacyDeemixBitrate(adapter *yaml.Node) error {
+	args := migrationYAMLValue(adapter, "extra_args")
+	if args == nil {
+		args = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		adapter.Content = append(adapter.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "extra_args"}, args)
+	}
+	if args.Kind != yaml.SequenceNode {
+		return fmt.Errorf("expected a list of adapter arguments")
+	}
+	for _, arg := range args.Content {
+		flag, _, _ := strings.Cut(arg.Value, "=")
+		if flag == "--bitrate" || strings.HasPrefix(flag, "-b") {
+			return nil
+		}
+	}
+	for _, value := range []string{"--bitrate", "320"} {
+		args.Content = append(args.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
 	}
 	return nil
 }

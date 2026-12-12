@@ -177,7 +177,7 @@ func TestSpotifyMigrationApplySeedsStateAndPreservesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if after.Sources[0].StateFile != "example.sync.spotify" || after.Sources[0].Adapter.Kind != "deemix" ||
-		len(after.Sources[0].Adapter.ExtraArgs) != 0 || after.Sources[1].ID != "unrelated" ||
+		!slices.Equal(after.Sources[0].Adapter.ExtraArgs, []string{"--bitrate", "320"}) || after.Sources[1].ID != "unrelated" ||
 		after.Sources[1].Adapter.Kind != "scdl" || !after.Sources[1].Sync.AppendOnly {
 		t.Fatalf("unexpected config change: %+v", after)
 	}
@@ -186,7 +186,7 @@ func TestSpotifyMigrationApplySeedsStateAndPreservesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	before.Sources[0].StateFile = "example.sync.spotify"
-	before.Sources[0].Adapter = config.AdapterSpec{Kind: "deemix", ExtraArgs: []string{}}
+	before.Sources[0].Adapter = config.AdapterSpec{Kind: "deemix", ExtraArgs: []string{"--bitrate", "320"}}
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("config changed outside migration fields: %+v", after)
 	}
@@ -348,5 +348,27 @@ func TestRewriteSpotifyMigrationRetainsOtherArgsAndOrder(t *testing.T) {
 	}
 	if got := cfg.Sources[0].Adapter.ExtraArgs; !slices.Equal(got, []string{"--bitrate", "320"}) {
 		t.Fatalf("unexpected retained arguments %v", got)
+	}
+}
+
+func TestSpotifyMigrationInheritsV2Bitrate(t *testing.T) {
+	f := newSpotifyMigrationFixture(t)
+	for _, requested := range []int{128, 320} {
+		raw := strings.Replace(f.original, "version: 1\ndefaults:", fmt.Sprintf("version: 2\ndefaults:\n  deemix: {bitrate_kbps: %d}", requested), 1)
+		data, err := rewriteSpotifyMigrationConfig([]byte(raw), map[string]string{"example": "example.sync.spotify"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.ParseSingleFile(f.configPath, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Validate(cfg); err != nil {
+			t.Fatal(err)
+		}
+		adapter := cfg.Sources[0].Adapter
+		if adapter.Kind != "deemix" || adapter.Bitrate(cfg.Defaults) != requested || adapter.BitrateKbps != nil || len(adapter.ExtraArgs) != 0 {
+			t.Fatal(string(data))
+		}
 	}
 }

@@ -232,12 +232,16 @@ All regular, non-symlink files named `ANLZ*` under `share/PIONEER/USBANLZ` and `
 
 ## Config
 
-Precedence (highest to lowest):
-1. flags
-2. environment variables
-3. project config (`./udl.yaml`)
-4. user config (`$XDG_CONFIG_HOME/udl/config.yaml` or `~/.config/udl/config.yaml`)
-5. defaults
+Choose one download config with `--config` (`-c`) or `UDL_CONFIG`. Without
+either, udl looks for `./udl.yaml` and the user file
+(`$XDG_CONFIG_HOME/udl/config.yaml` or `~/.config/udl/config.yaml`). If both
+exist, udl stops and asks you to select one. Pin an absolute path for services,
+for example `udl -c /etc/udl/config.yaml sync --no-input`. Flags take precedence
+over environment overrides, then the selected file and built-in defaults.
+
+Version 1 remains readable. Both versions reject unknown keys, duplicate keys
+and extra YAML documents. Older version-1 validators reject version 2.
+See [config migration](#move-the-download-config-to-version-2) before upgrading.
 
 Supported config env overrides:
 - `UDL_CONFIG`
@@ -268,8 +272,13 @@ Rekordbox mappings live in `rekordbox.yaml` (user), `./udl.rekordbox.yaml` (proj
 Example:
 
 ```yaml
-version: 1
+version: 2
 defaults:
+  deemix:
+    bitrate_kbps: 320
+  scdl:
+    name_format: "{title} [{id}]"
+    playlist_name_format: "{title} [{id}]"
   state_dir: "~/.local/state/udl"
   archive_file: "archive.txt"
   threads: 1
@@ -335,6 +344,12 @@ sources:
   #     kind: "spotdl"
   #     extra_args: ["--headless", "--print-errors"]
 ```
+
+### Download settings in version 2
+
+- Deemix requests 320 kbps by default. Set `defaults.deemix.bitrate_kbps` or a single source's `adapter.bitrate_kbps` to `128` or `320`. Remove bitrate flags from `extra_args`.
+- For ordinary scdl downloads, each of `adapter.name_format` and `adapter.playlist_name_format` overrides its matching `defaults.scdl` key. Omit a key at both levels to inherit the current scdl setting. Append-only sources always use their own fixed title and ID. They reject source naming overrides.
+- Quote scdl patterns. Include `{title}` or `{id}`. Other supported fields are `{user[username]}`, `{playlist[title]}`, `{playlist[id]}` and `{playlist[tracknumber]}`. For example, `"{playlist[title]}_{title}"` prefixes a title with the playlist name. Use letters, digits, spaces, dots, underscores, parentheses, brackets and hyphens as separators. Paths, raw yt-dlp substitutions and competing scdl naming flags are rejected.
 
 Notes:
 - Spotify sources must explicitly set `adapter.kind` (`deemix` or `spotdl`); there is no silent default for Spotify.
@@ -462,10 +477,33 @@ make smoke-all SMOKE_MAIN_ARGS="--scdl-url https://soundcloud.com/<user>/<track>
 
 ## Migration Notes
 
+### Move the download config to version 2
+
+Preview a copy first. Use `--title-id` to set both scdl patterns to
+`{title} [{id}]` for future ordinary downloads. Omit it to keep inheriting
+scdl names. Existing music files keep their names.
+
+```shell
+udl -c /path/to/copy.yaml config migrate --title-id
+udl -c /path/to/copy.yaml config migrate --title-id --apply
+udl -c /path/to/copy.yaml validate
+```
+
+The preview lists each source and runs no downloaders. It moves repeated
+320 kbps flags into one default, keeps 128 kbps overrides and leaves spotDL
+sources on spotDL. A deemix source without a bitrate now requests 320.
+Nested yt-dlp options such as `--no-overwrites` stay in place.
+
+After checking the copy, repeat with the selected config. `--apply` shows
+the preview again and asks before writing. It creates a private
+`<config>.v1.bak-*` backup beside the file and atomically replaces only the
+YAML. Restore that backup to roll back. Always use a build that enforces
+`sync.append_only` with protected sources.
+
 ### Move Spotify sources from spotDL to deemix
 
 Install `ffprobe` (included with FFmpeg) and specify the config file that owns
-the source. Without `--config`, the command uses the user config. Repeat
+the source. Without `--config`, the same single-file selection rules apply. Repeat
 `--source` to migrate several Spotify playlists in one operation.
 
 ```shell
@@ -484,6 +522,8 @@ It seeds a new deemix state with paths to the matched local files, switches
 the selected sources to deemix, and removes `--headless` and `--print-errors`
 from their adapter arguments. It then prints the deemix gap-scan plan using
 the saved state. The migration itself runs no downloads.
+Converted sources inherit the version 2 deemix bitrate. In version 1 the
+migration supplies `--bitrate 320` if no bitrate was specified.
 A migrated source is ineligible for a second migration.
 
 ### Move from the legacy script

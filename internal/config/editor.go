@@ -44,11 +44,16 @@ func ParseSingleFile(path string, payload []byte) (Config, error) {
 
 func MarshalCanonical(cfg Config) ([]byte, error) {
 	normalized := cfg
+	normalized.Sources = append([]Source{}, cfg.Sources...)
 	normalize(&normalized)
+	return encodeYAML(normalized)
+}
+
+func encodeYAML(value any) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := yaml.NewEncoder(&buf)
 	encoder.SetIndent(2)
-	if err := encoder.Encode(normalized); err != nil {
+	if err := encoder.Encode(value); err != nil {
 		_ = encoder.Close()
 		return nil, fmt.Errorf("encode config yaml: %w", err)
 	}
@@ -59,6 +64,15 @@ func MarshalCanonical(cfg Config) ([]byte, error) {
 }
 
 func SaveSingleFile(path string, cfg Config) (string, error) {
+	return saveConfig(path, cfg, EditorYAML)
+}
+
+// ResetSingleFile is only for a confirmed reset of an unparseable document.
+func ResetSingleFile(path string, cfg Config) (string, error) {
+	return saveConfig(path, cfg, func(_ string, cfg Config) ([]byte, error) { return MarshalCanonical(cfg) })
+}
+
+func saveConfig(path string, cfg Config, render func(string, Config) ([]byte, error)) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return "", fmt.Errorf("config file path must be set")
@@ -70,7 +84,7 @@ func SaveSingleFile(path string, cfg Config) (string, error) {
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("inspect config file path %s: %w", trimmed, err)
 	}
-	payload, err := MarshalCanonical(cfg)
+	payload, err := render(trimmed, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -102,7 +116,7 @@ func SaveSingleFile(path string, cfg Config) (string, error) {
 		_ = removeTempFile(tempPath)
 	}()
 
-	if err := writeTempFile(tempPath, payload, 0o644); err != nil {
+	if err := writeTempFile(tempPath, payload, 0o600); err != nil {
 		return "", fmt.Errorf("write temp config file: %w", err)
 	}
 	if err := replaceTempFile(tempPath, trimmed); err != nil {

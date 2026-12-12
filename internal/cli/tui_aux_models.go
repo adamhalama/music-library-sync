@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/jaa/update-downloads/internal/auth"
 	workflows "github.com/jaa/update-downloads/internal/app"
+	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/doctor"
 )
@@ -511,15 +511,11 @@ func tuiValidateConfigContextLabel(app *AppContext) string {
 		}
 		return explicit
 	}
-	wd, err := os.Getwd()
+	path, err := config.SelectPath("", "")
 	if err != nil {
-		return "user config + project udl.yaml"
+		return err.Error()
 	}
-	userPath, userErr := config.UserConfigPath()
-	if userErr != nil {
-		return config.ProjectConfigPath(wd)
-	}
-	return fmt.Sprintf("%s + %s", userPath, config.ProjectConfigPath(wd))
+	return path
 }
 
 func tuiSplitDetailLines(text string) []string {

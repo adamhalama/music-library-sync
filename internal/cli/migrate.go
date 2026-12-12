@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"os/signal"
-	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
@@ -29,15 +28,7 @@ func newMigrateCommand(app *AppContext) *cobra.Command {
 			if app.Opts.JSON {
 				return withExitCode(exitcode.InvalidUsage, fmt.Errorf("this command does not support --json"))
 			}
-			path := strings.TrimSpace(app.Opts.ConfigPath)
-			if path == "" {
-				var err error
-				path, err = config.UserConfigPath()
-				if err != nil {
-					return withExitCode(exitcode.InvalidConfig, err)
-				}
-			}
-			path, err := config.ExpandPath(path)
+			path, err := config.SelectPath(app.Opts.ConfigPath, "")
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}

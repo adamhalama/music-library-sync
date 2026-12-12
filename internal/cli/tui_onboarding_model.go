@@ -413,7 +413,7 @@ func (m *tuiOnboardingModel) toggleSourceType() {
 
 func (m tuiOnboardingModel) buildConfig() config.Config {
 	cfg := config.Config{
-		Version: 1,
+		Version: 2,
 		Defaults: config.Defaults{
 			StateDir:              strings.TrimSpace(m.stateDir),
 			ArchiveFile:           m.startup.Defaults.ArchiveFile,

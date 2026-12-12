@@ -3,10 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestLoadPrecedence(t *testing.T) {
+func TestLoadRejectsImplicitMergeAndHonorsExplicitPath(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
 
@@ -58,8 +59,17 @@ sources:
 		t.Fatalf("write project config: %v", err)
 	}
 
+	_, err = Load(LoadOptions{WorkingDir: projectDir})
+	if err == nil || !strings.Contains(err.Error(), userConfigPath) || !strings.Contains(err.Error(), projectConfigPath) {
+		t.Fatalf("expected ambiguous paths, got %v", err)
+	}
+	pinned, err := Load(LoadOptions{ExplicitPath: userConfigPath, WorkingDir: projectDir, Env: map[string]string{}})
+	if err != nil || pinned.Defaults.Threads != 2 || pinned.Sources[0].ID != "user-source" {
+		t.Fatalf("user config not pinned: %+v %v", pinned, err)
+	}
 	cfg, err := Load(LoadOptions{
-		WorkingDir: projectDir,
+		ExplicitPath: projectConfigPath,
+		WorkingDir:   projectDir,
 		Env: map[string]string{
 			"UDL_THREADS": "7",
 		},
