@@ -81,7 +81,36 @@ func (s *Syncer) discardDownloadStage(sourceID, dir string, rootControlFiles ...
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.stageWarning(sourceID, fmt.Errorf("inspect staging directory %s before removal: %w", dir, err))
 	}
+	if slices.Contains(rootControlFiles, scdlStageCleanup) {
+		for _, marker := range []string{scdlStageCleanup, soundCloudSelectionMismatch} {
+			if _, err := os.Lstat(filepath.Join(dir, marker)); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return err
+				}
+				return discardSCDLStageWithMarker(dir, marker)
+			}
+		}
+	}
 	return os.RemoveAll(dir)
+}
+
+func discardSCDLStageWithMarker(dir, marker string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() != marker {
+			if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	// A crash can now leave only the marker or an empty stage.
+	if err := os.Remove(filepath.Join(dir, marker)); err != nil {
+		return err
+	}
+	return os.Remove(dir)
 }
 
 func (s *Syncer) stageWarning(sourceID string, err error) {

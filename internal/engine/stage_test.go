@@ -943,3 +943,56 @@ func TestRecoverOrdinarySCDLPartialPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverPartiallyCleanedSCDLStage(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy marker: %t", legacy), func(t *testing.T) {
+			target, stateDir := syncerTestDirs(t, t.TempDir(), "cleanup")
+			source := config.Source{ID: "sample", TargetDir: target, StateFile: "sample.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}
+			defaults := config.Defaults{StateDir: stateDir}
+			stage, err := openSCDLDownloadStage(source, defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged := filepath.Join(stage.dir, "track.mp3")
+			stageTestWrite(t, staged, "new track")
+			stageTestWrite(t, filepath.Join(stage.dir, SCDLCompletedFile), fmt.Sprintf("%q\t%q\n", "20", staged))
+			syncer := NewSyncer(nil, noOpRunner{}, nil)
+			if err := stage.finish(syncer, source.ID, &sourceRunOutcome{}); err != nil {
+				t.Fatal(err)
+			}
+			stageTestAbsent(t, staged)
+			journal := filepath.Join(stage.dir, scdlPublicationsDir)
+			if legacy {
+				if err := os.Rename(filepath.Join(stage.dir, scdlStageCleanup), filepath.Join(journal, scdlPublicationComplete)); err != nil {
+					t.Fatal(err)
+				}
+				if resumed, err := syncer.resumeSCDLPublications(stage.downloadStage, source, defaults); err != nil || !resumed {
+					t.Fatalf("legacy completion was not recognized: %v, %v", resumed, err)
+				}
+			}
+			// Leave the journal directory and completion report but remove a
+			// journal entry and the baseline, as an interrupted cleanup can.
+			for _, path := range []string{filepath.Join(journal, "20"), filepath.Join(stage.dir, scdlArchiveBaselineFile)} {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other := filepath.Join(stage.target, ".udl-stage-sample-other-123", "other.mp3")
+			stageTestWrite(t, other, "another source")
+			for range 2 {
+				if err := syncer.recoverDownloadStages(defaults, source, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stageTestAbsent(t, stage.dir)
+			published := filepath.Join(stage.target, "track.mp3")
+			stageTestAbsent(t, filepath.Join(stage.target, "track (1).mp3"))
+			if stageTestRead(t, other) != "another source" || stageTestRead(t, published) != "new track" ||
+				stageTestRead(t, stage.statePath) != "soundcloud 20 "+published+"\n" ||
+				stageTestRead(t, stage.archivePath) != "soundcloud 20\n" {
+				t.Fatal("cleanup changed committed records or another source")
+			}
+		})
+	}
+}

@@ -26,9 +26,10 @@ const (
 	scdlRetainedStage       = ".udl-scdl-retained"
 	scdlPublicationsDir     = ".udl-scdl-publications"
 	scdlPublicationComplete = "complete"
+	scdlStageCleanup        = ".udl-scdl-cleanup"
 )
 
-var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage, soundCloudSelectionMismatch}
+var scdlStageControls = []string{SCDLCompletedFile, scdlArchiveBaselineFile, scdlPrivateState, scdlPrivateArchive, scdlPrivateState + ".lock", scdlPublicationsDir, scdlRetainedStage, soundCloudSelectionMismatch, scdlStageCleanup}
 
 var (
 	errSCDLStageStateLocationChanged = errors.New("scdl state or archive location changed since the interrupted run")
@@ -405,7 +406,9 @@ func (stage *scdlDownloadStage) publishCompleted(s *Syncer, sourceID string, com
 		return publicationErr
 	}
 	if len(orderedPaths) > 0 {
-		marker := filepath.Join(stage.dir, scdlPublicationsDir, scdlPublicationComplete)
+		// Once both live files commit, switch atomically from replay to cleanup.
+		// Keep this root marker until every other stage entry is gone.
+		marker := filepath.Join(stage.dir, scdlStageCleanup)
 		if err := os.WriteFile(marker, nil, 0o600); err != nil {
 			return err
 		}
