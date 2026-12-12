@@ -35,6 +35,10 @@ func (p *SCDLPlanProvider) Build(
 	source config.Source,
 	opts SyncOptions,
 ) (SourcePlan, error) {
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return nil, err
+	}
 	checkDepartures := canCheckSoundCloudDepartures(source, opts)
 	limit := opts.PlanLimit
 	if checkDepartures {
@@ -42,7 +46,6 @@ func (p *SCDLPlanProvider) Build(
 		limit = 0
 	}
 	var fullTracks []soundCloudRemoteTrack
-	var err error
 	if opts.PlanLimit > 0 {
 		fullTracks, err = enumerateSoundCloudTracksWithLimitFn(ctx, source, limit)
 	} else {

@@ -94,6 +94,10 @@ func (s *Syncer) prepareSoundCloudExecutionPlan(
 	opts SyncOptions,
 ) (soundCloudExecutionPlan, error) {
 	plan := soundCloudExecutionPlan{Source: source, DownloadOrder: DownloadOrderForSource(source)}
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return plan, err
+	}
 
 	stateFilePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 	if err != nil {

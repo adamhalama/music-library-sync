@@ -123,8 +123,35 @@ func enumerateSoundCloudTracks(ctx context.Context, source config.Source) ([]sou
 }
 
 func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Source, limit int) ([]soundCloudRemoteTrack, error) {
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return nil, err
+	}
 	listURL := effectiveSoundCloudListURL(source)
 	requireComplete := requireCompleteSoundCloudList(ctx)
+	if signIn := soundCloudSignInFromContext(ctx); signIn.token != "" {
+		args := []string{"--flat-playlist"}
+		if limit > 0 {
+			args = append(args, "--playlist-end", strconv.Itoa(limit))
+		}
+		rows, warnings, err := signIn.lookup(ctx, listURL, "%(.{id,title,webpage_url,ie_key,extractor_key})j", args...)
+		if err != nil {
+			return nil, err
+		}
+		tracks, complete := parseSoundCloudVerificationRows(rows)
+		if !complete {
+			return nil, errors.New("signed-in SoundCloud lookup returned unrecognized track rows")
+		}
+		for _, track := range tracks {
+			if strings.Contains(track.Title, signIn.token) || strings.Contains(track.URL, signIn.token) {
+				return nil, errors.New("signed-in SoundCloud lookup returned unsafe track metadata")
+			}
+		}
+		if requireComplete && warnings {
+			return tracks, fmt.Errorf("%w (signed-in yt-dlp returned warnings)", errIncompleteSoundCloudList)
+		}
+		return tracks, nil
+	}
 	template := "%(id)s\t%(title)s\t%(webpage_url)s"
 	if requireComplete {
 		// JSON keeps tabs and newlines in titles from shifting the verification
@@ -169,6 +196,24 @@ func StreamSoundCloudTracks(ctx context.Context, source config.Source, limit int
 }
 
 func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source config.Source, limit int, onTrack func(SoundCloudRemoteTrack) error) ([]soundCloudRemoteTrack, error) {
+	ctx, err := prepareSoundCloudSignIn(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if soundCloudSignInFromContext(ctx).token != "" {
+		tracks, err := enumerateSoundCloudTracksWithLimit(ctx, source, limit)
+		if err != nil {
+			return nil, err
+		}
+		if onTrack != nil {
+			for _, track := range tracks {
+				if err := onTrack(track); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return tracks, nil
+	}
 	listURL := effectiveSoundCloudListURL(source)
 	args := []string{
 		"--ignore-config",
@@ -238,10 +283,11 @@ func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, b
 	complete := true
 	for scanner.Scan() {
 		var row struct {
-			ID    string `json:"id"`
-			Title string `json:"title"`
-			URL   string `json:"webpage_url"`
-			IEKey string `json:"ie_key"`
+			ID           string `json:"id"`
+			Title        string `json:"title"`
+			URL          string `json:"webpage_url"`
+			IEKey        string `json:"ie_key"`
+			ExtractorKey string `json:"extractor_key"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil || row.ID == "" || row.ID == "NA" {
 			complete = false
@@ -250,7 +296,7 @@ func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, b
 		tracks = append(tracks, soundCloudRemoteTrack{ID: row.ID, Title: row.Title, URL: row.URL})
 		_, duplicate := seen[row.ID]
 		id, err := strconv.ParseUint(row.ID, 10, 64)
-		if duplicate || err != nil || id == 0 || row.IEKey != "Soundcloud" {
+		if duplicate || err != nil || id == 0 || row.IEKey != "Soundcloud" && row.ExtractorKey != "Soundcloud" {
 			complete = false
 		}
 		seen[row.ID] = struct{}{}
