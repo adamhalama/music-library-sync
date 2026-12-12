@@ -1,0 +1,248 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	id3 "github.com/bogem/id3v2/v2"
+)
+
+const spotifyMigrationDurationTolerance = 3 * time.Second
+
+type spotifyMigrationTags struct {
+	Title    string
+	Artist   string
+	ISRC     string
+	Duration time.Duration
+}
+
+type spotifyMigrationLocal struct {
+	Path string
+	ID   string
+	spotifyMigrationTags
+}
+
+type spotifyMigrationTrack struct {
+	spotifyRemoteTrack
+	ISRC string
+	Path string
+}
+
+type spotifyMigrationMatch struct {
+	Local  int
+	Method string
+}
+
+type spotifyMigrationTagReader func(context.Context, string) (spotifyMigrationLocal, error)
+
+func scanSpotifyMigrationMedia(ctx context.Context, root string, read spotifyMigrationTagReader) ([]spotifyMigrationLocal, error) {
+	var files []spotifyMigrationLocal
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() || !isMediaExt(strings.ToLower(filepath.Ext(path))) {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("audio path is not a regular file: %s", path)
+		}
+		local, err := read(ctx, path)
+		if err != nil {
+			return fmt.Errorf("read audio tags for %s: %w", path, err)
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		local.Path = filepath.ToSlash(rel)
+		files = append(files, local)
+		return nil
+	})
+	return files, err
+}
+
+func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigrationLocal, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+		"-show_entries", "format=duration:format_tags:stream_tags", "-of", "json", path)
+	payload, err := cmd.Output()
+	if err != nil {
+		return spotifyMigrationLocal{}, fmt.Errorf("ffprobe: %w", err)
+	}
+	var probe struct {
+		Format struct {
+			Duration string            `json:"duration"`
+			Tags     map[string]string `json:"tags"`
+		} `json:"format"`
+		Streams []struct {
+			Tags map[string]string `json:"tags"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return spotifyMigrationLocal{}, err
+	}
+	tags := map[string]string{}
+	for _, stream := range probe.Streams {
+		for key, value := range stream.Tags {
+			tags[strings.ToLower(key)] = value
+		}
+	}
+	for key, value := range probe.Format.Tags {
+		tags[strings.ToLower(key)] = value
+	}
+	seconds, _ := strconv.ParseFloat(probe.Format.Duration, 64)
+	local := spotifyMigrationLocal{spotifyMigrationTags: spotifyMigrationTags{
+		Title: tags["title"], Artist: tags["artist"], Duration: time.Duration(seconds * float64(time.Second)),
+	}}
+	for _, key := range []string{"isrc", "tsrc", "----:spotdl:isrc"} {
+		if local.ISRC = normalizeMigrationISRC(tags[key]); local.ISRC != "" {
+			break
+		}
+	}
+	if strings.EqualFold(filepath.Ext(path), ".mp3") {
+		// ffprobe does not expose the ID3 WOAS frame used by spotDL.
+		tag, err := id3.Open(path, id3.Options{Parse: true, ParseFrames: []string{"WOAS"}})
+		if err != nil {
+			// ffprobe may read files with old ID3 tags that the ID3 reader
+			// cannot handle. Other tag evidence remains available.
+			if tag != nil {
+				_ = tag.Close()
+			}
+		} else {
+			defer tag.Close()
+			if frame, ok := tag.GetLastFrame("WOAS").(id3.UnknownFrame); ok {
+				local.ID = spotifyMigrationTagID(string(bytes.Trim(frame.Body, "\x00")))
+			}
+		}
+	}
+	if local.ID == "" {
+		for _, key := range []string{"woas", "----:spotdl:woas", "spotify", "spotify_url", "spotify_id", "purl", "url", "website", "comment"} {
+			if key == "spotify_id" && len(tags[key]) == 22 && spotifyIDPattern.MatchString(tags[key]) {
+				local.ID = tags[key]
+				break
+			}
+			if local.ID = spotifyMigrationTagID(tags[key]); local.ID != "" {
+				break
+			}
+		}
+	}
+	return local, nil
+}
+
+var (
+	migrationTrackRef    = regexp.MustCompile(`(?:https?://open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?track/|spotify:track:)([a-zA-Z0-9]{22})(?:[^a-zA-Z0-9]|$)`)
+	migrationISRC        = regexp.MustCompile(`^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$`)
+	migrationFeatBracket = regexp.MustCompile(`(?i)\s*\(\s*(?:feat\.?|ft\.?)\s+[^)]*\)|\s*\[\s*(?:feat\.?|ft\.?)\s+[^\]]*\]`)
+	migrationFeatSuffix  = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?)\s+`)
+)
+
+func spotifyMigrationTagID(raw string) string {
+	match := migrationTrackRef.FindStringSubmatch(raw)
+	if match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+func normalizeMigrationISRC(raw string) string {
+	key := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(raw), "-", ""))
+	if migrationISRC.MatchString(key) {
+		return key
+	}
+	return ""
+}
+
+func migrationTitleKey(raw string) string {
+	// Keep remix, edit, and version names. Punctuation differences such as
+	// "Title - DJ Remix" and "Title (DJ Remix)" normalize to the same key.
+	title := migrationFeatBracket.ReplaceAllString(raw, "")
+	if feat := migrationFeatSuffix.FindStringIndex(title); feat != nil {
+		version := strings.Index(title[feat[1]:], " - ")
+		if version >= 0 {
+			title = title[:feat[0]] + title[feat[1]+version:]
+		} else {
+			title = title[:feat[0]]
+		}
+	}
+	return normalizeTrackKey(title)
+}
+
+func migrationArtistKey(raw string) string {
+	primary, _, _ := strings.Cut(strings.ReplaceAll(strings.ReplaceAll(raw, "/", ","), ";", ","), ",")
+	primary = migrationFeatBracket.ReplaceAllString(primary, "")
+	if feat := migrationFeatSuffix.FindStringIndex(primary); feat != nil {
+		primary = primary[:feat[0]]
+	}
+	return normalizeTrackKey(primary)
+}
+
+func matchSpotifyMigration(tracks []spotifyMigrationTrack, files []spotifyMigrationLocal) map[string]spotifyMigrationMatch {
+	matches := map[string]spotifyMigrationMatch{}
+	used := map[int]bool{}
+	matchPass := func(method string, same func(spotifyMigrationTrack, spotifyMigrationLocal) bool) {
+		type candidate struct {
+			id    string
+			local int
+		}
+		var unique []candidate
+		claims := map[int]int{}
+		for _, track := range tracks {
+			if _, matched := matches[track.ID]; matched {
+				continue
+			}
+			n, index := 0, 0
+			for i, file := range files {
+				if !used[i] && same(track, file) {
+					claims[i]++
+					n, index = n+1, i
+				}
+			}
+			if n == 1 {
+				unique = append(unique, candidate{track.ID, index})
+			}
+		}
+		for _, c := range unique {
+			if claims[c.local] == 1 {
+				matches[c.id] = spotifyMigrationMatch{Local: c.local, Method: method}
+				used[c.local] = true
+			}
+		}
+	}
+
+	matchPass("ID", migrationIDsMatch)
+	matchPass("ISRC", migrationISRCsMatch)
+	matchPass("tags", migrationTagsMatch)
+	return matches
+}
+
+func migrationIDsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
+	return track.ID == file.ID || (file.ID == "" && track.Path == file.Path)
+}
+
+func migrationISRCsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
+	return track.ISRC != "" && track.ISRC == file.ISRC
+}
+
+func migrationTagsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
+	if track.ISRC != "" && file.ISRC != "" && track.ISRC != file.ISRC {
+		return false
+	}
+	title, artist := migrationTitleKey(track.Title), migrationArtistKey(track.Artist)
+	return title != "" && artist != "" && title == migrationTitleKey(file.Title) &&
+		artist == migrationArtistKey(file.Artist) && track.Duration > 0 && file.Duration > 0 &&
+		(track.Duration-file.Duration).Abs() <= spotifyMigrationDurationTolerance
+}

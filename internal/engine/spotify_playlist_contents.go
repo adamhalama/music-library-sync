@@ -142,6 +142,7 @@ func mergeSpotifyPlaylistContents(items []spotifyPlaylistItem, embedTracks []spo
 		if listed, ok := named[id]; ok {
 			track.Title = listed.Title
 			track.Artist = listed.Artist
+			track.Duration = listed.Duration
 		}
 		tracks = append(tracks, track)
 	}

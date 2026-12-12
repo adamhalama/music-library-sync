@@ -3,6 +3,7 @@ module github.com/jaa/update-downloads
 go 1.22
 
 require (
+	github.com/bogem/id3v2/v2 v2.1.4
 	github.com/charmbracelet/bubbles v0.20.0
 	github.com/charmbracelet/bubbletea v1.1.1
 	github.com/charmbracelet/lipgloss v0.13.0

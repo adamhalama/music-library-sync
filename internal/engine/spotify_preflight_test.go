@@ -239,8 +239,8 @@ func TestBuildSpotifyPreflightDoesNotReuseStatePathForSameTitle(t *testing.T) {
 	}
 
 	remote := []spotifyRemoteTrack{
-		{ID: "known1234567890123456", Title: "Shared Title", Artist: "Artist"},
 		{ID: "newer1234567890123456", Title: "Shared Title", Artist: "Artist"},
+		{ID: "known1234567890123456", Title: "Shared Title", Artist: "Artist"},
 	}
 	state := spotifySyncState{
 		KnownIDs: map[string]struct{}{"known1234567890123456": {}},

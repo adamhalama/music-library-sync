@@ -27,6 +27,7 @@ type spotifyRemoteTrack struct {
 	Title    string
 	Artist   string
 	Album    string
+	Duration time.Duration
 	URL      string
 	AddedAt  time.Time
 	Position int
@@ -205,6 +206,7 @@ type spotifyEmbedPageData struct {
 							URI      string `json:"uri"`
 							Title    string `json:"title"`
 							Subtitle string `json:"subtitle"`
+							Duration int64  `json:"duration"`
 						} `json:"trackList"`
 					} `json:"entity"`
 				} `json:"data"`
@@ -320,6 +322,7 @@ func parseSpotifyEmbedPlaylistPage(document string) (spotifyEmbedPlaylist, error
 			URL:      spotifyTrackURL(id),
 			Title:    title,
 			Artist:   strings.TrimSpace(item.Subtitle),
+			Duration: time.Duration(item.Duration) * time.Millisecond,
 			Position: i + 1,
 		})
 	}
@@ -508,13 +511,19 @@ func buildSpotifyPreflight(
 	knownCount := 0
 	localIDs := map[string]struct{}{}
 
+	// Reserve explicit state paths before any track can claim them by title.
+	for _, track := range remoteTracks {
+		if spotifyStateTrackPresent(targetDir, state.Entries[track.ID], consumedStatePaths) {
+			localIDs[track.ID] = struct{}{}
+		}
+	}
 	for _, track := range remoteTracks {
 		_, known := state.KnownIDs[track.ID]
 		entry := state.Entries[track.ID]
 		if known {
 			knownCount++
 		}
-		hasLocal := spotifyStateTrackPresent(targetDir, entry, consumedStatePaths)
+		_, hasLocal := localIDs[track.ID]
 		localPath := ""
 		if !hasLocal {
 			for _, candidate := range spotifyTrackLocalTitleCandidates(track, entry) {
