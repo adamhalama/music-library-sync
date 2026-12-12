@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
 )
@@ -62,9 +64,23 @@ func (s *Syncer) resumeSCDLPublications(dir downloadStage, source config.Source,
 	return true, stage.finish(s, source.ID, &sourceRunOutcome{})
 }
 
+type scdlPublication struct {
+	Staged   string
+	Suffix   int
+	Size     int64
+	Modified time.Time
+}
+
 func (stage *scdlDownloadStage) publishTrack(id, rel string) (string, error) {
 	journal := filepath.Join(stage.dir, scdlPublicationsDir, id)
-	var suffix int
+	stagedPath, err := stage.regularPath(rel)
+	if err != nil {
+		return "", err
+	}
+	staged, err := os.Stat(stagedPath)
+	if err != nil {
+		return "", err
+	}
 	info, err := os.Lstat(journal)
 	switch {
 	case err == nil:
@@ -75,16 +91,19 @@ func (stage *scdlDownloadStage) publishTrack(id, rel string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if err := json.Unmarshal(payload, &suffix); err != nil || suffix < 0 {
+		var publication scdlPublication
+		if err := json.Unmarshal(payload, &publication); err != nil || publication.Staged != rel || publication.Suffix < 0 {
 			return "", errors.New("invalid SoundCloud publication record")
 		}
-		path, err := stage.linkStaged(rel, numberedSCDLPath(rel, suffix), nil)
+		if publication.Size != staged.Size() || !publication.Modified.Equal(staged.ModTime()) {
+			return "", fmt.Errorf("SoundCloud staged file changed after publication started: %s", stagedPath)
+		}
+		path, err := stage.linkStaged(rel, numberedSCDLPath(rel, publication.Suffix), nil)
 		if !errors.Is(err, os.ErrExist) {
 			return path, err
 		}
-		staged, stagedErr := os.Lstat(filepath.Join(stage.dir, rel))
 		published, publishedErr := os.Lstat(path)
-		if stagedErr == nil && publishedErr == nil && os.SameFile(staged, published) {
+		if publishedErr == nil && os.SameFile(staged, published) {
 			return path, nil
 		}
 		return "", fmt.Errorf("SoundCloud publication destination changed: %s", path)
@@ -95,7 +114,7 @@ func (stage *scdlDownloadStage) publishTrack(id, rel string) (string, error) {
 	if old := stage.beforeState.ByID[id]; stateEntryHasLocalFile(old.FilePath, stage.target) {
 		return "", nil
 	}
-	for suffix = 0; ; suffix++ {
+	for suffix := 0; ; suffix++ {
 		candidate := numberedSCDLPath(rel, suffix)
 		path, err := stage.linkStaged(rel, candidate, func() error {
 			if _, err := os.Lstat(filepath.Join(stage.target, candidate)); !errors.Is(err, os.ErrNotExist) {
@@ -104,7 +123,7 @@ func (stage *scdlDownloadStage) publishTrack(id, rel string) (string, error) {
 				}
 				return os.ErrExist
 			}
-			return recordSCDLPublication(journal, suffix)
+			return recordSCDLPublication(journal, scdlPublication{rel, suffix, staged.Size(), staged.ModTime()})
 		})
 		if !errors.Is(err, os.ErrExist) {
 			return path, err
@@ -126,14 +145,63 @@ func numberedSCDLPath(rel string, suffix int) string {
 	return fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(rel, ext), suffix, ext)
 }
 
-func recordSCDLPublication(path string, suffix int) error {
+func recordSCDLPublication(path string, publication scdlPublication) error {
 	file, err := os.CreateTemp(filepath.Dir(path), "pending-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	encodeErr := json.NewEncoder(file).Encode(suffix)
+	encodeErr := json.NewEncoder(file).Encode(publication)
 	if err := errors.Join(encodeErr, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+// Each state or archive update commits in one rename, so recovery sees a
+// complete record or the original file, including after a short write.
+func writeSCDLRecords(path string, records []string, replacedRows map[string]string) error {
+	if len(records) == 0 && len(replacedRows) == 0 {
+		return nil
+	}
+	mode := os.FileMode(0o644)
+	var payload []byte
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode().IsRegular():
+		mode = info.Mode().Perm()
+		payload, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+	case err == nil:
+		return fmt.Errorf("SoundCloud state or archive path is not a regular file: %s", path)
+	case !errors.Is(err, os.ErrNotExist) || len(replacedRows) != 0:
+		return err
+	}
+	if len(replacedRows) > 0 {
+		updated := replaceSoundCloudLines(payload, replacedRows)
+		if bytes.Equal(updated, payload) {
+			return errors.New("SoundCloud state changed before its staged record could be committed")
+		}
+		payload = updated
+	}
+	if len(records) > 0 {
+		if len(payload) > 0 && payload[len(payload)-1] != '\n' {
+			payload = append(payload, '\n')
+		}
+		payload = append(payload, strings.Join(records, "\n")+"\n"...)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".udl-scdl-record-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(payload)
+	if err := errors.Join(writeErr, file.Chmod(mode), file.Sync(), file.Close()); err != nil {
 		return err
 	}
 	return os.Rename(file.Name(), path)

@@ -213,6 +213,25 @@ func editSoundCloudStateRows(path string, changes map[string]string) error {
 	if err != nil {
 		return err
 	}
+	result := replaceSoundCloudLines(payload, changes)
+	temp, err := os.CreateTemp(filepath.Dir(path), ".udl-sync-commit-*.scdl")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	info, err := os.Stat(path)
+	if err != nil {
+		_ = temp.Close()
+		return err
+	}
+	_, writeErr := temp.Write(result)
+	if err := errors.Join(writeErr, temp.Chmod(info.Mode().Perm()), temp.Sync(), temp.Close()); err != nil {
+		return err
+	}
+	return fileops.ReplaceFileSafely(temp.Name(), path)
+}
+
+func replaceSoundCloudLines(payload []byte, changes map[string]string) []byte {
 	var result bytes.Buffer
 	for _, row := range bytes.SplitAfter(payload, []byte("\n")) {
 		line := bytes.TrimSuffix(bytes.TrimSuffix(row, []byte("\n")), []byte("\r"))
@@ -225,19 +244,5 @@ func editSoundCloudStateRows(path string, changes map[string]string) error {
 			result.Write(row[len(line):])
 		}
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".udl-sync-commit-*.scdl")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
-	info, err := os.Stat(path)
-	if err != nil {
-		_ = temp.Close()
-		return err
-	}
-	_, writeErr := temp.Write(result.Bytes())
-	if err := errors.Join(writeErr, temp.Chmod(info.Mode().Perm()), temp.Sync(), temp.Close()); err != nil {
-		return err
-	}
-	return fileops.ReplaceFileSafely(temp.Name(), path)
+	return result.Bytes()
 }
