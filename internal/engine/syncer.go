@@ -963,14 +963,14 @@ func (s *Syncer) runGenericAdapter(
 		}
 		outcome.DurationFiltered = len(outcome.SkippedLongTracks) > 0 || flow.DurationFiltered
 		if sourcePreflight != nil && ctx.Err() != nil {
-			if stage != nil {
-				return interruptDownload(execResult)
-			}
 			outcome.Interrupted = true
 			outcome.Stop = true
 			if sourceForExec.AppendOnlyStaging {
 				// The caller publishes completed staged downloads before stopping.
 				outcome.Succeeded = 1
+			} else if err := finishStage(true); err != nil {
+				_ = cleanupTempStateFiles(stateSwap)
+				outcome.Failed++
 			} else if err := commitTempStateFiles(stateSwap); err != nil {
 				outcome.Failed++
 				_ = s.Emitter.Emit(output.Event{
