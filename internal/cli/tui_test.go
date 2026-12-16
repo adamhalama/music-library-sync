@@ -1181,6 +1181,25 @@ func TestTUIConfigEditorPreservesRekordboxConfig(t *testing.T) {
 	}
 }
 
+func TestTUIConfigEditorPreservesLibrarySyncConfig(t *testing.T) {
+	model := newTUIConfigEditorModel(&AppContext{Opts: GlobalOptions{ConfigPath: filepath.Join(t.TempDir(), "config.yaml")}})
+	cfg := config.DefaultConfig()
+	cfg.LibrarySync = &config.LibrarySyncConfig{Root: "/srv/music"}
+	cfg.LibrarySync.Peer.SSHHost = "server"
+	cfg.LibrarySync.Peer.Root = "/srv/peer-music"
+	cfg.LibrarySync.Peer.UDLPath = "/usr/local/bin/udl"
+	model.applyConfig(cfg, false)
+
+	built := model.buildConfig()
+	if built.LibrarySync == nil || *built.LibrarySync != *cfg.LibrarySync {
+		t.Fatalf("expected library_sync to be preserved: %+v", built.LibrarySync)
+	}
+	built.LibrarySync.Root = "/changed"
+	if cfg.LibrarySync.Root != "/srv/music" {
+		t.Fatal("editor shares library_sync with its input")
+	}
+}
+
 func TestTUIConfigEditorDirectSaveFromInvalidStateStaysInPlace(t *testing.T) {
 	tmp := t.TempDir()
 	model := newTUIConfigEditorModel(&AppContext{Opts: GlobalOptions{ConfigPath: filepath.Join(tmp, "invalid.yaml")}})
