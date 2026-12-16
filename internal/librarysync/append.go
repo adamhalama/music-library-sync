@@ -8,20 +8,22 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"time"
-
-	"github.com/jaa/update-downloads/internal/engine"
 )
 
 type TransferItem struct {
-	SourceID   string `json:"source_id"`
-	ProviderID string `json:"provider_id,omitempty"`
-	Direction  string `json:"direction"`
-	Path       string `json:"path"`
-	OtherPath  string `json:"other_path,omitempty"`
-	Outcome    string `json:"outcome"`
+	SourceID      string `json:"source_id"`
+	ProviderID    string `json:"provider_id,omitempty"`
+	Direction     string `json:"direction"`
+	Path          string `json:"path"`
+	OtherPath     string `json:"other_path,omitempty"`
+	Outcome       string `json:"outcome"`
+	Receiver      string `json:"receiver,omitempty"`
+	RecordedID    string `json:"recorded_id,omitempty"`
+	WouldRecordID string `json:"would_record_id,omitempty"`
+	IDNotRecorded string `json:"id_not_recorded,omitempty"`
+	sum           string
 }
 
 type TransferReport struct {
@@ -30,6 +32,7 @@ type TransferReport struct {
 	AlreadyPresent int            `json:"already_present"`
 	Renamed        int            `json:"renamed"`
 	Collisions     int            `json:"collisions"`
+	Unrecorded     int            `json:"unrecorded"`
 	Items          []TransferItem `json:"items"`
 	seen           map[transferPair]bool
 }
@@ -67,7 +70,7 @@ func (r *TransferReport) record(item TransferItem) {
 		r.WouldCopy++
 	case outcomePresent:
 		r.AlreadyPresent++
-		return
+		item.OtherPath = ""
 	case outcomeRename:
 		r.Renamed++
 	case outcomeCollision:
@@ -106,53 +109,38 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 		return report, fmt.Errorf("another append-only sync holds the library lock")
 	}
 
+	recorder, peerErr := l.recordPeer()
 	handledFolders := make(map[string]bool)
 	for _, folder := range l.folders {
 		if sourceID != "" && folder.ID != sourceID || handledFolders[comparisonKey(folder.Path)] || ignoredPath(folder.Path) {
 			continue
 		}
-		ids, err := l.providerIDs(folder)
-		if err != nil {
-			return report, fmt.Errorf("read source %q state: %w", folder.ID, err)
+		localIDs, localErr := AppendOnlyIDs(l.cfg, folder.ID)
+		var peerIDs map[string]ProviderMapping
+		lookupErr := peerErr
+		if lookupErr == nil {
+			peerIDs, lookupErr = recorder.ids(ctx, folder.ID)
 		}
-		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders)
+		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders, peerIDs)
 		if err != nil {
 			return report, fmt.Errorf("list local append-only source %q: %w", folder.ID, err)
 		}
-		peer, err := l.inventory(ctx, l.peer, folder.Path, handledFolders)
+		peer, err := l.inventory(ctx, l.peer, folder.Path, handledFolders, peerIDs)
 		if err != nil {
 			return report, fmt.Errorf("list peer append-only source %q: %w", folder.ID, err)
 		}
-		if err := transferDirection(ctx, &report, local, peer, folder, ids, "local_to_peer", dryRun); err != nil {
-			return report, err
+		start := len(report.Items)
+		err = transferDirection(ctx, &report, local, peer, folder, localIDs, "local_to_peer", dryRun)
+		if err == nil {
+			err = transferDirection(ctx, &report, peer, local, folder, peerIDs, "peer_to_local", dryRun)
 		}
-		if err := transferDirection(ctx, &report, peer, local, folder, ids, "peer_to_local", dryRun); err != nil {
+		l.recordTransfers(ctx, &report, start, folder.ID, dryRun, recorder, sourceIDs{localIDs, localErr}, sourceIDs{peerIDs, lookupErr})
+		if err != nil {
 			return report, err
 		}
 		handledFolders[comparisonKey(folder.Path)] = true
 	}
 	return report, nil
-}
-
-func (l *Library) providerIDs(folder appendFolder) (map[string]string, error) {
-	recorded, err := engine.LoadSoundCloudStatePaths(folder.State)
-	if err != nil {
-		return nil, err
-	}
-	root := l.root
-	ids := make(map[string]string, len(recorded))
-	for id, file := range recorded {
-		if !filepath.IsAbs(file) {
-			file = filepath.Join(root, filepath.FromSlash(folder.Path), file)
-		}
-		if relative, err := RelativePath(l.settings.Root, file); err == nil && containsPath(folder.Path, relative) {
-			key := comparisonKey(relative)
-			if ids[key] == "" || id < ids[key] {
-				ids[key] = id
-			}
-		}
-	}
-	return ids, nil
 }
 
 type inventoryFile struct {
@@ -167,7 +155,7 @@ type inventory struct {
 	bySize map[int64][]*inventoryFile
 }
 
-func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, handledFolders map[string]bool) (*inventory, error) {
+func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, handledFolders map[string]bool, peerIDs map[string]ProviderMapping) (*inventory, error) {
 	files, err := fs.List(ctx, folder)
 	if err != nil {
 		return nil, err
@@ -175,7 +163,7 @@ func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, h
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	inv := &inventory{fs: fs, byName: make(map[string][]*inventoryFile), bySize: make(map[int64][]*inventoryFile)}
 	for _, file := range files {
-		if l.state[comparisonKey(file.Path)] {
+		if key := comparisonKey(file.Path); l.state[key] || peerIDs[key].Reason == "protected" {
 			continue
 		}
 		handled := false
@@ -211,9 +199,9 @@ func (i *inventory) hash(ctx context.Context, file *inventoryFile) (string, erro
 	return file.hash, nil
 }
 
-func transferDirection(ctx context.Context, report *TransferReport, from, to *inventory, folder appendFolder, ids map[string]string, direction string, dryRun bool) error {
+func transferDirection(ctx context.Context, report *TransferReport, from, to *inventory, folder appendFolder, ids map[string]ProviderMapping, direction string, dryRun bool) error {
 	for _, file := range from.files {
-		item := TransferItem{SourceID: folder.ID, Path: file.Path, Direction: direction, ProviderID: ids[comparisonKey(file.Path)]}
+		item := TransferItem{SourceID: folder.ID, Path: file.Path, Direction: direction, ProviderID: ids[file.Path].ProviderID}
 		sum, err := from.hash(ctx, file)
 		if err != nil {
 			return err
@@ -221,9 +209,7 @@ func transferDirection(ctx context.Context, report *TransferReport, from, to *in
 		if err := matchTransfer(ctx, to, file, sum, &item); err != nil {
 			return err
 		}
-		if item.ProviderID == "" && item.Outcome == outcomeRename {
-			item.ProviderID = ids[comparisonKey(item.OtherPath)]
-		}
+		item.sum = sum
 		if item.Outcome == "" {
 			item.Outcome = outcomeWouldCopy
 			if !dryRun {

@@ -24,7 +24,7 @@ func libraryFixture(t *testing.T) (config.Config, *Library) {
 	cfg.Defaults.StateDir = t.TempDir()
 	cfg.LibrarySync = &config.LibrarySyncConfig{Root: t.TempDir(), Peer: config.LibraryPeer{Root: t.TempDir()}}
 	cfg.Sources = []config.Source{{
-		ID: "archive", StateFile: "archive.sync.scdl", TargetDir: filepath.Join(cfg.LibrarySync.Root, "archive"),
+		ID: "archive", Type: config.SourceTypeSoundCloud, Adapter: config.AdapterSpec{Kind: "scdl"}, URL: "https://soundcloud.com/example/sets/fixture", StateFile: "archive.sync.scdl", TargetDir: filepath.Join(cfg.LibrarySync.Root, "archive"),
 		Sync: config.SyncPolicy{AppendOnly: true},
 	}}
 	library, err := New(cfg)
@@ -357,11 +357,11 @@ func TestDeleteProtectsSyncthingMetadata(t *testing.T) {
 }
 
 func TestAppendOnlyProviderIDsUseRecordedPaths(t *testing.T) {
-	cfg, library := libraryFixture(t)
+	cfg, _ := libraryFixture(t)
 	absolute := filepath.Join(cfg.LibrarySync.Root, "archive", "absolute.mp3")
 	putFile(t, cfg.Defaults.StateDir, "archive.sync.scdl", fmt.Sprintf("soundcloud 101 %s\nsoundcloud 102 relative.mp3\n", absolute))
-	got, err := library.providerIDs(library.folders[0])
-	want := map[string]string{"archive/absolute.mp3": "101", "archive/relative.mp3": "102"}
+	got, err := AppendOnlyIDs(cfg, "archive")
+	want := map[string]ProviderMapping{"archive/absolute.mp3": {ProviderID: "101"}, "archive/relative.mp3": {ProviderID: "102"}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("provider IDs = %v, %v", got, err)
 	}

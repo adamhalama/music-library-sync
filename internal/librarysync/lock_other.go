@@ -18,3 +18,5 @@ func openScanLock(string) (*os.File, error) {
 func unlinkFile(string) error {
 	return fmt.Errorf("library file deletion is unavailable on this operating system")
 }
+
+func multipleLinks(os.FileInfo) bool { return true }

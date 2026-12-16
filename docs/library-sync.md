@@ -11,7 +11,7 @@ Each machine uses its own absolute root. For example, `sets/demo.mp3` maps to `$
 
 Run `udl library status`, `delete`, and `append-only sync` on the Mac with the Linux server as the SSH peer. The peer must provide GNU `realpath`, `find`, `sha256sum`, and `ln`. Use the `root` and `peer` settings below for the Mac. `ssh_host: ""` selects a local peer for a test.
 
-Run the Navidrome scan command and timer on the server. Its `library_sync` block only needs `root` (set to `/srv/udl-mirror/library`), `syncthing`, and `navidrome`. To detect append-only transfers in scheduled scans, configure the same append-only sources on the server with `target_dir` values under the server's root.
+Run the Navidrome scan command and timer on the server. Its `library_sync` block only needs `root` (set to `/srv/udl-mirror/library`), `syncthing`, and `navidrome`. Install a current UDL build on both machines. Configure the same SoundCloud sources on the server, with matching IDs, `sync.append_only: true`, the same relative `target_dir` under its own root and its own `defaults.state_dir` outside the library. Create the record directories on each machine before the first transfer.
 
 ```yaml
 library_sync:
@@ -19,6 +19,8 @@ library_sync:
   peer:
     ssh_host: server
     root: /srv/udl-mirror/library
+    udl_path: /usr/local/bin/udl
+    udl_config: /etc/udl/config.yaml
   syncthing:
     folder_id: udl-music
     api_url: http://127.0.0.1:8384
@@ -41,7 +43,19 @@ The local `.stignore` excludes `.udl-*` anywhere, including staging paths and lo
 - `udl library status` lists files present on only one side, size mismatches in the regular share, case and Unicode variants, and Syncthing conflict copies. Exit `0` means no reported differences. Exit `5` means there are differences. A hand delete shows under the side that still has the file. Compare checksums separately to detect same-size byte differences.
 - `udl library delete <path>...` shows the local and peer paths and asks `[y/N]`. It deletes each approved path where present on both machines using the SSH peer mapping. Use the same command after a hand delete to finish the deletion, or restore the file from the remaining side if the deletion was accidental. `--no-input` declines deletion.
 - A `.sync-conflict-*` file preserves one of two concurrent edits. Compare both copies and keep the desired version. Use `udl library delete` on the unwanted copy. Recover a previous remote replacement from `.stversions` using the Syncthing GUI if needed.
-- `udl library append-only sync` copies missing append-only files both ways, checking provider IDs where available and SHA-256, staging before a no-clobber hard link. It reports name or content collisions and leaves existing files intact. It never deletes or renames tracks. A manual deletion in an append-only folder can be filled from the surviving copy at the next append-only sync.
+- `udl library append-only sync` copies missing append-only files both ways. It verifies SHA-256 before publishing with a no-clobber hard link. Name and content collisions leave existing files intact.
+
+### Append-only recovery and downloader records
+
+A track missing on one machine is copied back from the surviving copy at the next append-only sync. `udl library delete` refuses append-only tracks with no override. This version has no deliberate exclusions. Resolve reported collisions or renamed copies before expecting a missing path to refill.
+
+Set both optional SSH peer fields above to literal absolute paths on the server. Each field supplies a single path with no command arguments. With an empty `ssh_host`, the test backend loads `udl_config` as a second local config and runs the same steps in-process.
+
+The sender looks up the exact relative path in its SoundCloud state. Only a one-to-one pairing of path and provider ID qualifies. UDL never guesses from filenames or tags. The receiver takes its own downloader source lock, verifies the published file under its append-only folder and checks its SHA-256 again. It appends the ID with the receiver's absolute path to its state, then appends the ID to its yt-dlp archive. It skips IDs already present in each file independently. No machine writes the other machine's records directly.
+
+The hidden SSH commands `udl --config <peer-config> library append-only ids --source <id> --json` and `udl --config <peer-config> library append-only record --source <id>` read only the peer's configuration. The first returns the peer's path mappings. The second reads a JSON array of `relative_path`, `sha256` and `provider_id` entries on standard input and returns a JSON result for each. When peer UDL is configured, status and delete use `ids --protected-only --json` to reserve the peer’s state, archive and lock paths, including symlink targets, without reading the contents. If that check fails, the commands stop. The server needs no reverse SSH connection.
+
+Use `--dry-run` on sync to preview copies and IDs without writing. Text and JSON identify the receiver and show `recorded_id`, `would_record_id` or `id_not_recorded` with a reason. Exit `5` signals a collision, renamed copy or incomplete recording. Missing peer configuration still permits copying. An ambiguous or absent ID, failed peer command, invalid reply, busy source lock, failed verification, record inside the library or missing final newline can prevent recording. UDL leaves the published file in place, skips busy sources without waiting and never automatically retries an uncertain write. After correcting the cause, rerun sync. Identical files already present on both machines can repair missing state or archive entries without another copy.
 
 ### Navidrome
 
@@ -92,10 +106,12 @@ cp -p "$old_navidrome_config" "$retired/navidrome.yaml.before-library-sync"
 grep -E '^(enabled|mode):' "$old_navidrome_config"
 ```
 
-**Owner decision on the weekly export.** `udl navidrome export-db` is the only off-server copy of the database with stars, plays and playlists. The branch's client requests `udl-mirror export-db` over SSH, verifies the streamed SQLite payload, and writes under the Mac Navidrome `<data_dir>/server-db-exports` by default. Client state and the lock also live under `<data_dir>`. Check the actual `<data_dir>`, any `--out`, and the separately deployed server-side export handler before keeping the old job. The branch contains the client and no deployed handler. To keep the backup, pin the export job to an explicit old binary and a separate remote-mode config outside the music root. Keep its arguments limited to `navidrome export-db` and verify the resulting backup location. Alternatively, arrange a replacement off-server database backup and boot out the export job before replacing the old binary.
+**Keep the weekly database export running.** Retire the push job and its post-sync hook first, regardless of backup readiness. The weekly export protects Navidrome stars, plays and playlists. Before replacing the ordinary binary, pin that export job to its working binary and a separate remote-mode config outside the music root. Limit its arguments to `navidrome export-db`. Verify the server export handler and the location of the off-server copies.
+
+Retire the export job only after a replacement database backup runs on current UDL, at least one copy is stored off the server, SQLite `PRAGMA integrity_check` returns `ok` on that copy, and a test restore of a copy succeeds in a scratch directory. Building the replacement backup is separate work outside library sync. Until all checks pass, skip the following command and keep the weekly export operational.
 
 ```sh
-# If retiring the export, run after confirming the replacement backup.
+# Only after verifying the replacement backup and test restore.
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$export_plist" &&
   mv -i "$HOME/Library/LaunchAgents/$export_plist" "$retired/" &&
   ! launchctl print "gui/$(id -u)/$export_label"

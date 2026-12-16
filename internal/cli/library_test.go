@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/exitcode"
 	"github.com/jaa/update-downloads/internal/librarysync"
 	"github.com/jaa/update-downloads/internal/output"
@@ -218,11 +220,11 @@ func TestLibraryAppendSyncCLI(t *testing.T) {
 	cfg, file := libraryCLIFixture(t)
 	makeLibraryCLIFile(t, cfg.LibrarySync.Root, "archive/local.mp3")
 	code, out, _, err := runLibraryCLI(file, "", "append-only", "sync", "--source", "archive", "--dry-run")
-	if code != exitcode.Success || !strings.Contains(out, "would copy 1") {
+	if code != exitcode.PartialSuccess || !strings.Contains(out, "would copy 1") || !strings.Contains(out, "id_not_recorded: peer receiver not configured") {
 		t.Fatalf("append dry run: %d %q %v", code, out, err)
 	}
 	code, out, _, err = runLibraryCLI(file, "", "append-only", "sync", "--source", "archive")
-	if code != exitcode.Success || !strings.Contains(out, "Copied 1") {
+	if code != exitcode.PartialSuccess || !strings.Contains(out, "Copied 1") || !strings.Contains(out, "id_not_recorded: peer receiver not configured") {
 		t.Fatalf("append sync: %d %q %v", code, out, err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.LibrarySync.Peer.Root, "archive", "local.mp3")); err != nil {
@@ -236,5 +238,90 @@ func TestLibraryAppendSyncCLI(t *testing.T) {
 	code, _, _, err = runLibraryCLI(file, "", "append-only", "sync", "--source", "unknown")
 	if code != exitcode.InvalidUsage {
 		t.Fatalf("unknown source = %d %v", code, err)
+	}
+}
+
+func TestLibraryRecordPlumbing(t *testing.T) {
+	cfg, _ := libraryCLIFixture(t)
+	cfg.LibrarySync.Peer = config.LibraryPeer{}
+	body, err := config.MarshalCanonical(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "receiver.yaml")
+	if err := os.WriteFile(file, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const name = "archive/song.mp3"
+	makeLibraryCLIFile(t, cfg.LibrarySync.Root, name)
+	input := fmt.Sprintf(`[{"relative_path":%q,"provider_id":"123","sha256":"%x"}]`, name, sha256.Sum256([]byte("music")))
+	args := []string{"append-only", "record", "--source", "archive"}
+	for _, bad := range []string{"null", input + " []", "{}"} {
+		if code, _, _, _ := runLibraryCLI(file, bad, args...); code != exitcode.InvalidUsage {
+			t.Fatalf("invalid manifest %q: %d", bad, code)
+		}
+	}
+	if code, _, _, _ := runLibraryCLI(file, input, append(args, "--dry-run")...); code != exitcode.InvalidUsage {
+		t.Fatal(code)
+	}
+	state := filepath.Join(cfg.Defaults.StateDir, cfg.Sources[0].StateFile)
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("unexpected state before record")
+	}
+	code, out, _, err := runLibraryCLI(file, "", "append-only", "ids", "--protected-only", "--json")
+	if code != 0 || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("protected paths %d %q %v", code, out, err)
+	}
+	code, out, _, err = runLibraryCLI(file, input, args...)
+	var results []librarysync.RecordResult
+	if code != 0 || json.Unmarshal([]byte(out), &results) != nil || len(results) != 1 || results[0].RecordedID != "123" {
+		t.Fatalf("record %d %q %v", code, out, err)
+	}
+	code, out, _, err = runLibraryCLI(file, "", "append-only", "ids", "--source", "archive", "--json")
+	var ids map[string]librarysync.ProviderMapping
+	if code != 0 || json.Unmarshal([]byte(out), &ids) != nil || ids[name].ProviderID != "123" || !ids[name].Archived {
+		t.Fatalf("ids %d %q %v", code, out, err)
+	}
+	code, out, _, err = runLibraryCLI(file, strings.Replace(input, name, "archive/missing.mp3", 1), args...)
+	if code != exitcode.PartialSuccess || !strings.Contains(out, "id_not_recorded") {
+		t.Fatalf("missing file %d %q %v", code, out, err)
+	}
+}
+
+func TestLibraryAppendBusyAndRetry(t *testing.T) {
+	local, _ := libraryCLIFixture(t)
+	peer, peerPath := libraryCLIFixture(t)
+	local.LibrarySync.Peer = config.LibraryPeer{Root: peer.LibrarySync.Root, UDLConfig: peerPath}
+	body, err := config.MarshalCanonical(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(file, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	makeLibraryCLIFile(t, local.LibrarySync.Root, "archive/song.mp3")
+	if err := os.WriteFile(filepath.Join(local.Defaults.StateDir, local.Sources[0].StateFile), []byte("soundcloud 123 song.mp3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(peer.Defaults.StateDir, peer.Sources[0].StateFile)
+	release, busy, err := engine.TryLockSourceState(state)
+	if busy || err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err := runLibraryCLI(file, "", "append-only", "sync", "--json")
+	release()
+	if code != exitcode.PartialSuccess || !strings.Contains(out, `"id_not_recorded":"source busy"`) || !strings.Contains(out, `"receiver":"peer"`) || !strings.Contains(out, `"copied":1`) {
+		t.Fatalf("busy %d %s %v", code, out, err)
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("state written while busy")
+	}
+	if _, err := os.Stat(filepath.Join(peer.LibrarySync.Root, "archive/song.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err = runLibraryCLI(file, "", "append-only", "sync")
+	if code != 0 || !strings.Contains(out, "already present 1") || !strings.Contains(out, "(peer) recorded_id: 123") {
+		t.Fatalf("retry %d %s %v", code, out, err)
 	}
 }

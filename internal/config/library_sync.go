@@ -20,8 +20,10 @@ type LibrarySyncConfig struct {
 }
 
 type LibraryPeer struct {
-	SSHHost string `yaml:"ssh_host,omitempty"`
-	Root    string `yaml:"root,omitempty"`
+	UDLPath   string `yaml:"udl_path,omitempty"`
+	UDLConfig string `yaml:"udl_config,omitempty"`
+	SSHHost   string `yaml:"ssh_host,omitempty"`
+	Root      string `yaml:"root,omitempty"`
 }
 
 type LibrarySyncthing struct {
@@ -91,6 +93,12 @@ func librarySyncProblems(cfg Config) []string {
 	}
 	root := absolute("root", library.Root)
 	peer := absolute("peer.root", library.Peer.Root)
+	// Peer paths are literal single arguments. Never expand them on this host.
+	for _, field := range []struct{ name, value string }{{"udl_path", library.Peer.UDLPath}, {"udl_config", library.Peer.UDLConfig}} {
+		if field.value != "" && (!filepath.IsAbs(field.value) || strings.ContainsAny(field.value, "\x00\r\n") || strings.TrimSpace(field.value) != field.value) {
+			problems = append(problems, "library_sync.peer."+field.name+" must be an absolute path")
+		}
+	}
 	lock := absolute("navidrome.scan_lock", library.Navidrome.ScanLock)
 	for _, raw := range []struct{ name, path string }{
 		{"syncthing.api_key_file", library.Syncthing.APIKeyFile},
