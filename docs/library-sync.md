@@ -57,7 +57,7 @@ environment:
   ND_SUBSONIC_DEFAULTREPORTREALPATH: "true"
 ```
 
-`udl library scan --wait-settled --if-changed` takes a shared `flock` at `library_sync.navidrome.scan_lock`, outside the root. It waits for the Syncthing folder to be idle and unchanged for `settle_seconds`, then scans if the Syncthing sequence or the file count, total size, or newest modification time in the configured append-only folders has changed. It waits for Navidrome's scan to finish before saving the marker. A server `udl sync` can request a scan after publishing with `scan_after_sync: true`. Give either trigger the same lock path. [Navidrome options](https://www.navidrome.org/docs/usage/configuration/options/)
+`udl library scan --wait-settled --if-changed` takes a shared `flock` at `library_sync.navidrome.scan_lock`, outside the root. It waits for the Syncthing folder to be idle and unchanged for `settle_seconds`, with no file changing inside any `.udl-*` staging directory under the root (downloads, append-only runs, promotions and transfers), then scans if the Syncthing sequence or the file count, total size, or newest modification time in the configured append-only folders has changed. It waits for Navidrome's scan to finish before saving the marker. A server `udl sync` can request a scan after publishing with `scan_after_sync: true`. Give either trigger the same lock path. [Navidrome options](https://www.navidrome.org/docs/usage/configuration/options/)
 
 ## Cutover
 

@@ -183,6 +183,33 @@ func TestChangingStagePreventsSettle(t *testing.T) {
 	}
 }
 
+func TestChangingStagePreventsSettleForEveryWriterPrefix(t *testing.T) {
+	for _, stageDir := range []string{".udl-stage-source-1", ".udl-append-active", ".udl-promote-1", ".UDL-Stage-Mixed"} {
+		t.Run(stageDir, func(t *testing.T) {
+			var root atomic.Value
+			var calls atomic.Int32
+			var started atomic.Bool
+			partial := filepath.Join(stageDir, "downloads", "track.part")
+			cfg, scanner := scannerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				path := filepath.Join(root.Load().(string), partial)
+				if err := os.WriteFile(path, []byte(fmt.Sprintf("%d", calls.Add(1))), 0o600); err != nil {
+					t.Error(err)
+				}
+				writeSyncthing(w, "idle", 0, 25, 25, 1)
+			}, func(w http.ResponseWriter, _ *http.Request) {
+				started.Store(true)
+				writeNavidrome(w, false)
+			}, ScanOptions{WaitSettled: true})
+			root.Store(cfg.LibrarySync.Root)
+			putFile(t, cfg.LibrarySync.Root, filepath.ToSlash(partial), "new")
+			_, err := scanner.Run(context.Background(), ScanOptions{WaitSettled: true, Timeout: 150 * time.Millisecond})
+			if !errors.Is(err, context.DeadlineExceeded) || started.Load() || calls.Load() < 2 {
+				t.Fatalf("growing %s allowed scan: calls = %d, started = %v, error = %v", stageDir, calls.Load(), started.Load(), err)
+			}
+		})
+	}
+}
+
 func TestScanLockWaitTimesOutBeforeAPICalls(t *testing.T) {
 	var calls atomic.Int32
 	cfg, scanner := scannerFixture(t, nil, func(w http.ResponseWriter, _ *http.Request) {
