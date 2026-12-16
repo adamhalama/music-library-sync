@@ -384,3 +384,56 @@ func TestConfiguredPeerRecordTargets(t *testing.T) {
 		t.Errorf("peer inventory: %+v %v", got, err)
 	}
 }
+
+func TestRecordAppendOnlyRefusesConflictingPairs(t *testing.T) {
+	cases := []struct {
+		name, state string
+		entries     []RecordEntry
+		reason      string
+	}{
+		{"id recorded for another path", "soundcloud 123 other.mp3\n", []RecordEntry{trackEntry()}, "ID already recorded for another path"},
+		{"path recorded with another id", "soundcloud 999 nested/new song.mp3\n", []RecordEntry{trackEntry()}, "path already recorded with another ID"},
+		{"duplicate id in batch", "", []RecordEntry{trackEntry(), {"archive/second.mp3", fmt.Sprintf("%x", sha256.Sum256([]byte("music"))), "123"}}, "more than one path"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := libraryFixture(t)
+			putFile(t, cfg.LibrarySync.Root, trackName, "music")
+			putFile(t, cfg.LibrarySync.Root, "archive/second.mp3", "music")
+			state, archive := recordPaths(cfg)
+			if tc.state != "" {
+				putFile(t, cfg.Defaults.StateDir, filepath.Base(state), tc.state)
+			}
+			got := RecordAppendOnly(cfg, "archive", tc.entries)
+			for _, r := range got {
+				if r.RecordedID != "" || !strings.Contains(r.IDNotRecorded, tc.reason) {
+					t.Fatalf("result %+v", got)
+				}
+			}
+			if tc.state != "" && readFile(t, state) != tc.state {
+				t.Fatal("state changed")
+			}
+			assertMissing(t, archive)
+		})
+	}
+}
+
+func TestAppendOnlyIDsRejectsPartialSenderRecord(t *testing.T) {
+	for _, kind := range []string{"state", "archive"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg, _ := libraryFixture(t)
+			putFile(t, cfg.LibrarySync.Root, trackName, "music")
+			state, archive := recordPaths(cfg)
+			putFile(t, cfg.Defaults.StateDir, filepath.Base(state), "soundcloud 123 nested/new song.mp3\n")
+			putFile(t, cfg.Defaults.StateDir, filepath.Base(archive), "soundcloud 123\n")
+			name := state
+			if kind == "archive" {
+				name = archive
+			}
+			putFile(t, cfg.Defaults.StateDir, filepath.Base(name), readFile(t, name)+"soundcloud 4")
+			if ids, err := AppendOnlyIDs(cfg, "archive"); err == nil || !strings.Contains(err.Error(), "mid-line") {
+				t.Fatalf("ids %+v, error %v", ids, err)
+			}
+		})
+	}
+}
