@@ -83,6 +83,7 @@ Start here:
 	root.AddCommand(newPromoteFreeDLCommand(app))
 	root.AddCommand(newRekordboxCommand(app))
 	root.AddCommand(newPlaylistCommand(app))
+	root.AddCommand(newNavidromeCommand(app))
 	root.AddCommand(newVersionCommand(app))
 
 	return root
