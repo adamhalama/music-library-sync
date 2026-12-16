@@ -77,7 +77,10 @@ func stageSnapshot(ctx context.Context, root string) (string, error) {
 			stage = ""
 		}
 		if stage == "" && entry.IsDir() {
-			if strings.HasPrefix(entry.Name(), ".udl-stage-") {
+			// Every udl writer stages under a .udl-* directory: downloads,
+			// append-only runs (including older builds' .udl-append-*),
+			// promotions and transfers. Syncthing ignores them all.
+			if fileops.IsStagingDirName(entry.Name()) {
 				stage = path
 			} else if ignoredPath(entry.Name()) {
 				return filepath.SkipDir
