@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +164,37 @@ func TestLibraryPeerUDLPaths(t *testing.T) {
 				t.Errorf("accepted %s %q", field, value)
 			}
 		}
+	}
+}
+
+func TestConfigMigrationKeepsLibrarySync(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	block := `library_sync:
+  # sync settings stay as written
+  root: ` + filepath.Join(dir, "music") + `
+  peer:
+    ssh_host: server
+    root: /srv/music
+    udl_path: /usr/local/bin/udl
+    udl_config: /srv/udl/config.yaml
+`
+	raw := "version: 1\ndefaults:\n  state_dir: " + filepath.Join(dir, "state") + "\n  archive_file: archive.txt\n  threads: 1\n  continue_on_error: true\n  command_timeout_seconds: 900\nsources:\n  - id: likes\n    type: soundcloud\n    enabled: true\n    target_dir: " + filepath.Join(dir, "music", "likes") + "\n    url: https://soundcloud.com/example/likes\n    state_file: likes.sync.scdl\n    adapter:\n      kind: scdl\n" + block
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateV2(path, false, io.Discard, func() (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(migrated), block) || !strings.Contains(string(migrated), "version: 2") {
+		t.Fatalf("library_sync not preserved:\n%s", migrated)
+	}
+	cfg, err := LoadSingleFile(path)
+	if err != nil || cfg.LibrarySync == nil || cfg.LibrarySync.Peer.UDLPath != "/usr/local/bin/udl" {
+		t.Fatalf("reload: %+v %v", cfg.LibrarySync, err)
 	}
 }

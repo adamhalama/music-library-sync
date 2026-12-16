@@ -106,16 +106,15 @@ cp -p "$old_navidrome_config" "$retired/navidrome.yaml.before-library-sync"
 grep -E '^(enabled|mode):' "$old_navidrome_config"
 ```
 
-**Keep the weekly database export running.** Retire the push job and its post-sync hook first, regardless of backup readiness. The weekly export protects Navidrome stars, plays and playlists. Before replacing the ordinary binary, pin that export job to its working binary and a separate remote-mode config outside the music root. Limit its arguments to `navidrome export-db`. Verify the server export handler and the location of the off-server copies.
+**Keep the weekly database export running.** Retire the push job and its post-sync hook first, regardless of backup readiness. The weekly export is the off-server copy of Navidrome stars, plays and playlists, and it is a separate job from music sync. Leave its schedule in place and keep it on its current binary and config until its replacement passes. If that binary is the one you are about to replace, first copy it to a separate path and point the export job at that copy, with its remote-mode config outside the music root and its arguments limited to `navidrome export-db`. Check its last exit status and the age of its newest copy now: a failing export means there is no recent off-server copy, so fix that before the cutover.
 
-Retire the export job only after a replacement database backup runs on current UDL, at least one copy is stored off the server, SQLite `PRAGMA integrity_check` returns `ok` on that copy, and a test restore of a copy succeeds in a scratch directory. Building the replacement backup is separate work outside library sync. Until all checks pass, skip the following command and keep the weekly export operational.
+Current udl includes the replacement, `udl navidrome export-db --ssh-target <alias> --out <dir>` with `udl navidrome status --out <dir>`. [Off-server Navidrome backups](navidrome-backup.md) describes setup, monitoring and recovery. Switch the weekly job to it only after all of the following, and with separate rollout approval:
 
-```sh
-# Only after verifying the replacement backup and test restore.
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$export_plist" &&
-  mv -i "$HOME/Library/LaunchAgents/$export_plist" "$retired/" &&
-  ! launchctl print "gui/$(id -u)/$export_label"
-```
+1. At least one copy made by current udl is stored off the server, and `udl navidrome status` passes for it.
+2. SQLite `PRAGMA integrity_check` returns `ok` on a scratch copy of it.
+3. The recovery rehearsal in that guide succeeds.
+
+Until then, skip this step and keep the old weekly export running. Switching means changing the job's `ProgramArguments` to the current udl export command, not booting out the job. Keep earlier copies separately, and do not delete the job's plist.
 
 Replace the ordinary Mac binary and update any jobs that used a different binary path. Install the same build at `/usr/local/bin/udl` on the server for the supplied scan unit. Build from this checkout, which has no legacy push hook. A dry run is a smoke check. The legacy build also skipped the hook during dry runs, so check the binary path and the source of the build as well.
 
