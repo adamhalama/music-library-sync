@@ -134,6 +134,34 @@ func TestBuildExecSpecKeepsClientIDOutOfArgv(t *testing.T) {
 	}
 }
 
+func TestSCDLNameOverrides(t *testing.T) {
+	source, defaults := setupSCDLTest(t)
+	t.Setenv("SCDL_CLIENT_ID", "fixture")
+	track, playlist, override := "{title}", "{playlist[title]}_{title}", "{title} [{id}]"
+	defaults.SCDL = config.SCDLNames{NameFormat: &track, PlaylistNameFormat: &playlist}
+	source.Adapter.NameFormat = &override
+	source.Adapter.ExtraArgs = []string{"--yt-dlp-args", "--no-overwrites"}
+	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(spec.Args, " ")
+	if !strings.Contains(args, "--name-format "+override) || !strings.Contains(args, "--playlist-name-format "+playlist) || strings.Count(args, "--name-format") != 1 || strings.Contains(args, "--embed-thumbnail") || !strings.Contains(args, "--no-overwrites") {
+		t.Fatal(args)
+	}
+	source.Adapter = config.AdapterSpec{Kind: "scdl"}
+	source.Sync.AppendOnly = true
+	source.AppendOnlyStaging = true
+	spec, err = New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = strings.Join(spec.Args, " ")
+	if strings.Contains(args, "{title}") || strings.Count(args, "%(title).180B [%(id)s]") != 2 {
+		t.Fatal(args)
+	}
+}
+
 func TestBuildExecSpecIncludesSyncFile(t *testing.T) {
 	t.Setenv("SCDL_CLIENT_ID", "secret-client-id")
 

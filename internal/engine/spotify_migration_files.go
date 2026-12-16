@@ -29,6 +29,12 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 	if sources == nil || sources.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("expected an explicit YAML sources list")
 	}
+	var header struct {
+		Version int `yaml:"version"`
+	}
+	if err := doc.Decode(&header); err != nil {
+		return nil, err
+	}
 	updated := 0
 	for _, source := range sources.Content {
 		id := migrationYAMLValue(source, "id")
@@ -64,14 +70,27 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 		state.Value = stateName
 		if args != nil && args.Kind == yaml.SequenceNode {
 			var kept []*yaml.Node
-			for _, arg := range args.Content {
+			for i := 0; i < len(args.Content); i++ {
+				arg := args.Content[i]
 				switch strings.TrimSpace(arg.Value) {
 				case "--headless", "--print-errors":
 					if arg.Anchor != "" {
 						return nil, fmt.Errorf("source %q uses a YAML anchor on a spotDL argument", id.Value)
 					}
 					args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+				case "--bitrate", "-b":
+					// spotDL's bitrate flag is invalid for deemix. Remove its
+					// separate value as well, while retaining comments.
+					args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+					if !strings.Contains(arg.Value, "=") && i+1 < len(args.Content) {
+						i++
+						args.HeadComment = joinMigrationComments(args.HeadComment, args.Content[i].HeadComment, args.Content[i].LineComment, args.Content[i].FootComment)
+					}
 				default:
+					if strings.HasPrefix(strings.TrimSpace(arg.Value), "--bitrate=") || strings.HasPrefix(strings.TrimSpace(arg.Value), "-b=") {
+						args.HeadComment = joinMigrationComments(args.HeadComment, arg.HeadComment, arg.LineComment, arg.FootComment)
+						continue
+					}
 					if arg.Kind == yaml.AliasNode {
 						return nil, fmt.Errorf("source %q uses a YAML alias on an adapter argument", id.Value)
 					}
@@ -82,6 +101,12 @@ func rewriteSpotifyMigrationConfig(payload []byte, states map[string]string) ([]
 				removeMigrationAdapterField(adapter, kind, args)
 			} else {
 				args.Content = kept
+			}
+		}
+		// v2 inherits defaults.deemix. Older files need an explicit request.
+		if header.Version < 2 {
+			if err := ensureLegacyDeemixBitrate(adapter); err != nil {
+				return nil, err
 			}
 		}
 		updated++
@@ -121,6 +146,33 @@ func migrationYAMLValue(mapping *yaml.Node, key string) *yaml.Node {
 		if mapping.Content[i].Value == key {
 			return mapping.Content[i+1]
 		}
+	}
+	return nil
+}
+
+func ensureLegacyDeemixBitrate(adapter *yaml.Node) error {
+	args := migrationYAMLValue(adapter, "extra_args")
+	if args == nil {
+		args = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		adapter.Content = append(adapter.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "extra_args"}, args)
+	}
+	if args.Kind == yaml.ScalarNode && args.Tag == "!!null" {
+		args.Kind = yaml.SequenceNode
+		args.Tag = "!!seq"
+		args.Value = ""
+		args.Content = nil
+	}
+	if args.Kind != yaml.SequenceNode {
+		return fmt.Errorf("expected a list of adapter arguments")
+	}
+	for _, arg := range args.Content {
+		flag, _, _ := strings.Cut(arg.Value, "=")
+		if flag == "--bitrate" || strings.HasPrefix(flag, "-b") {
+			return nil
+		}
+	}
+	for _, value := range []string{"--bitrate", "320"} {
+		args.Content = append(args.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
 	}
 	return nil
 }

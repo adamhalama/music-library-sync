@@ -99,6 +99,19 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		return engine.ExecSpec{}, err
 	}
 
+	var formats []string
+	names := source.NameFormats(defaults)
+	if names.NameFormat != nil {
+		formats = append(formats, "--name-format", *names.NameFormat)
+	}
+	if names.PlaylistNameFormat != nil {
+		formats = append(formats, "--playlist-name-format", *names.PlaylistNameFormat)
+	}
+
+	if len(formats) > 0 {
+		source.Adapter.ExtraArgs = append(formats, source.Adapter.ExtraArgs...)
+	}
+
 	args := []string{"-l", source.URL}
 	displayArgs := []string{"-l", sanitizeURL(source.URL)}
 	if !source.AppendOnlyStaging && !engine.SoundCloudURLHasResourcePath(source.URL) && !containsSCDLMode(source.Adapter.ExtraArgs) {

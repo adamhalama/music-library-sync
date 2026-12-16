@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
 )
@@ -28,20 +27,20 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		interaction = NoopInteraction{}
 	}
 
-	path := strings.TrimSpace(req.ConfigPath)
-	if path == "" {
-		userPath, err := config.UserConfigPath()
-		if err != nil {
-			return InitResult{}, err
-		}
-		path = userPath
+	path, err := config.SelectPath(req.ConfigPath, "")
+	if err != nil {
+		return InitResult{}, err
 	}
 
 	if err := config.EnsureConfigDir(path); err != nil {
 		return InitResult{}, err
 	}
 
-	if _, err := os.Stat(path); err == nil && !req.Force {
+	original, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return InitResult{}, err
+	}
+	if err == nil && !req.Force {
 		if req.NoInput || !req.IsTTY {
 			return InitResult{}, fmt.Errorf("config already exists at %s (rerun with --force)", path)
 		}
@@ -54,7 +53,7 @@ func (InitUseCase) Run(req InitRequest, interaction Interaction) (InitResult, er
 		}
 	}
 
-	if err := os.WriteFile(path, []byte(config.DefaultTemplate()), 0o644); err != nil {
+	if err := config.WriteTemplate(path, original); err != nil {
 		return InitResult{}, fmt.Errorf("write config file: %w", err)
 	}
 

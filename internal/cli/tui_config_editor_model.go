@@ -33,6 +33,7 @@ type tuiConfigEditorTargetKind string
 const (
 	tuiConfigEditorTargetExplicit tuiConfigEditorTargetKind = "explicit"
 	tuiConfigEditorTargetUser     tuiConfigEditorTargetKind = "user"
+	tuiConfigEditorTargetProject  tuiConfigEditorTargetKind = "project"
 	tuiConfigEditorTargetNew      tuiConfigEditorTargetKind = "new"
 )
 
@@ -47,10 +48,11 @@ const (
 type tuiConfigEditorExitAcceptedMsg struct{}
 
 type tuiConfigEditorSourceState struct {
-	Source          config.Source
-	ManualTargetDir bool
-	ManualStateFile bool
-	SCDLArgs        tuiConfigEditorSCDLArgsState
+	originalPosition int
+	Source           config.Source
+	ManualTargetDir  bool
+	ManualStateFile  bool
+	SCDLArgs         tuiConfigEditorSCDLArgsState
 }
 
 type tuiConfigEditorInlineEditState struct {
@@ -97,6 +99,8 @@ type tuiConfigEditorModel struct {
 	fileExists         bool
 	prepareErr         error
 	parseErr           error
+	fileEdit           config.FileEdit
+	version            int
 	defaults           config.Defaults
 	rekordbox          *config.RekordboxConfig
 	sources            []tuiConfigEditorSourceState
@@ -187,6 +191,7 @@ func (m *tuiConfigEditorModel) loadTarget() {
 	m.targetPath = path
 	m.targetKind = kind
 	base := config.DefaultConfig()
+	base.Version = 2
 	m.defaults = base.Defaults
 	m.sources = nil
 	info, statErr := os.Stat(path)
@@ -199,7 +204,13 @@ func (m *tuiConfigEditorModel) loadTarget() {
 			return
 		}
 		m.fileExists = true
-		cfg, loadErr := config.LoadSingleFile(path)
+		payload, readErr := os.ReadFile(path)
+		if readErr != nil {
+			m.prepareErr = readErr
+			return
+		}
+		m.fileEdit.Original = payload
+		cfg, loadErr := config.ParseSingleFile(path, payload)
 		if loadErr != nil {
 			m.parseErr = loadErr
 			m.revalidate()
@@ -217,11 +228,13 @@ func (m *tuiConfigEditorModel) loadTarget() {
 }
 
 func (m *tuiConfigEditorModel) applyConfig(cfg config.Config, dirty bool) {
+	m.version = cfg.Version
 	m.defaults = cfg.Defaults
 	m.rekordbox = cloneRekordboxConfig(cfg.Rekordbox)
 	m.sources = make([]tuiConfigEditorSourceState, 0, len(cfg.Sources))
-	for _, source := range cfg.Sources {
+	for i, source := range cfg.Sources {
 		state := newTUIConfigEditorSourceState(source)
+		state.originalPosition = i + 1
 		m.sources = append(m.sources, state)
 	}
 	m.dirty = dirty
@@ -281,7 +294,16 @@ func (s *tuiConfigEditorSourceState) applyCompatibilityDefaults() {
 
 func (s *tuiConfigEditorSourceState) normalizeInteractiveCompatibility() {
 	if !tuiConfigEditorAdapterSupportedByType(s.Source.Type, s.Source.Adapter.Kind) {
+		if s.Source.Adapter.Kind != tuiConfigEditorDefaultAdapterKind(s.Source.Type) {
+			s.Source.Adapter.ExtraArgs = nil
+		}
 		s.Source.Adapter.Kind = tuiConfigEditorDefaultAdapterKind(s.Source.Type)
+	}
+	if s.Source.Adapter.Kind != "deemix" {
+		s.Source.Adapter.BitrateKbps = nil
+	}
+	if s.Source.Adapter.Kind != "scdl" {
+		s.Source.Adapter.SCDLNames = config.SCDLNames{}
 	}
 	supportsBreakAsk, supportsLocalIndex := tuiConfigEditorSyncSupport(s.Source)
 	if !supportsBreakAsk {
@@ -292,6 +314,16 @@ func (s *tuiConfigEditorSourceState) normalizeInteractiveCompatibility() {
 		s.Source.Sync.LocalIndexCache = nil
 	}
 	s.applyCompatibilityDefaults()
+}
+
+func (s *tuiConfigEditorSourceState) changeAdapterKind(kind string) {
+	if s.Source.Adapter.Kind != kind {
+		// Adapter arguments are engine-specific. An explicit adapter change
+		// must not carry flags from the previous engine into the new one.
+		s.Source.Adapter.ExtraArgs = nil
+	}
+	s.Source.Adapter.Kind = kind
+	s.normalizeInteractiveCompatibility()
 }
 
 func (s *tuiConfigEditorSourceState) syncAdapterEditorState() {
@@ -314,8 +346,15 @@ func tuiResolveConfigEditorTargetPath(app *AppContext) (string, tuiConfigEditorT
 		path, err := config.ExpandPath(strings.TrimSpace(app.Opts.ConfigPath))
 		return path, tuiConfigEditorTargetExplicit, err
 	}
-	path, err := config.UserConfigPath()
-	return path, tuiConfigEditorTargetUser, err
+	path, err := config.SelectPath("", "")
+	if err != nil {
+		return path, tuiConfigEditorTargetUser, err
+	}
+	wd, wdErr := os.Getwd()
+	if wdErr == nil && path == config.ProjectConfigPath(wd) {
+		return path, tuiConfigEditorTargetProject, nil
+	}
+	return path, tuiConfigEditorTargetUser, nil
 }
 
 func (m *tuiConfigEditorModel) revalidate() {
@@ -334,14 +373,13 @@ func (m *tuiConfigEditorModel) revalidate() {
 
 func (m tuiConfigEditorModel) buildConfig() config.Config {
 	cfg := config.Config{
-		Version:   1,
+		Version:   m.version,
 		Defaults:  m.defaults,
 		Rekordbox: cloneRekordboxConfig(m.rekordbox),
 		Sources:   make([]config.Source, 0, len(m.sources)),
 	}
 	for _, source := range m.sources {
 		item := source
-		item.syncAdapterExtraArgs()
 		item.applyCompatibilityDefaults()
 		cfg.Sources = append(cfg.Sources, item.Source)
 	}
@@ -427,7 +465,10 @@ func (m tuiConfigEditorModel) updateModal(msg tea.KeyMsg) (tuiConfigEditorModel,
 			return m, nil
 		case tuiConfigEditorModalReset:
 			m.parseErr = nil
-			m.applyConfig(config.DefaultConfig(), true)
+			m.fileEdit.Reset = true
+			cfg := config.DefaultConfig()
+			cfg.Version = 2
+			m.applyConfig(cfg, true)
 			m.phase = tuiConfigEditorPhaseDefaults
 			m.modal = nil
 			return m, nil
@@ -598,7 +639,7 @@ func (m tuiConfigEditorModel) updateTargetPhase(msg tea.KeyMsg) (tuiConfigEditor
 			return m, nil
 		}
 		if !m.fileExists {
-			m.applyConfig(config.DefaultConfig(), true)
+			m.dirty = true
 		}
 		m.phase = tuiConfigEditorPhaseDefaults
 		return m, nil
@@ -630,6 +671,12 @@ func (m tuiConfigEditorModel) updateDefaultsPhase(msg tea.KeyMsg) (tuiConfigEdit
 		return m.performSave()
 	case "enter":
 		switch m.defaultsCursor {
+		case 0:
+			if m.version != 2 {
+				m.version = 2
+				m.dirty = true
+				m.revalidate()
+			}
 		case 1:
 			m.startEdit("defaults.state_dir", "Edit State Dir", m.defaults.StateDir)
 		case 2:
@@ -774,8 +821,7 @@ func (m *tuiConfigEditorModel) applySourceFieldAction(fields []tuiConfigEditorFo
 			return true
 		}
 	case "source.adapter.kind":
-		state.Source.Adapter.Kind = tuiConfigEditorNextAdapter(state.Source)
-		state.normalizeInteractiveCompatibility()
+		state.changeAdapterKind(tuiConfigEditorNextAdapter(state.Source))
 	case "source.adapter.extra_args":
 		if !fromSpace {
 			m.startEdit(field.Key, "Edit Adapter Extra Args", strings.Join(state.Source.Adapter.ExtraArgs, ", "))
@@ -882,6 +928,15 @@ func (m tuiConfigEditorModel) updateSavePhase(msg tea.KeyMsg) (tuiConfigEditorMo
 	return m, nil
 }
 
+func (m tuiConfigEditorModel) pendingEdit() config.FileEdit {
+	edit := m.fileEdit
+	edit.SourcePositions = make([]int, len(m.sources))
+	for i, source := range m.sources {
+		edit.SourcePositions[i] = source.originalPosition
+	}
+	return edit
+}
+
 func (m tuiConfigEditorModel) performSave() (tuiConfigEditorModel, tea.Cmd) {
 	m.saveErr = nil
 	m.validationErr = ""
@@ -889,10 +944,14 @@ func (m tuiConfigEditorModel) performSave() (tuiConfigEditorModel, tea.Cmd) {
 		m.validationErr = "fix validation issues before saving"
 		return m, nil
 	}
-	stateDir, err := config.SaveSingleFile(m.targetPath, m.buildConfig())
+	m.fileEdit = m.pendingEdit()
+	stateDir, err := m.fileEdit.Save(m.targetPath, m.buildConfig())
 	if err != nil {
 		m.saveErr = err
 		return m, nil
+	}
+	for i := range m.sources {
+		m.sources[i].originalPosition = i + 1
 	}
 	m.saveResult = &tuiConfigEditorSaveState{
 		Path:     m.targetPath,
@@ -984,6 +1043,7 @@ func (m *tuiConfigEditorModel) duplicateSource() {
 		return
 	}
 	copyState := *state
+	copyState.originalPosition = 0
 	if state.SCDLArgs.Recommended != nil {
 		copyState.SCDLArgs.Recommended = map[string]bool{}
 		for key, enabled := range state.SCDLArgs.Recommended {

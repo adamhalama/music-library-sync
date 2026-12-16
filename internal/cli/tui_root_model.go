@@ -62,12 +62,22 @@ func newTUIRootModel(app *AppContext, debugMessages bool) tuiRootModel {
 		screen:        tuiScreenMenu,
 	}
 	if startup, needsOnboarding := tuiDetectOnboardingState(app); needsOnboarding {
-		model.screen = tuiScreenGetStarted
-		model.onboardingModel = newTUIOnboardingModel(app, startup)
+		model.openSetup(startup)
 	} else {
 		model.refreshStartupAttention()
 	}
 	return model
+}
+
+func (m *tuiRootModel) openSetup(startup tuiOnboardingStartupState) {
+	editor := newTUIConfigEditorModel(m.app)
+	if editor.fileExists || editor.prepareErr != nil {
+		m.screen = tuiScreenConfigEditor
+		m.configModel = editor
+		return
+	}
+	m.screen = tuiScreenGetStarted
+	m.onboardingModel = newTUIOnboardingModel(m.app, startup)
 }
 
 func (m tuiRootModel) Init() tea.Cmd {
@@ -185,9 +195,8 @@ func (m tuiRootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch m.menuItems[m.menuCursor] {
 				case "Get Started":
 					startup, _ := tuiDetectOnboardingState(m.app)
-					m.screen = tuiScreenGetStarted
-					m.onboardingModel = newTUIOnboardingModel(m.app, startup)
-					return m, m.onboardingModel.Init()
+					m.openSetup(startup)
+					return m, nil
 				case "Credentials":
 					return m.openCredentials(m.recommendedCredentialFocus())
 				case "Run Sync":

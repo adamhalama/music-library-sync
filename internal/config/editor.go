@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/fileops"
@@ -12,9 +11,6 @@ import (
 )
 
 var (
-	createTempFile     = os.CreateTemp
-	writeTempFile      = os.WriteFile
-	removeTempFile     = os.Remove
 	replaceTempFile    = fileops.ReplaceFileSafely
 	createEditorDirAll = os.MkdirAll
 )
@@ -44,11 +40,16 @@ func ParseSingleFile(path string, payload []byte) (Config, error) {
 
 func MarshalCanonical(cfg Config) ([]byte, error) {
 	normalized := cfg
+	normalized.Sources = append([]Source{}, cfg.Sources...)
 	normalize(&normalized)
+	return encodeYAML(normalized)
+}
+
+func encodeYAML(value any) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := yaml.NewEncoder(&buf)
 	encoder.SetIndent(2)
-	if err := encoder.Encode(normalized); err != nil {
+	if err := encoder.Encode(value); err != nil {
 		_ = encoder.Close()
 		return nil, fmt.Errorf("encode config yaml: %w", err)
 	}
@@ -58,19 +59,36 @@ func MarshalCanonical(cfg Config) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func SaveSingleFile(path string, cfg Config) (string, error) {
+// FileEdit captures the file opened by the editor. A nil Original means
+// first-run setup and must never overwrite a file created in the meantime.
+type FileEdit struct {
+	Original        []byte
+	Reset           bool  // user confirmed replacing an unparseable file
+	SourcePositions []int // original one-based positions, zero for new sources
+}
+
+func (e FileEdit) YAML(path string, cfg Config) ([]byte, error) {
+	if e.Original == nil || e.Reset {
+		return MarshalCanonical(cfg)
+	}
+	before, err := ParseSingleFile(path, e.Original)
+	if err != nil {
+		return nil, err
+	}
+	return editYAML(e.Original, before, cfg, e.SourcePositions)
+}
+
+func (e *FileEdit) Save(path string, cfg Config) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return "", fmt.Errorf("config file path must be set")
 	}
-	if info, err := os.Stat(trimmed); err == nil {
-		if info.IsDir() {
-			return "", fmt.Errorf("config file path is a directory: %s", trimmed)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("inspect config file path %s: %w", trimmed, err)
+	if info, statErr := os.Stat(trimmed); statErr == nil && info.IsDir() {
+		return "", fmt.Errorf("config file path is a directory: %s", trimmed)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return "", fmt.Errorf("inspect config file path %s: %w", trimmed, statErr)
 	}
-	payload, err := MarshalCanonical(cfg)
+	payload, err := e.YAML(trimmed, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -88,25 +106,33 @@ func SaveSingleFile(path string, cfg Config) (string, error) {
 		return "", fmt.Errorf("create state directory %s: %w", stateDir, err)
 	}
 
-	dir := filepath.Dir(trimmed)
-	tempFile, err := createTempFile(dir, ".udl-config-*")
-	if err != nil {
-		return "", fmt.Errorf("create temp config file: %w", err)
+	if err := publishConfig(trimmed, e.Original, payload, nil); err != nil {
+		return "", err
 	}
-	tempPath := tempFile.Name()
-	if err := tempFile.Close(); err != nil {
-		_ = removeTempFile(tempPath)
-		return "", fmt.Errorf("close temp config file: %w", err)
-	}
-	defer func() {
-		_ = removeTempFile(tempPath)
-	}()
-
-	if err := writeTempFile(tempPath, payload, 0o644); err != nil {
-		return "", fmt.Errorf("write temp config file: %w", err)
-	}
-	if err := replaceTempFile(tempPath, trimmed); err != nil {
-		return "", fmt.Errorf("replace config file: %w", err)
-	}
+	e.Original, e.Reset = payload, false
 	return stateDir, nil
+}
+
+func WriteTemplate(path string, original []byte) error {
+	return publishConfig(path, original, []byte(DefaultTemplate()), nil)
+}
+
+// SaveSingleFile retains the package API for callers that do not need an
+// editor snapshot. Existing files are still protected by their initial bytes.
+func SaveSingleFile(path string, cfg Config) (string, error) {
+	var original []byte
+	if payload, err := os.ReadFile(path); err == nil {
+		original = payload
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return (&FileEdit{Original: original}).Save(path, cfg)
+}
+
+func ResetSingleFile(path string, cfg Config) (string, error) {
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return (&FileEdit{Original: original, Reset: true}).Save(path, cfg)
 }

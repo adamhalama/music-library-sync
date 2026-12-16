@@ -3,8 +3,10 @@ package config
 import "fmt"
 
 func DefaultTemplate() string {
-	return fmt.Sprintf(`version: 1
+	return fmt.Sprintf(`version: 2
 defaults:
+  deemix:
+    bitrate_kbps: 320
   state_dir: %q
   archive_file: %q
   threads: %d

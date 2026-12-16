@@ -43,6 +43,23 @@ func setupDeemixSource(t *testing.T) (config.Source, config.Defaults) {
 	return source, defaults
 }
 
+func TestDeemixBitrateArguments(t *testing.T) {
+	source, defaults := setupDeemixSource(t)
+	global, override := 320, 128
+	defaults.Deemix.BitrateKbps = &global
+	for _, want := range []string{"320", "128"} {
+		spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(spec.Args, " ")
+		if strings.Count(args, "--bitrate") != 1 || !strings.Contains(args, "--bitrate "+want) {
+			t.Fatal(args)
+		}
+		source.Adapter.BitrateKbps = &override
+	}
+}
+
 func TestBuildExecSpec(t *testing.T) {
 	source, defaults := setupDeemixSource(t)
 

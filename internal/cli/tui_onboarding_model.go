@@ -413,7 +413,7 @@ func (m *tuiOnboardingModel) toggleSourceType() {
 
 func (m tuiOnboardingModel) buildConfig() config.Config {
 	cfg := config.Config{
-		Version: 1,
+		Version: 2,
 		Defaults: config.Defaults{
 			StateDir:              strings.TrimSpace(m.stateDir),
 			ArchiveFile:           m.startup.Defaults.ArchiveFile,
@@ -495,7 +495,7 @@ func (m tuiOnboardingModel) saveAndCheckCmd() tea.Cmd {
 				_ = auth.ClearCredentialFailure(cfg.Defaults.StateDir, auth.CredentialKindSpotifyApp)
 			}
 		}
-		stateDir, err := config.SaveSingleFile(targetPath, cfg)
+		stateDir, err := (&config.FileEdit{}).Save(targetPath, cfg)
 		if err != nil {
 			return tuiOnboardingDoneMsg{Err: err}
 		}

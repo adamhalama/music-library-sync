@@ -20,11 +20,13 @@ type Config struct {
 }
 
 type Defaults struct {
-	StateDir              string `yaml:"state_dir"`
-	ArchiveFile           string `yaml:"archive_file"`
-	Threads               int    `yaml:"threads"`
-	ContinueOnError       bool   `yaml:"continue_on_error"`
-	CommandTimeoutSeconds int    `yaml:"command_timeout_seconds"`
+	SCDL                  SCDLNames      `yaml:"scdl,omitempty"`
+	Deemix                DeemixSettings `yaml:"deemix,omitempty"`
+	StateDir              string         `yaml:"state_dir"`
+	ArchiveFile           string         `yaml:"archive_file"`
+	Threads               int            `yaml:"threads"`
+	ContinueOnError       bool           `yaml:"continue_on_error"`
+	CommandTimeoutSeconds int            `yaml:"command_timeout_seconds"`
 }
 
 type Source struct {
@@ -61,9 +63,11 @@ type RekordboxImportPolicy struct {
 }
 
 type AdapterSpec struct {
-	Kind       string   `yaml:"kind"`
-	ExtraArgs  []string `yaml:"extra_args,omitempty"`
-	MinVersion string   `yaml:"min_version,omitempty"`
+	SCDLNames      `yaml:",inline"`
+	DeemixSettings `yaml:",inline"`
+	Kind           string   `yaml:"kind"`
+	ExtraArgs      []string `yaml:"extra_args,omitempty"`
+	MinVersion     string   `yaml:"min_version,omitempty"`
 }
 
 type RekordboxConfig struct {

@@ -120,7 +120,7 @@ func TestSaveSingleFileWritesConfigAndEnsuresStateDir(t *testing.T) {
 		},
 	}
 
-	ensuredStateDir, err := SaveSingleFile(target, cfg)
+	ensuredStateDir, err := (&FileEdit{}).Save(target, cfg)
 	if err != nil {
 		t.Fatalf("SaveSingleFile: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestSaveSingleFileRestoresOriginalOnReplaceFailure(t *testing.T) {
 		replaceTempFile = origReplace
 	})
 
-	if _, err := SaveSingleFile(target, cfg); err == nil {
+	if _, err := (&FileEdit{Original: []byte(original)}).Save(target, cfg); err == nil {
 		t.Fatalf("expected replace failure")
 	}
 	payload, err := os.ReadFile(target)
@@ -200,7 +200,7 @@ func TestSaveSingleFileRejectsDirectoryTarget(t *testing.T) {
 		},
 	}
 
-	if _, err := SaveSingleFile(target, cfg); err == nil {
+	if _, err := (&FileEdit{}).Save(target, cfg); err == nil {
 		t.Fatalf("expected directory target rejection")
 	} else if !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("expected directory error, got %v", err)
@@ -247,7 +247,7 @@ func TestSaveSingleFileLeavesConfigUntouchedWhenStateDirCreationFails(t *testing
 		createEditorDirAll = origMkdirAll
 	})
 
-	if _, err := SaveSingleFile(target, cfg); err == nil {
+	if _, err := (&FileEdit{Original: []byte(original)}).Save(target, cfg); err == nil {
 		t.Fatalf("expected state directory creation failure")
 	} else if !strings.Contains(err.Error(), "create state directory") {
 		t.Fatalf("expected state directory error, got %v", err)

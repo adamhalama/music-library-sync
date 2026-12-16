@@ -45,10 +45,13 @@ func ValidateRekordbox(cfg Config) error {
 func validate(cfg Config, scope validateScope) error {
 	problems := []string{}
 
-	if cfg.Version != 1 {
-		problems = append(problems, "version must be 1")
+	if cfg.Version != 1 && cfg.Version != 2 {
+		problems = append(problems, "version must be 1 or 2")
 	}
 
+	if err := validateDownloadSettings(cfg.Version, cfg.Defaults.SCDL, cfg.Defaults.Deemix, nil); err != nil {
+		problems = append(problems, "defaults: "+err.Error())
+	}
 	stateDir, err := ExpandPath(cfg.Defaults.StateDir)
 	if err != nil || strings.TrimSpace(stateDir) == "" {
 		problems = append(problems, "defaults.state_dir must be a valid path")
@@ -73,6 +76,9 @@ func validate(cfg Config, scope validateScope) error {
 	if scope.Sources {
 		seenIDs := map[string]struct{}{}
 		for _, source := range cfg.Sources {
+			if err := validateDownloadSettings(cfg.Version, source.Adapter.SCDLNames, source.Adapter.DeemixSettings, &source); err != nil {
+				problems = append(problems, fmt.Sprintf("source %q adapter: %v", source.ID, err))
+			}
 			if strings.TrimSpace(source.ID) == "" {
 				problems = append(problems, "source.id must not be empty")
 			} else {

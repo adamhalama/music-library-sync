@@ -633,6 +633,7 @@ func TestTUIRootViewUsesCompactShellBelowBreakpoint(t *testing.T) {
 }
 
 func TestTUIRootEnterOpensGetStartedWorkflow(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := newMenuRootModelForTest()
 	setMenuCursorForTest(t, &root, "Get Started")
 

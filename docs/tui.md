@@ -44,7 +44,7 @@ Inside active workflows, the sidebar/top navigation is informational in this sta
 
 `Get Started` is the first-run path.
 
-- If runtime config is missing, invalid, or has zero sources, `udl tui` opens this workflow automatically.
+- If the config is missing, `udl tui` opens this workflow automatically. For an existing file, Get Started opens Advanced Config to preserve all sources. Invalid files open there automatically.
 - The workflow asks for:
   - music folder root
   - state folder
@@ -159,21 +159,22 @@ Cancellation also works while waiting in plan selection or prompt dialogs.
 
 ## Advanced Config Workflow
 
-`Advanced Config` opens the shell-native config editor for a single config file.
+`Advanced Config` opens the shell-native config editor for a single config file. It preserves comments and source entries while you edit.
 
 ### Target behavior
 
 - if `--config` is set, the editor targets that file
-- otherwise it targets the user config path (`$XDG_CONFIG_HOME/udl/config.yaml` or `~/.config/udl/config.yaml`)
-- it edits one concrete file, not the merged runtime config view
-- saves rewrite canonical YAML and ensure `defaults.state_dir` exists
+- otherwise it uses the single project or user config and stops if both exist
+- new files use version 2 and default to the user config path
+- saves preserve the version, comments and key order, set mode `0600` and ensure `defaults.state_dir` exists
+- if the file changes while you edit, reopen it before saving or resetting
 
 ### Flow
 
 - `Target`: inspect the target file and recover from invalid YAML
 - `Defaults`: edit global defaults such as `state_dir`, `archive_file`, threads, and timeout
 - `Sources`: add, duplicate, delete, reorder, enable, and edit sources
-- `Review`: inspect human-readable summary, validation issues, and canonical YAML
+- `Review`: inspect human-readable summary, validation issues, and YAML
 - `Save`: write the config and show next-step guidance
 
 ### Controls
@@ -185,7 +186,7 @@ Cancellation also works while waiting in plan selection or prompt dialogs.
 - `d`: duplicate source
 - `D`: delete source
 - `[` / `]`: reorder source
-- `p`: toggle canonical YAML preview in review/save
+- `p`: toggle YAML preview in review/save
 - `s`: save from review or save step
 - `esc`: back, or prompt to discard unsaved changes
 

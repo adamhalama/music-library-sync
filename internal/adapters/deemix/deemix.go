@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -96,6 +97,10 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		displayArgs = append(displayArgs, "--portable")
 	}
 
+	if bitrate := source.Adapter.Bitrate(defaults); bitrate != 0 {
+		args = append(args, "--bitrate", strconv.Itoa(bitrate))
+		displayArgs = append(displayArgs, "--bitrate", strconv.Itoa(bitrate))
+	}
 	args = append(args, source.Adapter.ExtraArgs...)
 	displayArgs = append(displayArgs, source.Adapter.ExtraArgs...)
 

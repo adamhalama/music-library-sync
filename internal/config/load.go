@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,18 +20,20 @@ type LoadOptions struct {
 }
 
 type fileConfig struct {
-	Version   *int                 `yaml:"version"`
+	Version   *yamlInteger         `yaml:"version"`
 	Defaults  fileDefaults         `yaml:"defaults"`
 	Sources   *[]fileSource        `yaml:"sources"`
 	Rekordbox *fileRekordboxConfig `yaml:"rekordbox"`
 }
 
 type fileDefaults struct {
-	StateDir              *string `yaml:"state_dir"`
-	ArchiveFile           *string `yaml:"archive_file"`
-	Threads               *int    `yaml:"threads"`
-	ContinueOnError       *bool   `yaml:"continue_on_error"`
-	CommandTimeoutSeconds *int    `yaml:"command_timeout_seconds"`
+	SCDL                  SCDLNames          `yaml:"scdl"`
+	Deemix                fileDeemixSettings `yaml:"deemix"`
+	StateDir              *string            `yaml:"state_dir"`
+	ArchiveFile           *string            `yaml:"archive_file"`
+	Threads               *int               `yaml:"threads"`
+	ContinueOnError       *bool              `yaml:"continue_on_error"`
+	CommandTimeoutSeconds *int               `yaml:"command_timeout_seconds"`
 }
 
 type fileSource struct {
@@ -53,10 +56,26 @@ type fileSyncPolicy struct {
 	DownloadOrder   string `yaml:"download_order"`
 }
 
+// yaml.v3 otherwise truncates a floating point scalar assigned to an int.
+type yamlInteger int
+
+func (v *yamlInteger) UnmarshalYAML(node *yaml.Node) error {
+	if node.ShortTag() != "!!int" {
+		return fmt.Errorf("line %d: expected an integer", node.Line)
+	}
+	return node.Decode((*int)(v))
+}
+
+type fileDeemixSettings struct {
+	BitrateKbps *yamlInteger `yaml:"bitrate_kbps"`
+}
+
 type fileAdapterSpec struct {
-	Kind       string   `yaml:"kind"`
-	ExtraArgs  []string `yaml:"extra_args"`
-	MinVersion string   `yaml:"min_version"`
+	SCDLNames          `yaml:",inline"`
+	fileDeemixSettings `yaml:",inline"`
+	Kind               string   `yaml:"kind"`
+	ExtraArgs          []string `yaml:"extra_args"`
+	MinVersion         string   `yaml:"min_version"`
 }
 
 type fileRekordboxConfig struct {
@@ -90,36 +109,16 @@ type fileRekordboxPlaylistSyncJob struct {
 func Load(opts LoadOptions) (Config, error) {
 	cfg := DefaultConfig()
 
-	cwd := opts.WorkingDir
-	if strings.TrimSpace(cwd) == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return Config{}, fmt.Errorf("resolve working directory: %w", err)
-		}
-		cwd = wd
+	path, err := SelectPath(opts.ExplicitPath, opts.WorkingDir)
+	if err != nil {
+		return Config{}, err
 	}
-
+	if err := mergeFile(&cfg, path, strings.TrimSpace(opts.ExplicitPath) != ""); err != nil {
+		return Config{}, err
+	}
 	env := opts.Env
 	if env == nil {
 		env = osEnvMap()
-	}
-
-	if explicit := strings.TrimSpace(opts.ExplicitPath); explicit != "" {
-		if err := mergeFile(&cfg, explicit, true); err != nil {
-			return Config{}, err
-		}
-	} else {
-		userPath, err := UserConfigPath()
-		if err != nil {
-			return Config{}, err
-		}
-		if err := mergeFile(&cfg, userPath, false); err != nil {
-			return Config{}, err
-		}
-
-		if err := mergeFile(&cfg, ProjectConfigPath(cwd), false); err != nil {
-			return Config{}, err
-		}
 	}
 
 	if err := applyEnvOverrides(&cfg, env); err != nil {
@@ -152,21 +151,23 @@ func mergeFile(cfg *Config, path string, required bool) error {
 }
 
 func parseFileConfig(payload []byte, path string) (fileConfig, error) {
-	var root yaml.Node
+	var fc fileConfig
 	decoder := yaml.NewDecoder(bytes.NewReader(payload))
-	if err := decoder.Decode(&root); err != nil {
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&fc); err != nil {
 		return fileConfig{}, fmt.Errorf("parse config file %s: %w", path, err)
 	}
-	var fc fileConfig
-	if err := root.Decode(&fc); err != nil {
-		return fileConfig{}, fmt.Errorf("parse config file %s: %w", path, err)
+	if err := decoder.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return fileConfig{}, fmt.Errorf("parse config file %s: expected exactly one YAML document", path)
 	}
 	return fc, nil
 }
 
 func applyFileConfig(cfg *Config, fc fileConfig) {
+	cfg.Defaults.SCDL = fc.Defaults.SCDL
+	cfg.Defaults.Deemix.BitrateKbps = (*int)(fc.Defaults.Deemix.BitrateKbps)
 	if fc.Version != nil {
-		cfg.Version = *fc.Version
+		cfg.Version = int(*fc.Version)
 	}
 	if fc.Defaults.StateDir != nil {
 		cfg.Defaults.StateDir = strings.TrimSpace(*fc.Defaults.StateDir)
@@ -208,9 +209,11 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 				},
 				RekordboxImport: RekordboxImportPolicy{NewOnly: copyBoolPtr(fs.RekordboxImport.NewOnly)},
 				Adapter: AdapterSpec{
-					Kind:       strings.TrimSpace(fs.Adapter.Kind),
-					ExtraArgs:  append([]string{}, fs.Adapter.ExtraArgs...),
-					MinVersion: strings.TrimSpace(fs.Adapter.MinVersion),
+					SCDLNames:      fs.Adapter.SCDLNames,
+					DeemixSettings: DeemixSettings{BitrateKbps: (*int)(fs.Adapter.BitrateKbps)},
+					Kind:           strings.TrimSpace(fs.Adapter.Kind),
+					ExtraArgs:      append([]string{}, fs.Adapter.ExtraArgs...),
+					MinVersion:     strings.TrimSpace(fs.Adapter.MinVersion),
 				},
 			}
 			cfg.Sources = append(cfg.Sources, source)
@@ -288,6 +291,10 @@ func applyEnvOverrides(cfg *Config, env map[string]string) error {
 }
 
 func normalize(cfg *Config) {
+	if cfg.Version == 2 && cfg.Defaults.Deemix.BitrateKbps == nil {
+		bitrate := DefaultDeemixBitrate
+		cfg.Defaults.Deemix.BitrateKbps = &bitrate
+	}
 	for i := range cfg.Sources {
 		if strings.TrimSpace(cfg.Sources[i].Adapter.Kind) == "" {
 			cfg.Sources[i].Adapter.Kind = defaultAdapterKind(cfg.Sources[i].Type)
