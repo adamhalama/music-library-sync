@@ -1,0 +1,386 @@
+package librarysync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/fileops"
+)
+
+type ProviderMapping struct {
+	ProviderID string `json:"provider_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Archived   bool   `json:"archived,omitempty"`
+}
+
+type RecordEntry struct {
+	RelativePath string `json:"relative_path"`
+	SHA256       string `json:"sha256"`
+	ProviderID   string `json:"provider_id"`
+}
+
+type RecordResult struct {
+	RelativePath  string `json:"relative_path"`
+	RecordedID    string `json:"recorded_id,omitempty"`
+	IDNotRecorded string `json:"id_not_recorded,omitempty"`
+}
+
+func localRecords(cfg config.Config) (*Library, error) {
+	settings, err := config.ResolveLibrarySync(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return newLocalLibrary(cfg, settings, nil)
+}
+
+// ProtectedRecordPaths lets status and delete exclude the peer's own record
+// names without requesting its source IDs or reading the record contents.
+func ProtectedRecordPaths(cfg config.Config) (map[string]ProviderMapping, error) {
+	l, err := localRecords(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return l.reservedNames(), nil
+}
+
+func (l *Library) reservedNames() map[string]ProviderMapping {
+	ids := make(map[string]ProviderMapping, len(l.state))
+	for key := range l.state {
+		ids[key] = ProviderMapping{Reason: "protected"}
+	}
+	return ids
+}
+
+func recordSource(cfg config.Config, sourceID string) (*Library, appendFolder, error) {
+	l, err := localRecords(cfg)
+	if err != nil {
+		return nil, appendFolder{}, err
+	}
+	var found bool
+	for _, source := range cfg.Sources {
+		if source.ID != sourceID {
+			continue
+		}
+		if found || sourceID == "" || source.StateFile == "" || !source.Sync.AppendOnly {
+			return nil, appendFolder{}, fmt.Errorf("invalid append-only source %q", sourceID)
+		}
+		if err := config.ValidateAppendOnlySource(source); err != nil {
+			return nil, appendFolder{}, err
+		}
+		found = true
+	}
+	for _, folder := range l.folders {
+		if folder.ID == sourceID {
+			return l, folder, nil
+		}
+	}
+	return nil, appendFolder{}, fmt.Errorf("source %q has no append-only folder in the library", sourceID)
+}
+
+func validProviderID(id string) bool {
+	return id != "" && strings.Trim(id, "0123456789") == ""
+}
+
+func inSource(folder, name string) bool {
+	return validRelative(name) && name != "." && !ignoredPath(name) && (folder == "." || strings.HasPrefix(name, folder+"/"))
+}
+
+// AppendOnlyIDs reads the sender's own records. Missing keys mean "no id".
+// Keep exact spelling and count distinct paths even outside the source.
+func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMapping, error) {
+	l, folder, err := recordSource(cfg, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	// An interrupted append leaves a partial last line; never read it as a mapping.
+	for _, name := range []string{folder.State, folder.Archive} {
+		if _, err := inspectRecord(name); err != nil {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(name), err)
+		}
+	}
+	rows, err := engine.LoadSoundCloudStateRows(folder.State)
+	if err != nil {
+		return nil, err
+	}
+	archive, err := engine.LoadSoundCloudArchiveIDs(folder.Archive)
+	if err != nil {
+		return nil, err
+	}
+	ids := l.reservedNames()
+	for id, paths := range rows {
+		distinct := make(map[string]bool)
+		for _, name := range paths {
+			if name == "" {
+				continue
+			}
+			if !filepath.IsAbs(name) {
+				name = filepath.Join(l.root, filepath.FromSlash(folder.Path), name)
+			}
+			relative, err := RelativePath(l.settings.Root, name)
+			if err != nil {
+				distinct[name] = true
+				continue
+			}
+			distinct[relative] = true
+		}
+		for name := range distinct {
+			if !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
+				continue
+			}
+			_, known := archive[id]
+			value := ProviderMapping{ProviderID: id, Archived: known}
+			if !validProviderID(id) {
+				value = ProviderMapping{Reason: "no id"}
+			}
+			if _, exists := ids[name]; exists || len(distinct) != 1 {
+				value = ProviderMapping{Reason: "ambiguous"}
+			}
+			ids[name] = value
+		}
+	}
+	return ids, nil
+}
+
+// RecordAppendOnly runs only on the receiver. Check both record boundaries
+// before the first append. A partial pair is safe to finish on the next run.
+func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry) []RecordResult {
+	results := make([]RecordResult, len(entries))
+	for i, e := range entries {
+		results[i].RelativePath = e.RelativePath
+	}
+	fail := func(err error) []RecordResult {
+		for i := range results {
+			if results[i].RecordedID == "" && results[i].IDNotRecorded == "" {
+				results[i].IDNotRecorded = err.Error()
+			}
+		}
+		return results
+	}
+	if len(entries) == 0 {
+		return results
+	}
+	l, folder, err := recordSource(cfg, sourceID)
+	if err != nil {
+		return fail(err)
+	}
+	lock, err := fileops.ResolveRecordPath(folder.State + ".lock")
+	if err != nil {
+		return fail(err)
+	}
+	for _, name := range []string{folder.State, folder.Archive, lock} {
+		rel, err := sourceRelativePath(l.root, name)
+		if err != nil {
+			return fail(err)
+		}
+		if rel != "" {
+			return fail(errors.New("record target inside library root"))
+		}
+	}
+	if folder.State == folder.Archive || folder.State == lock || folder.Archive == lock {
+		return fail(errors.New("record paths overlap"))
+	}
+	release, busy, err := engine.TryLockSourceState(folder.State)
+	if busy {
+		return fail(errors.New("source busy"))
+	}
+	if err != nil {
+		return fail(err)
+	}
+	defer release()
+	state, err := inspectRecord(folder.State)
+	if err != nil {
+		return fail(err)
+	}
+	archive, err := inspectRecord(folder.Archive)
+	if err != nil {
+		return fail(err)
+	}
+	if state.info != nil && archive.info != nil && os.SameFile(state.info, archive.info) {
+		return fail(errors.New("record paths overlap"))
+	}
+	known, err := engine.LoadSoundCloudStateRows(folder.State)
+	if err != nil {
+		return fail(err)
+	}
+	archived, err := engine.LoadSoundCloudArchiveIDs(folder.Archive)
+	if err != nil {
+		return fail(err)
+	}
+	batch := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if other, seen := batch[e.ProviderID]; seen && comparisonKey(other) != comparisonKey(e.RelativePath) {
+			batch[e.ProviderID] = ""
+		} else if !seen {
+			batch[e.ProviderID] = e.RelativePath
+		}
+	}
+	recordedPaths := make(map[string]string)
+	for id, paths := range known {
+		for _, raw := range paths {
+			if rel := l.recordRelative(folder, raw); rel != "" {
+				recordedPaths[comparisonKey(rel)] = id
+			}
+		}
+	}
+	for i, e := range entries {
+		if batch[e.ProviderID] == "" {
+			results[i].IDNotRecorded = "ambiguous: ID appears for more than one path"
+			continue
+		}
+		absolute, err := l.verifyEntry(folder, e)
+		if err != nil {
+			results[i].IDNotRecorded = err.Error()
+			continue
+		}
+		if other, ok := recordedPaths[comparisonKey(e.RelativePath)]; ok && other != e.ProviderID {
+			results[i].IDNotRecorded = "conflict: path already recorded with another ID"
+			continue
+		}
+		if paths, ok := known[e.ProviderID]; ok {
+			same := false
+			for _, raw := range paths {
+				if rel := l.recordRelative(folder, raw); rel != "" && comparisonKey(rel) == comparisonKey(e.RelativePath) {
+					same = true
+				}
+			}
+			if !same {
+				results[i].IDNotRecorded = "conflict: ID already recorded for another path"
+				continue
+			}
+		}
+		if _, ok := known[e.ProviderID]; !ok {
+			if err := state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
+				return fail(err)
+			}
+			known[e.ProviderID] = []string{absolute}
+			recordedPaths[comparisonKey(e.RelativePath)] = e.ProviderID
+		}
+		if _, ok := archived[e.ProviderID]; !ok {
+			if err := archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
+				return fail(err)
+			}
+			archived[e.ProviderID] = struct{}{}
+		}
+		results[i].RecordedID = e.ProviderID
+	}
+	return results
+}
+
+// recordRelative maps a state path to its library-relative name, or "".
+func (l *Library) recordRelative(folder appendFolder, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(l.root, filepath.FromSlash(folder.Path), raw)
+	}
+	rel, err := RelativePath(l.settings.Root, raw)
+	if err != nil {
+		return ""
+	}
+	return rel
+}
+
+func (l *Library) verifyEntry(folder appendFolder, e RecordEntry) (string, error) {
+	name := e.RelativePath
+	if !validProviderID(e.ProviderID) || !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
+		return "", errors.New("invalid provider ID or source path")
+	}
+	absolute, err := PeerPath(l.root, name)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
+		return "", errors.New("path cannot be represented in state")
+	}
+	ctx := context.Background()
+	f, err := l.local.DeleteStat(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if f == nil {
+		return "", errors.New("file missing or spelling differs")
+	}
+	sum, err := l.local.Hash(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if sum != e.SHA256 {
+		return "", errors.New("SHA-256 mismatch")
+	}
+	return absolute, nil
+}
+
+type recordFile struct {
+	name string
+	info os.FileInfo
+}
+
+func inspectRecord(name string) (recordFile, error) {
+	r := recordFile{name: name}
+	info, err := os.Lstat(name)
+	if os.IsNotExist(err) {
+		parent, err := os.Stat(filepath.Dir(name))
+		if err != nil {
+			return r, err
+		}
+		if !parent.IsDir() {
+			return r, errors.New("record parent is not a directory")
+		}
+		return r, nil
+	}
+	if err != nil {
+		return r, err
+	}
+	if !info.Mode().IsRegular() || multipleLinks(info) {
+		return r, errors.New("record must be a regular file with one link")
+	}
+	r.info = info
+	if info.Size() > 0 {
+		f, err := os.Open(name)
+		if err != nil {
+			return r, err
+		}
+		var last [1]byte
+		_, err = f.ReadAt(last[:], info.Size()-1)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return r, err
+		}
+		if last[0] != '\n' {
+			return r, errors.New("record file ends mid-line")
+		}
+	}
+	return r, nil
+}
+
+func (r *recordFile) append(line string) error {
+	flags := os.O_WRONLY | os.O_APPEND
+	if r.info == nil {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	f, err := os.OpenFile(r.name, flags, 0600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err == nil && (multipleLinks(info) || r.info != nil && (!os.SameFile(info, r.info) || info.Size() != r.info.Size())) {
+		err = errors.New("record changed before append")
+	}
+	if err == nil {
+		_, err = f.WriteString(line)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		r.info, err = f.Stat()
+	}
+	return errors.Join(err, f.Close())
+}

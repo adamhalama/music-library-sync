@@ -41,11 +41,7 @@ func resolveStageStatePath(source config.Source, defaults config.Defaults) (stri
 	if err != nil {
 		return "", err
 	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return fileops.ResolveSymlinks(path)
+	return fileops.ResolveRecordPath(path)
 }
 
 func resolveDownloadTarget(target string) (string, error) {

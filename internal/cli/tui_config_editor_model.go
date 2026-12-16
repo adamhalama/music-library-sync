@@ -103,6 +103,7 @@ type tuiConfigEditorModel struct {
 	version            int
 	defaults           config.Defaults
 	rekordbox          *config.RekordboxConfig
+	librarySync        *config.LibrarySyncConfig
 	sources            []tuiConfigEditorSourceState
 	dirty              bool
 	previewVisible     bool
@@ -231,6 +232,8 @@ func (m *tuiConfigEditorModel) applyConfig(cfg config.Config, dirty bool) {
 	m.version = cfg.Version
 	m.defaults = cfg.Defaults
 	m.rekordbox = cloneRekordboxConfig(cfg.Rekordbox)
+	// Not editable here; carried through so saving never drops it.
+	m.librarySync = cloneLibrarySyncConfig(cfg.LibrarySync)
 	m.sources = make([]tuiConfigEditorSourceState, 0, len(cfg.Sources))
 	for i, source := range cfg.Sources {
 		state := newTUIConfigEditorSourceState(source)
@@ -373,10 +376,11 @@ func (m *tuiConfigEditorModel) revalidate() {
 
 func (m tuiConfigEditorModel) buildConfig() config.Config {
 	cfg := config.Config{
-		Version:   m.version,
-		Defaults:  m.defaults,
-		Rekordbox: cloneRekordboxConfig(m.rekordbox),
-		Sources:   make([]config.Source, 0, len(m.sources)),
+		Version:     m.version,
+		Defaults:    m.defaults,
+		Rekordbox:   cloneRekordboxConfig(m.rekordbox),
+		LibrarySync: cloneLibrarySyncConfig(m.librarySync),
+		Sources:     make([]config.Source, 0, len(m.sources)),
 	}
 	for _, source := range m.sources {
 		item := source
@@ -1442,4 +1446,12 @@ func (m tuiConfigEditorModel) sourceValidationProblems() []string {
 		out = append(out, problem)
 	}
 	return out
+}
+
+func cloneLibrarySyncConfig(in *config.LibrarySyncConfig) *config.LibrarySyncConfig {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }

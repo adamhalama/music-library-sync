@@ -107,6 +107,7 @@ Commands:
   promote-freedl
   playlist
   rekordbox
+  library
   version
   help
 ```
@@ -122,6 +123,12 @@ Global flags:
 - `--no-input`
 - `-n, --dry-run`
 - `--version`
+
+`library` commands:
+- `udl library status` compares the configured local and peer roots. It exits `5` when differences are present and never changes files.
+- `udl library delete <path>...` shows both absolute paths, asks once, then deletes the regular file on the peer before the local copy. `--dry-run`, `--no-input`, and `--json` never delete.
+- `udl library append-only sync [--source <id>] [--dry-run]` copies missing append-only files in both directions with staged, verified, no-clobber hard links. Existing files are never replaced. A missing track refills from the other machine on the next sync. Each receiver records verified SoundCloud IDs under its own source lock. See the [peer configuration and recovery steps](docs/library-sync.md#append-only-recovery-and-downloader-records) for exit `5` and reruns.
+- `udl library scan [--wait-settled] [--if-changed] [--timeout <duration>]` serializes Navidrome scans with the configured lock. The default 15-minute timeout covers the lock wait, any settle wait, and the scan. Use `library_sync.navidrome.scan_after_sync: true` to run a scan after a successful download sync.
 
 `sync` flags:
 - `--source <id>` (repeatable)
