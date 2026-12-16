@@ -6,10 +6,12 @@ import (
 	"sort"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/fileops"
 )
 
 type Library struct {
+	cfg      config.Config
 	settings config.LibrarySyncConfig
 	root     string
 	local    filesystem
@@ -19,9 +21,10 @@ type Library struct {
 }
 
 type appendFolder struct {
-	ID    string
-	Path  string
-	State string
+	ID      string
+	Path    string
+	State   string
+	Archive string
 }
 
 func New(cfg config.Config) (*Library, error) {
@@ -31,10 +34,6 @@ func New(cfg config.Config) (*Library, error) {
 	}
 	if settings.Root == "" || settings.Peer.Root == "" {
 		return nil, fmt.Errorf("library_sync.root and library_sync.peer.root must be set")
-	}
-	root, err := fileops.ResolveSymlinks(settings.Root)
-	if err != nil {
-		return nil, err
 	}
 	var peer filesystem
 	if settings.Peer.SSHHost == "" {
@@ -49,19 +48,38 @@ func New(cfg config.Config) (*Library, error) {
 		}
 		peer = sshFS{settings.Peer.SSHHost, filepath.ToSlash(settings.Peer.Root), execSSH}
 	}
-	library := &Library{settings: settings, root: root, local: localFS{root}, peer: peer, state: make(map[string]bool)}
+	return newLocalLibrary(cfg, settings, peer)
+}
+
+func newLocalLibrary(cfg config.Config, settings config.LibrarySyncConfig, peer filesystem) (*Library, error) {
+	if settings.Root == "" {
+		return nil, fmt.Errorf("library_sync.root must be set")
+	}
+	root, err := fileops.ResolveSymlinks(settings.Root)
+	if err != nil {
+		return nil, err
+	}
+	library := &Library{cfg: cfg, settings: settings, root: root, local: localFS{root}, peer: peer, state: make(map[string]bool)}
 	for _, source := range cfg.Sources {
 		state, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 		if err != nil {
 			return nil, err
 		}
-		archive, err := config.ResolveArchiveFile(cfg.Defaults.StateDir, cfg.Defaults.ArchiveFile, source.ID)
+		archive, err := engine.ResolveSoundCloudArchivePath(source, cfg.Defaults)
 		if err != nil {
 			return nil, err
 		}
-		for _, path := range []string{state, archive} {
-			if rel, err := RelativePath(root, path); err == nil {
-				library.state[comparisonKey(rel)] = true
+		resolved, err := library.protectRecord(state)
+		if err != nil {
+			return nil, err
+		}
+		resolvedArchive, err := library.protectRecord(archive)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range []string{state + ".lock", resolved + ".lock", state + ".append.lock"} {
+			if _, err := library.protectRecord(name); err != nil {
+				return nil, err
 			}
 		}
 		relative, err := appendOnlyPath(root, source)
@@ -69,7 +87,7 @@ func New(cfg config.Config) (*Library, error) {
 			return nil, err
 		}
 		if relative != "" {
-			library.folders = append(library.folders, appendFolder{source.ID, relative, state})
+			library.folders = append(library.folders, appendFolder{source.ID, relative, resolved, resolvedArchive})
 		}
 	}
 	// Process nested folders before parents, preserving the more specific
@@ -114,4 +132,34 @@ func (l *Library) appendOnly(path string) bool {
 		}
 	}
 	return false
+}
+
+// A record outside the root can point at a track-shaped file inside it.
+// Reserve both names on both sides, even before a missing target is created.
+func (l *Library) protectRecord(name string) (string, error) {
+	configured, err := filepath.Abs(name)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := fileops.ResolveRecordPath(configured)
+	if err != nil {
+		return "", err
+	}
+	for _, candidate := range []string{configured, resolved} {
+		rel, err := sourceRelativePath(l.root, candidate)
+		if err != nil {
+			return "", err
+		}
+		if rel == "" {
+			continue
+		}
+		if rel != "." {
+			rel, err = appendPathSpelling(l.root, rel)
+			if err != nil {
+				return "", err
+			}
+		}
+		l.state[comparisonKey(rel)] = true
+	}
+	return resolved, nil
 }

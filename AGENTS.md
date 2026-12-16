@@ -72,3 +72,4 @@ We are building this together. When you learn something non-obvious, add it here
 - GNU `ln` treats an existing directory as a destination directory even without `-f`. The SSH transfer uses `ln -T` so a destination that becomes a directory cannot redirect publication into it.
 - The two-folder harness must wait for the CLI confirmation prompt before sending input on its pseudo-terminal. The CLI's startup terminal query can consume a prewritten answer.
 - On case-insensitive macOS volumes, a successful stat does not establish a path's spelling. Library deletion compares every component below the root with the bytes returned by directory enumeration.
+- SoundCloud state can contain more than one path for an ID. The downloader’s ByID index keeps the last row, so library transfers must check all parsed rows for a one-to-one mapping. Resolve dangling record links before locking so the first append and the next download use the same lock.

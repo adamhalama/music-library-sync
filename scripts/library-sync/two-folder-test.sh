@@ -122,7 +122,8 @@ for side, other, gui_port, sync_port in (("a", "b", *numbers[:2]), ("b", "a", *n
         }],
         "library_sync": {
             "root": str(root / side),
-            "peer": {"root": str(root / other), "ssh_host": ""},
+            "peer": {"root": str(root / other), "ssh_host": "",
+                     "udl_config": str(root / f"config-{other}.yaml")},
             "syncthing": {"folder_id": "udl-music", "api_url": f"http://127.0.0.1:{gui_port}",
                           "api_key_file": str(key)},
         },
@@ -320,21 +321,27 @@ step_7() {
         printf 'append from B\n' >b/append/peer.mp3 &&
         printf 'soundcloud 101 %s/a/append/new.mp3\n' "$work" >state-a/append.sync.scdl &&
         printf 'soundcloud 102 %s/b/append/peer.mp3\n' "$work" >state-b/append.sync.scdl &&
+        printf 'soundcloud 101\n' >state-a/append-fixture.archive.txt &&
+        printf 'soundcloud 102\n' >state-b/append-fixture.archive.txt &&
         scan a && scan b && sleep 4 &&
         [ ! -e b/append/new.mp3 ] && [ ! -e a/append/peer.mp3 ] &&
         append_run &&
         same_file a/append/new.mp3 b/append/new.mp3 &&
-        same_file a/append/peer.mp3 b/append/peer.mp3 || return 1
+        same_file a/append/peer.mp3 b/append/peer.mp3 &&
+        grep -Fx "soundcloud 102 $work/a/append/peer.mp3" state-a/append.sync.scdl &&
+        grep -Fx "soundcloud 101 $work/b/append/new.mp3" state-b/append.sync.scdl &&
+        grep -Fx 'soundcloud 102' state-a/append-fixture.archive.txt &&
+        grep -Fx 'soundcloud 101' state-b/append-fixture.archive.txt || return 1
 
     printf 'A collision candidate\n' >a/append/same.mp3 &&
-        printf 'B original bytes\n' >b/append/same.mp3 &&
-        printf 'soundcloud 103 %s/a/append/same.mp3\n' "$work" >>state-a/append.sync.scdl &&
-        printf 'soundcloud 103 %s/b/append/same.mp3\n' "$work" >>state-b/append.sync.scdl || return 1
+        printf 'B original bytes\n' >b/append/same.mp3 || return 1
     before="$(sha b/append/same.mp3) $(inode b/append/same.mp3)"
     append_run >collision.log 2>&1 || rc=$?
     cat collision.log
     [ "$rc" -eq 5 ] || return 1
     after="$(sha b/append/same.mp3) $(inode b/append/same.mp3)"
+    # Throwaway fixture only: a hand delete inside the append-only folder
+    # must never reach the other side through Syncthing.
     [ "$before" = "$after" ] && grep -qi '^collision ' collision.log &&
         rm a/append/new.mp3 && scan a && sleep 4 && [ -f b/append/new.mp3 ]
 }
@@ -366,5 +373,5 @@ run_step 3 'Hand delete on A' 'B retains file and status exits 5'
 run_step 4 'Confirm delete through a pseudo-TTY' 'File absent on both and status exits 0'
 run_step 5 'Delete with --no-input' 'Files retained and exit 5'
 run_step 6 'Edit both copies with the peer paused' 'Conflict copy appears and status exits 5'
-run_step 7 'Append-only sync' 'Syncthing ignores files, both ways copy missing tracks, collision preserves inode and bytes, hand delete stays local'
+run_step 7 'Append-only sync' 'Syncthing ignores files, both ways copy missing tracks, receiver IDs recorded, collision preserves inode and bytes, hand delete stays local'
 run_step 8 'Publish a staged file with a hard link' 'Only the complete file arrives, with matching SHA-256'

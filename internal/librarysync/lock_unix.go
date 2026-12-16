@@ -5,6 +5,7 @@ package librarysync
 import (
 	"errors"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -26,3 +27,9 @@ func openScanLock(path string) (*os.File, error) {
 }
 
 func unlinkFile(path string) error { return unix.Unlink(path) }
+
+// A hard link outside the root can still be a live library file.
+func multipleLinks(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return !ok || stat.Nlink != 1
+}

@@ -34,6 +34,10 @@ func (l *Library) protected(path string) bool {
 }
 
 func (l *Library) PlanDelete(ctx context.Context, paths []string) ([]DeleteItem, error) {
+	l, err := l.withPeerRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
 	plan := make([]DeleteItem, 0, len(paths))
 	seen := make(map[string]bool)
 	for _, supplied := range paths {

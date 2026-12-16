@@ -146,3 +146,22 @@ func TestLibrarySyncRejectsCredentialsInsideRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryPeerUDLPaths(t *testing.T) {
+	for _, field := range []string{"udl_path", "udl_config"} {
+		for _, value := range []string{"relative", "~/tool", "/bin/tool\n--flag", "/path with 'quotes' and $variables"} {
+			cfg, err := ParseSingleFile("fixture", []byte(fmt.Sprintf("library_sync:\n  peer:\n    %s: %q\n", field, value)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, err := ResolveLibrarySync(cfg)
+			if strings.HasPrefix(value, "/path") {
+				if err != nil || settings.Peer.UDLPath+settings.Peer.UDLConfig != value {
+					t.Fatalf("literal path: %+v %v", settings.Peer, err)
+				}
+			} else if err == nil {
+				t.Errorf("accepted %s %q", field, value)
+			}
+		}
+	}
+}

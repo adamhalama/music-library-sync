@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/signal"
 	"strings"
 	"time"
@@ -18,7 +20,7 @@ import (
 func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
-	appendOnly.AddCommand(newLibraryAppendSyncCommand(app))
+	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "record"))
 	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app))
 	return group
 }
@@ -221,6 +223,14 @@ func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 				if item.OtherPath != "" {
 					line += fmt.Sprintf(" at %q", item.OtherPath)
 				}
+				switch {
+				case item.IDNotRecorded != "":
+					line += fmt.Sprintf(" (%s) id_not_recorded: %s", item.Receiver, item.IDNotRecorded)
+				case item.RecordedID != "":
+					line += fmt.Sprintf(" (%s) recorded_id: %s", item.Receiver, item.RecordedID)
+				case item.WouldRecordID != "":
+					line += fmt.Sprintf(" (%s) would_record_id: %s", item.Receiver, item.WouldRecordID)
+				}
 				lines = append(lines, line)
 			}
 			lines = append(lines, fmt.Sprintf("Copied %d, would copy %d, already present %d, renamed elsewhere %d, collisions %d",
@@ -228,6 +238,9 @@ func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 			err = emitLibrary(app, "library_append_only_sync", strings.Join(lines, "\n"), map[string]any{"report": report, "dry_run": app.Opts.DryRun})
 			if err != nil || transferErr != nil {
 				return libraryRunError(errors.Join(transferErr, err))
+			}
+			if report.Unrecorded > 0 {
+				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("%d append-only IDs not recorded", report.Unrecorded))
 			}
 			if report.Renamed+report.Collisions > 0 {
 				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("append-only renames or collisions found"))
@@ -280,5 +293,64 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 	cmd.Flags().BoolVar(&options.WaitSettled, "wait-settled", false, "Wait for the Syncthing folder and local staging to settle")
 	cmd.Flags().BoolVar(&options.IfChanged, "if-changed", false, "Skip if the Syncthing sequence and append-only files match the last successful scan")
 	cmd.Flags().DurationVar(&options.Timeout, "timeout", librarysync.DefaultScanTimeout, "Total time allowed for lock, settle wait, and scan")
+	return cmd
+}
+
+// SSH plumbing uses plain JSON and only the local machine's config. Neither
+// command needs a peer section or opens a connection back to the caller.
+func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
+	var source string
+	var protectedOnly bool
+	cmd := &cobra.Command{
+		Use: action, Hidden: true, Short: "SSH plumbing for local append-only source records", Args: libraryArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if source == "" && !protectedOnly {
+				return withExitCode(exitcode.InvalidUsage, errors.New("--source is required"))
+			}
+			if source != "" && protectedOnly {
+				return withExitCode(exitcode.InvalidUsage, errors.New("specify --source or --protected-only"))
+			}
+			cfg, err := loadConfig(app)
+			if err != nil {
+				return withExitCode(exitcode.InvalidConfig, err)
+			}
+			encoder := json.NewEncoder(app.IO.Out)
+			if action == "ids" {
+				var ids map[string]librarysync.ProviderMapping
+				if protectedOnly {
+					ids, err = librarysync.ProtectedRecordPaths(cfg)
+				} else {
+					ids, err = librarysync.AppendOnlyIDs(cfg, source)
+				}
+				if err != nil {
+					return err
+				}
+				return encoder.Encode(ids)
+			}
+			if app.Opts.DryRun {
+				return withExitCode(exitcode.InvalidUsage, errors.New("use append-only sync --dry-run to preview recording"))
+			}
+			var entries []librarysync.RecordEntry
+			decoder := json.NewDecoder(app.IO.In)
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&entries) != nil || entries == nil || decoder.Decode(new(any)) != io.EOF {
+				return withExitCode(exitcode.InvalidUsage, errors.New("invalid append-only manifest"))
+			}
+			results := librarysync.RecordAppendOnly(cfg, source, entries)
+			if err := encoder.Encode(results); err != nil {
+				return err
+			}
+			for _, r := range results {
+				if r.IDNotRecorded != "" {
+					return withExitCode(exitcode.PartialSuccess, errors.New("append-only ID not recorded"))
+				}
+			}
+			return nil
+		},
+	}
+	if action == "ids" {
+		cmd.Flags().BoolVar(&protectedOnly, "protected-only", false, "Return only protected library paths")
+	}
+	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")
 	return cmd
 }

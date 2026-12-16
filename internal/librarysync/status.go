@@ -37,6 +37,10 @@ func (s Status) Changed() bool {
 }
 
 func (l *Library) Status(ctx context.Context) (Status, error) {
+	l, err := l.withPeerRecords(ctx)
+	if err != nil {
+		return Status{}, err
+	}
 	local, err := l.local.List(ctx, ".")
 	if err != nil {
 		return Status{}, fmt.Errorf("list local library: %w", err)
@@ -45,6 +49,9 @@ func (l *Library) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("list peer library: %w", err)
 	}
+	isRecord := func(f File) bool { return l.state[comparisonKey(f.Path)] }
+	local = slices.DeleteFunc(local, isRecord)
+	peer = slices.DeleteFunc(peer, isRecord)
 	sort.Slice(local, func(i, j int) bool { return local[i].Path < local[j].Path })
 	sort.Slice(peer, func(i, j int) bool { return peer[i].Path < peer[j].Path })
 	status := Status{AppendFolders: make([]string, 0, len(l.folders))}
