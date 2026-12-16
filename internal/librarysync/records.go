@@ -99,6 +99,12 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMappi
 	if err != nil {
 		return nil, err
 	}
+	// An interrupted append leaves a partial last line; never read it as a mapping.
+	for _, name := range []string{folder.State, folder.Archive} {
+		if _, err := inspectRecord(name); err != nil {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(name), err)
+		}
+	}
 	rows, err := engine.LoadSoundCloudStateRows(folder.State)
 	if err != nil {
 		return nil, err
@@ -207,17 +213,54 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 	if err != nil {
 		return fail(err)
 	}
+	batch := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if other, seen := batch[e.ProviderID]; seen && comparisonKey(other) != comparisonKey(e.RelativePath) {
+			batch[e.ProviderID] = ""
+		} else if !seen {
+			batch[e.ProviderID] = e.RelativePath
+		}
+	}
+	recordedPaths := make(map[string]string)
+	for id, paths := range known {
+		for _, raw := range paths {
+			if rel := l.recordRelative(folder, raw); rel != "" {
+				recordedPaths[comparisonKey(rel)] = id
+			}
+		}
+	}
 	for i, e := range entries {
+		if batch[e.ProviderID] == "" {
+			results[i].IDNotRecorded = "ambiguous: ID appears for more than one path"
+			continue
+		}
 		absolute, err := l.verifyEntry(folder, e)
 		if err != nil {
 			results[i].IDNotRecorded = err.Error()
 			continue
+		}
+		if other, ok := recordedPaths[comparisonKey(e.RelativePath)]; ok && other != e.ProviderID {
+			results[i].IDNotRecorded = "conflict: path already recorded with another ID"
+			continue
+		}
+		if paths, ok := known[e.ProviderID]; ok {
+			same := false
+			for _, raw := range paths {
+				if rel := l.recordRelative(folder, raw); rel != "" && comparisonKey(rel) == comparisonKey(e.RelativePath) {
+					same = true
+				}
+			}
+			if !same {
+				results[i].IDNotRecorded = "conflict: ID already recorded for another path"
+				continue
+			}
 		}
 		if _, ok := known[e.ProviderID]; !ok {
 			if err := state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
 				return fail(err)
 			}
 			known[e.ProviderID] = []string{absolute}
+			recordedPaths[comparisonKey(e.RelativePath)] = e.ProviderID
 		}
 		if _, ok := archived[e.ProviderID]; !ok {
 			if err := archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
@@ -228,6 +271,21 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 		results[i].RecordedID = e.ProviderID
 	}
 	return results
+}
+
+// recordRelative maps a state path to its library-relative name, or "".
+func (l *Library) recordRelative(folder appendFolder, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(l.root, filepath.FromSlash(folder.Path), raw)
+	}
+	rel, err := RelativePath(l.settings.Root, raw)
+	if err != nil {
+		return ""
+	}
+	return rel
 }
 
 func (l *Library) verifyEntry(folder appendFolder, e RecordEntry) (string, error) {
