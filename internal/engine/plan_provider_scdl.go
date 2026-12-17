@@ -142,6 +142,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 
 	needsLocalIndex := !source.Sync.AppendOnly && needsSoundCloudLocalIndex(tracks, stateStage.State, archiveStage.KnownIDs, targetDir)
 	localIndex := suppliedLocalIndex
+	var localFiles []soundCloudLocalFile
 	if localIndex == nil {
 		cacheEnabled := source.Sync.LocalIndexCache != nil && *source.Sync.LocalIndexCache
 		localIndexStage, err := loadSoundCloudLocalIndexStage(soundCloudLocalIndexStageInput{
@@ -155,6 +156,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 			return nil, fmt.Errorf("build local index: %w", err)
 		}
 		localIndex = localIndexStage.Index
+		localFiles = localIndexStage.Files
 	} else if !needsLocalIndex {
 		localIndex = map[string]int{}
 	}
@@ -164,6 +166,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 		State:          stateStage.State,
 		ArchiveKnownID: archiveStage.KnownIDs,
 		LocalIndex:     localIndex,
+		LocalFiles:     localFiles,
 		TargetDir:      targetDir,
 		Mode:           mode,
 		AppendOnly:     source.Sync.AppendOnly,
