@@ -62,7 +62,7 @@ func (p *SCDLPlanProvider) Build(
 	if opts.PlanLimit > 0 && len(tracks) > opts.PlanLimit {
 		tracks = tracks[:opts.PlanLimit]
 	}
-	plan, err := p.buildWithTracks(ctx, cfg, source, opts, tracks, nil)
+	plan, err := p.buildWithTracks(ctx, cfg, source, opts, tracks, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +81,7 @@ func (p *SCDLPlanProvider) BuildWithTracks(
 	opts SyncOptions,
 	tracks []SoundCloudRemoteTrack,
 ) (SourcePlan, error) {
-	return p.buildWithTracks(ctx, cfg, source, opts, tracks, nil)
+	return p.buildWithTracks(ctx, cfg, source, opts, tracks, nil, nil)
 }
 
 // BuildWithTracksAndLocalIndex reuses an already-discovered local filename
@@ -93,8 +93,9 @@ func (p *SCDLPlanProvider) BuildWithTracksAndLocalIndex(
 	opts SyncOptions,
 	tracks []SoundCloudRemoteTrack,
 	localIndex map[string]int,
+	localFiles []SoundCloudLocalFile,
 ) (SourcePlan, error) {
-	return p.buildWithTracks(ctx, cfg, source, opts, tracks, localIndex)
+	return p.buildWithTracks(ctx, cfg, source, opts, tracks, localIndex, localFiles)
 }
 
 func (p *SCDLPlanProvider) buildWithTracks(
@@ -104,6 +105,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 	opts SyncOptions,
 	tracks []SoundCloudRemoteTrack,
 	suppliedLocalIndex map[string]int,
+	suppliedLocalFiles []SoundCloudLocalFile,
 ) (*scdlSourcePlan, error) {
 	if source.Type != config.SourceTypeSoundCloud {
 		return nil, fmt.Errorf("scdl plan provider only supports soundcloud sources")
@@ -142,7 +144,7 @@ func (p *SCDLPlanProvider) buildWithTracks(
 
 	needsLocalIndex := !source.Sync.AppendOnly && needsSoundCloudLocalIndex(tracks, stateStage.State, archiveStage.KnownIDs, targetDir)
 	localIndex := suppliedLocalIndex
-	var localFiles []soundCloudLocalFile
+	localFiles := append([]SoundCloudLocalFile(nil), suppliedLocalFiles...)
 	if localIndex == nil {
 		cacheEnabled := source.Sync.LocalIndexCache != nil && *source.Sync.LocalIndexCache
 		localIndexStage, err := loadSoundCloudLocalIndexStage(soundCloudLocalIndexStageInput{

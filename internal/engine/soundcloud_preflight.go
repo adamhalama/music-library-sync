@@ -28,9 +28,11 @@ type soundCloudRemoteTrack struct {
 	URL   string
 }
 
-type soundCloudLocalFile struct {
+type SoundCloudLocalFile struct {
 	Stem string
 }
+
+type soundCloudLocalFile = SoundCloudLocalFile
 
 type soundCloudLocalMatcher struct {
 	files   []soundCloudLocalFile

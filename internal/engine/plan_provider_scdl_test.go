@@ -158,7 +158,7 @@ func TestSCDLPlanProviderBuildClassifiesRowsAndDefaultSelection(t *testing.T) {
 	}
 }
 
-func TestSCDLPlanProviderMatchesCachedIDFilename(t *testing.T) {
+func TestSCDLPlanProviderMatchesSuppliedIDFilename(t *testing.T) {
 	tmp := t.TempDir()
 	targetDir := filepath.Join(tmp, "target")
 	stateDir := filepath.Join(tmp, "state")
@@ -188,7 +188,12 @@ func TestSCDLPlanProviderMatchesCachedIDFilename(t *testing.T) {
 	enumerateSoundCloudTracksWithLimitFn = func(context.Context, config.Source, int) ([]soundCloudRemoteTrack, error) {
 		return []soundCloudRemoteTrack{{ID: "123", Title: "Track"}}, nil
 	}
-	plan, err := (NewSCDLPlanProvider()).Build(context.Background(), cfg, source, SyncOptions{Plan: true, PlanLimit: 10})
+	plan, err := (NewSCDLPlanProvider()).BuildWithTracksAndLocalIndex(
+		context.Background(), cfg, source, SyncOptions{Plan: true, PlanLimit: 10},
+		[]soundCloudRemoteTrack{{ID: "123", Title: "Track"}},
+		map[string]int{"track 123": 1},
+		[]SoundCloudLocalFile{{Stem: "Track [123]"}},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
