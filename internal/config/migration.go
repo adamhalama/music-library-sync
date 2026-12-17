@@ -39,8 +39,9 @@ func MigrateV2(path string, titleID bool, out io.Writer, confirm func() (bool, e
 	bitrate := DefaultDeemixBitrate
 	after.Defaults.Deemix.BitrateKbps = &bitrate
 	if titleID {
-		pattern := "{title} [{id}]"
-		after.Defaults.SCDL = SCDLNames{NameFormat: &pattern, PlaylistNameFormat: &pattern}
+		trackPattern := "{title} [{id}]"
+		playlistPattern := "{playlist[title]}_{title} [{id}]"
+		after.Defaults.SCDL = SCDLNames{NameFormat: &trackPattern, PlaylistNameFormat: &playlistPattern}
 	}
 	after.Sources = append([]Source(nil), before.Sources...)
 	var preview strings.Builder

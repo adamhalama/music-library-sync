@@ -278,7 +278,7 @@ defaults:
     bitrate_kbps: 320
   scdl:
     name_format: "{title} [{id}]"
-    playlist_name_format: "{title} [{id}]"
+    playlist_name_format: "{playlist[title]}_{title} [{id}]"
   state_dir: "~/.local/state/udl"
   archive_file: "archive.txt"
   threads: 1
@@ -479,9 +479,10 @@ make smoke-all SMOKE_MAIN_ARGS="--scdl-url https://soundcloud.com/<user>/<track>
 
 ### Move the download config to version 2
 
-Preview a copy first. Use `--title-id` to set both scdl patterns to
-`{title} [{id}]` for future ordinary downloads. Omit it to keep inheriting
-scdl names. Supported `--name-format` and `--playlist-name-format` flags become
+Preview a copy first. Use `--title-id` to set ordinary SoundCloud names to
+`{title} [{id}]` and playlist names to `{playlist[title]}_{title} [{id}]` for
+future downloads. Omit it to keep inheriting scdl names. Supported
+`--name-format` and `--playlist-name-format` flags become
 source overrides and take precedence over the new defaults. Existing music files keep their names.
 
 ```shell

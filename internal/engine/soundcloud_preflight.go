@@ -28,6 +28,56 @@ type soundCloudRemoteTrack struct {
 	URL   string
 }
 
+type soundCloudLocalFile struct {
+	Stem string
+}
+
+type soundCloudLocalMatcher struct {
+	files   []soundCloudLocalFile
+	used    []bool
+	exact   map[string][]int
+	idTitle map[string][]int
+}
+
+func newSoundCloudLocalMatcher(files []soundCloudLocalFile) soundCloudLocalMatcher {
+	m := soundCloudLocalMatcher{
+		files: append([]soundCloudLocalFile(nil), files...),
+		used:  make([]bool, len(files)), exact: map[string][]int{}, idTitle: map[string][]int{},
+	}
+	for i, file := range m.files {
+		if key := normalizeTrackKey(file.Stem); key != "" {
+			m.exact[key] = append(m.exact[key], i)
+		}
+		if base, id, ok := splitSoundCloudFilenameID(file.Stem); ok {
+			key := normalizeTrackKey(base)
+			if key != "" {
+				m.idTitle[key+"\x00"+id] = append(m.idTitle[key+"\x00"+id], i)
+			}
+		}
+	}
+	return m
+}
+
+func (m *soundCloudLocalMatcher) consume(title, id string) bool {
+	key := normalizeTrackKey(title)
+	if key == "" {
+		return false
+	}
+	consume := func(indices []int) bool {
+		for _, i := range indices {
+			if !m.used[i] {
+				m.used[i] = true
+				return true
+			}
+		}
+		return false
+	}
+	if consume(m.exact[key]) {
+		return true
+	}
+	return consume(m.idTitle[key+"\x00"+strings.TrimSpace(id)])
+}
+
 type SoundCloudRemoteTrack = soundCloudRemoteTrack
 
 type soundCloudSyncEntry struct {
@@ -467,8 +517,10 @@ func buildSoundCloudPreflight(
 	mode SoundCloudMode,
 ) (SoundCloudPreflight, map[string]struct{}, map[string]struct{}, map[string]struct{}) {
 	localIndex := map[string]int{}
+	var localFiles []soundCloudLocalFile
 	if needsSoundCloudLocalIndex(remoteTracks, state, archiveKnownIDs, targetDir) {
-		localIndex = scanLocalMediaTitleIndex(targetDir)
+		localFiles = scanSoundCloudLocalFiles(targetDir)
+		localIndex = localFileTitleCounts(localFiles)
 	}
 
 	plan := planSoundCloudPreflightStage(soundCloudPlanStageInput{
@@ -476,6 +528,7 @@ func buildSoundCloudPreflight(
 		State:          state,
 		ArchiveKnownID: archiveKnownIDs,
 		LocalIndex:     localIndex,
+		LocalFiles:     localFiles,
 		TargetDir:      targetDir,
 		Mode:           mode,
 	})
@@ -595,13 +648,17 @@ func writeFilteredArchiveFile(originalPath string, removeIDs map[string]struct{}
 }
 
 func scanLocalMediaTitleIndex(targetDir string) map[string]int {
-	index := map[string]int{}
+	return localFileTitleCounts(scanSoundCloudLocalFiles(targetDir))
+}
+
+func scanSoundCloudLocalFiles(targetDir string) []soundCloudLocalFile {
+	files := []soundCloudLocalFile{}
 	root := strings.TrimSpace(targetDir)
 	if root == "" {
-		return index
+		return files
 	}
 	if _, err := os.Stat(root); err != nil {
-		return index
+		return files
 	}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -619,17 +676,46 @@ func scanLocalMediaTitleIndex(targetDir string) map[string]int {
 			return nil
 		}
 		stem := strings.TrimSpace(strings.TrimSuffix(name, ext))
-		key := normalizeTrackKey(stem)
-		if key == "" {
+		if normalizeTrackKey(stem) == "" {
 			return nil
 		}
-		index[key]++
+		files = append(files, soundCloudLocalFile{Stem: stem})
 		return nil
 	})
 	if err != nil {
-		return index
+		return files
+	}
+	return files
+}
+
+func localFileTitleCounts(files []soundCloudLocalFile) map[string]int {
+	index := make(map[string]int, len(files))
+	for _, file := range files {
+		if key := normalizeTrackKey(file.Stem); key != "" {
+			index[key]++
+		}
 	}
 	return index
+}
+
+func splitSoundCloudFilenameID(stem string) (string, string, bool) {
+	trimmed := strings.TrimSpace(stem)
+	if len(trimmed) < 4 || !strings.HasSuffix(trimmed, "]") {
+		return trimmed, "", false
+	}
+	open := strings.LastIndex(trimmed, "[")
+	if open < 0 || open == len(trimmed)-2 {
+		return trimmed, "", false
+	}
+	id := trimmed[open+1 : len(trimmed)-1]
+	if strings.Trim(id, "0123456789") != "" {
+		return trimmed, "", false
+	}
+	base := strings.TrimSpace(trimmed[:open])
+	if base == "" {
+		return trimmed, "", false
+	}
+	return base, id, true
 }
 
 func isMediaExt(ext string) bool {
