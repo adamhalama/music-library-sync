@@ -61,6 +61,24 @@ func TestTagsFromFilenameWithoutSeparator(t *testing.T) {
 	}
 }
 
+func TestSoundCloudFilenameIDFallbackUsesMatchingIDOnly(t *testing.T) {
+	tags := TagsFromFilename("/x/Artist - Track [123].m4a")
+	stripSoundCloudFilenameID(&tags, "soundcloud", "123")
+	if tags.Title != "Track" || tags.Artist != "Artist" {
+		t.Fatalf("expected matching ID suffix to stay out of title, got %+v", tags)
+	}
+	other := TagsFromFilename("/x/Artist - Track [999].m4a")
+	stripSoundCloudFilenameID(&other, "soundcloud", "123")
+	if other.Title != "Track [999]" {
+		t.Fatalf("mismatched ID suffix changed title, got %+v", other)
+	}
+	legitimate := TagsFromFilename("/x/Artist - Track [123].m4a")
+	stripSoundCloudFilenameID(&legitimate, "spotify", "123")
+	if legitimate.Title != "Track [123]" {
+		t.Fatalf("non-SoundCloud title changed, got %+v", legitimate)
+	}
+}
+
 func TestFFProbeTagReaderUsesRunnerAndStatSize(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "Fluke - Zion.mp3")

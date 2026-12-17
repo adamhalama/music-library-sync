@@ -158,6 +158,51 @@ func TestSCDLPlanProviderBuildClassifiesRowsAndDefaultSelection(t *testing.T) {
 	}
 }
 
+func TestSCDLPlanProviderMatchesSuppliedIDFilename(t *testing.T) {
+	tmp := t.TempDir()
+	targetDir := filepath.Join(tmp, "target")
+	stateDir := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "Track [123].mp3"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source := config.Source{
+		ID: "sc-plan-id", Type: config.SourceTypeSoundCloud, Enabled: true,
+		TargetDir: targetDir, URL: "https://soundcloud.com/user", StateFile: "tracks.sync.scdl",
+		Adapter: config.AdapterSpec{Kind: "scdl"},
+	}
+	cfg := config.Config{Version: 1, Defaults: config.Defaults{StateDir: stateDir, ArchiveFile: "archive.txt"}, Sources: []config.Source{source}}
+	if err := os.WriteFile(filepath.Join(stateDir, source.StateFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, source.ID+".archive.txt"), []byte("soundcloud 123\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	original := enumerateSoundCloudTracksWithLimitFn
+	t.Cleanup(func() { enumerateSoundCloudTracksWithLimitFn = original })
+	enumerateSoundCloudTracksWithLimitFn = func(context.Context, config.Source, int) ([]soundCloudRemoteTrack, error) {
+		return []soundCloudRemoteTrack{{ID: "123", Title: "Track"}}, nil
+	}
+	plan, err := (NewSCDLPlanProvider()).BuildWithTracksAndLocalIndex(
+		context.Background(), cfg, source, SyncOptions{Plan: true, PlanLimit: 10},
+		[]soundCloudRemoteTrack{{ID: "123", Title: "Track"}},
+		map[string]int{"track 123": 1},
+		[]SoundCloudLocalFile{{Stem: "Track [123]"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := plan.Rows()
+	if len(rows) != 1 || rows[0].Status != PlanRowAlreadyDownloaded {
+		t.Fatalf("expected cached ID filename to be already downloaded, got %+v", rows)
+	}
+}
+
 func TestSCDLPlanProviderAppliesSelectionUsesTempSyncAndFiltersSelectedKnownGap(t *testing.T) {
 	tmp := t.TempDir()
 	targetDir := filepath.Join(tmp, "target")
