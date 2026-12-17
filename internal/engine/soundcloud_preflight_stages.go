@@ -96,11 +96,9 @@ func loadSoundCloudLocalIndexStage(input soundCloudLocalIndexStageInput) (soundC
 	}
 
 	if input.UseCache {
-		if cached, hit := loadLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature); hit {
+		if cached, files, hit := loadLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature); hit {
 			result.Index = cached
-			// The compact cache predates ID-aware matching. Re-read just the
-			// filenames so a title plus a mismatched trailing ID cannot match.
-			result.Files = scanSoundCloudLocalFiles(input.TargetDir)
+			result.Files = files
 			result.CacheHit = true
 			return result, nil
 		}
@@ -110,7 +108,7 @@ func loadSoundCloudLocalIndexStage(input soundCloudLocalIndexStageInput) (soundC
 	result.Index = localFileTitleCounts(result.Files)
 	result.Scanned = true
 	if input.UseCache {
-		storeLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature, result.Index)
+		storeLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature, result.Index, result.Files)
 	}
 	return result, nil
 }

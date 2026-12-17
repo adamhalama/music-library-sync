@@ -385,6 +385,9 @@ func TestLoadSoundCloudLocalIndexStageUsesCacheWhenValid(t *testing.T) {
 	if second.Index["track one"] != 1 {
 		t.Fatalf("expected cached index key for track one, got %+v", second.Index)
 	}
+	if len(second.Files) != 1 || second.Files[0].Stem != "Track One" {
+		t.Fatalf("expected cached filename data on cache hit, got %+v", second.Files)
+	}
 }
 
 func TestLoadSoundCloudLocalIndexStageRebuildsOnSignatureChange(t *testing.T) {
