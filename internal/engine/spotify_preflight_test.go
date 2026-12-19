@@ -291,3 +291,19 @@ func TestBuildSpotifyPreflightMatchesUnicodeFoldedLocalTrack(t *testing.T) {
 		t.Fatalf("expected existing/backfill match, existing=%v backfills=%+v", existing, backfills)
 	}
 }
+
+func TestBuildSpotifyPreflightIgnoresEmptyMedia(t *testing.T) {
+	target := t.TempDir()
+	stageTestWrite(t, filepath.Join(target, "First.mp3"), "")
+	stageTestWrite(t, filepath.Join(target, "Second.flac"), "")
+	tracks := []spotifyRemoteTrack{{ID: "1abc234def", Title: "First"}, {ID: "2abc234def", Title: "Second"}}
+	state := spotifySyncState{
+		KnownIDs: map[string]struct{}{tracks[0].ID: {}},
+		Entries:  map[string]spotifyStateEntry{tracks[0].ID: {LocalPath: "First.mp3"}},
+	}
+
+	_, _, _, planned, existing, backfills := buildSpotifyPreflight(tracks, state, target, SoundCloudModeScanGaps)
+	if len(planned) != 2 || len(existing) != 0 || len(backfills) != 0 {
+		t.Fatalf("empty files counted as downloads: planned=%v existing=%v backfills=%v", planned, existing, backfills)
+	}
+}

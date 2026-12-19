@@ -83,9 +83,11 @@ func TestDeemixDownloadStaging(t *testing.T) {
 		name           string
 		result         ExecResult
 		clash          bool
+		emptyClash     bool
 		cancel         bool
 		wholeURL       bool
 		noMedia        bool
+		emptyMedia     bool
 		publishFailure bool
 	}{
 		{name: "complete"},
@@ -93,10 +95,12 @@ func TestDeemixDownloadStaging(t *testing.T) {
 		{name: "reported failure", result: ExecResult{StdoutTail: "Enter your ARL:"}},
 		{name: "interrupt", cancel: true},
 		{name: "clash continues playlist", clash: true},
+		{name: "empty destination", clash: true, emptyClash: true},
 		{name: "whole URL fallback", wholeURL: true},
 		{name: "whole URL fallback with clash", wholeURL: true, clash: true},
 		{name: "whole URL fallback with publication failure", wholeURL: true, publishFailure: true},
 		{name: "no media", noMedia: true},
+		{name: "empty media", emptyMedia: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -127,8 +131,12 @@ func TestDeemixDownloadStaging(t *testing.T) {
 			rel := filepath.Join("Artist", "Album", "track.flac")
 			final := filepath.Join(target, rel)
 			nextRel := filepath.Join("Artist", "Album", "next.flac")
+			existing := "existing audio"
+			if test.emptyClash {
+				existing = ""
+			}
 			if test.clash {
-				stageTestWrite(t, final, "existing audio")
+				stageTestWrite(t, final, existing)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -144,7 +152,9 @@ func TestDeemixDownloadStaging(t *testing.T) {
 					stageTestWrite(t, filepath.Join(target, "Blocked"), "blocking file")
 					stageTestWrite(t, filepath.Join(spec.Args[2], "Blocked", "bad.flac"), "bad download bytes")
 				}
-				if !test.noMedia {
+				if test.emptyMedia {
+					stageTestWrite(t, filepath.Join(spec.Args[2], rel), "")
+				} else if !test.noMedia {
 					stageTestWrite(t, filepath.Join(spec.Args[2], rel), "download bytes")
 				}
 				stageTestWrite(t, filepath.Join(spec.Args[2], "Artist", "Album", "track.lrc"), "lyrics")
@@ -177,8 +187,11 @@ func TestDeemixDownloadStaging(t *testing.T) {
 				}
 				stageTestAbsent(t, statePath)
 			case test.clash:
-				if result.Succeeded != 1 || result.Failed != 0 || err != nil || stageTestRead(t, final) != "existing audio" {
+				if result.Succeeded != 1 || result.Failed != 0 || err != nil || stageTestRead(t, final) != existing {
 					t.Fatalf("unexpected clash result: %+v, %v, %+v", result, err, events.events)
+				}
+				if test.emptyClash && !stageTestEvent(events.events, output.LevelWarn, "empty destination") {
+					t.Fatal("expected a warning about the empty destination")
 				}
 				if test.wholeURL {
 					stageTestAbsent(t, statePath)
@@ -200,11 +213,12 @@ func TestDeemixDownloadStaging(t *testing.T) {
 				}) {
 					t.Fatal("expected one skipped clash in the source summary")
 				}
-			case test.noMedia:
+			case test.noMedia || test.emptyMedia:
 				if result.Failed != 1 || err != nil || !stageTestEvent(events.events, output.LevelError, "deemix did not publish a media file") {
 					t.Fatalf("expected failure without media: %+v, %v", result, err)
 				}
 				stageTestAbsent(t, final)
+				stageTestAbsent(t, filepath.Join(filepath.Dir(final), "track.lrc"))
 				stageTestAbsent(t, statePath)
 			case test.cancel:
 				if !errors.Is(err, ErrInterrupted) || !result.Interrupted {

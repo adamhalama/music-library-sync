@@ -356,61 +356,88 @@ func (s *Syncer) runSpotifyDeemix(
 			continue
 		}
 
-		if execResult.ExitCode != 0 {
+		failTrack := func(message, reason string) {
 			sourceFailed = true
-			sourceFailureMessage = fmt.Sprintf("[%s] command failed with exit code %d", source.ID, execResult.ExitCode)
+			label := trackLabel
+			if label == "" {
+				label = deemixTrackDisplayName(execResult)
+			}
+			if label == "" {
+				label = trackID
+			}
+			sourceFailureMessage = fmt.Sprintf("[%s] %s (%s)", source.ID, message, reason)
+			if label != "" {
+				sourceFailureMessage += " - " + label
+			}
+			if sourceFailureDetails == nil {
+				sourceFailureDetails = make(map[string]any)
+			}
+			sourceFailureDetails["track_id"] = trackID
+			sourceFailureDetails["reason"] = reason
+			s.emitSpotifyDeemixTrackFailure(flow, source, trackID, label, idx+1, len(plannedTrackIDs), reason)
+		}
+		if execResult.ExitCode != 0 {
 			sourceFailureDetails = buildExecFailureDetails(source, spec, execResult)
-			s.emitSpotifyDeemixTrackFailure(flow, source, trackID, trackLabel, idx+1, len(plannedTrackIDs), fmt.Sprintf("exit-%d", execResult.ExitCode))
+			failTrack(fmt.Sprintf("command failed with exit code %d", execResult.ExitCode),
+				deemixFailureReason(execResult, fmt.Sprintf("exit-%d", execResult.ExitCode)))
 			break
 		}
 		if failed, reason := deemixReportedFailure(execResult); failed {
-			sourceFailed = true
-			sourceFailureMessage = fmt.Sprintf(
-				"[%s] deemix reported runtime failure despite exit code 0 (%s); check Spotify app credentials/quota and consider fallback to spotdl for this source",
-				source.ID,
-				reason,
-			)
 			sourceFailureDetails = buildExecFailureDetails(source, spec, execResult)
-			s.emitSpotifyDeemixTrackFailure(flow, source, trackID, trackLabel, idx+1, len(plannedTrackIDs), reason)
+			failTrack("deemix reported runtime failure despite exit code 0", reason)
 			break
 		}
 
 		files, err := stage.stagedFiles()
 		if err != nil {
-			sourceFailed = true
-			sourceFailureMessage = fmt.Sprintf("[%s] read staged deemix downloads: %v", source.ID, err)
+			failTrack(fmt.Sprintf("read staged deemix downloads: %v", err), "stage-read-failed")
 			break
 		}
 		localPath := ""
 		mediaCount, mediaClashes := 0, 0
+		noMediaReason := "no-media"
 		var publicationErr error
+		var sidecars []string
 		display := trackLabel
 		if display == "" {
 			display = trackID
 		}
 		for _, rel := range files {
-			media := isMediaExt(strings.ToLower(filepath.Ext(rel)))
-			if media {
-				mediaCount++
+			if !isMediaExt(strings.ToLower(filepath.Ext(rel))) {
+				sidecars = append(sidecars, rel)
+				continue
 			}
-			_, err := stage.publish(rel, rel)
-			if media && errors.Is(err, os.ErrExist) {
+			mediaCount++
+			// An empty output would both mark the track done and occupy
+			// the destination on every subsequent attempt.
+			info, err := os.Lstat(filepath.Join(stage.dir, rel))
+			if err == nil {
+				if info.Size() == 0 {
+					noMediaReason = "empty-media"
+					continue
+				}
+				_, err = stage.publish(rel, rel)
+			}
+			if errors.Is(err, os.ErrExist) {
 				mediaClashes++
 				name := display
 				if name == "" {
 					name = rel
 				}
-				s.stageWarning(source.ID, fmt.Errorf("deemix %s: destination already exists: %q", name, filepath.Join(stage.target, rel)))
+				dest := filepath.Join(stage.target, rel)
+				warning := fmt.Sprintf("deemix %s: destination already exists: %q", name, dest)
+				if existing, err := os.Lstat(dest); err == nil && existing.Mode().IsRegular() && existing.Size() == 0 {
+					warning += " (empty destination, skipped without overwriting)"
+				}
+				s.stageWarning(source.ID, errors.New(warning))
 				continue
 			}
 			if err != nil {
-				if media {
-					publicationErr = errors.Join(publicationErr, fmt.Errorf("%s: %w", rel, err))
-				}
+				publicationErr = errors.Join(publicationErr, fmt.Errorf("%s: %w", rel, err))
 				s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
 				continue
 			}
-			if media && localPath == "" {
+			if localPath == "" {
 				localPath = filepath.ToSlash(rel)
 			}
 		}
@@ -425,9 +452,19 @@ func (s *Syncer) runSpotifyDeemix(
 				}
 				continue
 			}
-			sourceFailed = true
-			sourceFailureMessage = fmt.Sprintf("[%s] deemix did not publish a media file", source.ID)
+			if publicationErr != nil {
+				noMediaReason = "publication-failed"
+			} else {
+				noMediaReason = deemixFailureReason(execResult, noMediaReason)
+			}
+			failTrack("deemix did not publish a media file", noMediaReason)
 			break
+		}
+
+		for _, rel := range sidecars {
+			if _, err := stage.publish(rel, rel); err != nil {
+				s.stageWarning(source.ID, fmt.Errorf("staged file %s: %w", rel, err))
+			}
 		}
 
 		if trackID != "" {
@@ -816,6 +853,17 @@ func deemixReportedFailure(execResult ExecResult) (bool, string) {
 	default:
 		return false, ""
 	}
+}
+
+// A country warning may precede a successful alternative download. Only
+// classify it after the command or media publication has actually failed.
+func deemixFailureReason(result ExecResult, fallback string) string {
+	for _, tail := range []string{result.StdoutTail, result.StderrTail} {
+		if strings.Contains(strings.ToLower(tail), "can't stream the track from your current country") {
+			return "country-restricted"
+		}
+	}
+	return fallback
 }
 
 func deemixReportedTrackUnavailable(execResult ExecResult) (bool, string) {

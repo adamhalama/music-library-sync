@@ -101,6 +101,7 @@ Commands:
   tui
   doctor
   sync
+  audit spotify
   validate
   migrate
   init
@@ -170,6 +171,36 @@ Global flags:
 - `udl rekordbox analyse`: analyse selected collection tracks; see the analysis section below.
 - `udl rekordbox snapshot` and `udl rekordbox changes` inventory the library and report which changes are visible to the local update counter.
 - Rekordbox sorts Date Added by `created_at`; RBxport sorts by the day only (`StockDate`) and breaks ties by database row order, so tracks imported on the same day in another order keep that order in RBxport.
+
+### Audit Spotify downloads
+
+```bash
+udl audit spotify
+udl audit spotify --source favorites --json --verbose
+```
+
+This offline check reads saved Spotify IDs and local files for configured Spotify
+sources, including disabled ones and legacy spotDL records. It never runs a
+downloader, changes state, or checks current playlist membership or availability.
+The report includes track names and IDs. Keep it private.
+
+Each source gets a summary. By default the command lists discrepancies with their
+reasons. Use `--verbose` for every record, `--quiet` for totals, or `--json` for one
+JSON object per line. A failed read or invalid record returns a nonzero exit code.
+A completed scan with discrepancies exits successfully.
+
+- **present** means a nonempty file at the saved path, a matching Spotify ID in
+  an MP3 tag, or a unique normalized filename match. The reason identifies which.
+- **moved** means a candidate exists elsewhere in the source folder.
+- **ambiguous** means files or records compete, or the embedded ID conflicts.
+- **missing** means no matching file was found. A renamed, untagged file may
+  still exist. **unknown** means the record lacks reliable evidence or has an unsafe path.
+
+A filename alone cannot confirm a recording. Review candidates before any retry.
+A failed deemix track with no published audio stays eligible for the next sync
+that selects it. A full `--scan-gaps` plan includes older missing tracks that
+break-on-existing can skip. Country restrictions appear as `country-restricted`
+when deemix reports one and the attempt fails. Catalog misses remain skips.
 
 ### Rekordbox analysis
 

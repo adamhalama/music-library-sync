@@ -685,8 +685,8 @@ func scanLocalMediaTitlePathIndex(root string) map[string][]string {
 			return nil
 		}
 		name := d.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if !isMediaExt(ext) {
+		ext := filepath.Ext(name)
+		if !isMediaExt(strings.ToLower(ext)) || !spotifyMediaPresent(mediaPath) {
 			return nil
 		}
 		stem := strings.TrimSpace(strings.TrimSuffix(name, ext))
@@ -739,13 +739,14 @@ func spotifyStateTrackPresent(targetDir string, entry spotifyStateEntry, consume
 	if fileops.IsInStagingDir(abs) {
 		return false
 	}
-	info, err := os.Stat(abs)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if !isMediaExt(strings.ToLower(filepath.Ext(abs))) {
+	if !isMediaExt(strings.ToLower(filepath.Ext(abs))) || !spotifyMediaPresent(abs) {
 		return false
 	}
 	consumed[localPath] = struct{}{}
 	return true
+}
+
+func spotifyMediaPresent(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }

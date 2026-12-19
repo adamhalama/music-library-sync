@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -119,20 +120,7 @@ func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigratio
 		}
 	}
 	if strings.EqualFold(filepath.Ext(path), ".mp3") {
-		// ffprobe does not expose the ID3 WOAS frame used by spotDL.
-		tag, err := id3.Open(path, id3.Options{Parse: true, ParseFrames: []string{"WOAS"}})
-		if err != nil {
-			// ffprobe may read files with old ID3 tags that the ID3 reader
-			// cannot handle. Other tag evidence remains available.
-			if tag != nil {
-				_ = tag.Close()
-			}
-		} else {
-			defer tag.Close()
-			if frame, ok := tag.GetLastFrame("WOAS").(id3.UnknownFrame); ok {
-				local.ID = spotifyMigrationTagID(string(bytes.Trim(frame.Body, "\x00")))
-			}
-		}
+		local.ID, _ = spotifyMP3TrackID(path)
 	}
 	if local.ID == "" {
 		for _, key := range []string{"woas", "----:spotdl:woas", "spotify", "spotify_url", "spotify_id", "purl", "url", "website", "comment"} {
@@ -146,6 +134,26 @@ func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigratio
 		}
 	}
 	return local, nil
+}
+
+// spotDL stores the original Spotify URL in WOAS, which ffprobe omits.
+// Older or missing ID3 tags leave other matching evidence available.
+func spotifyMP3TrackID(path string) (string, error) {
+	// A malformed or unsupported header can fail before the tag takes
+	// ownership of the file. Close the descriptor even on that path.
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	tag, err := id3.ParseReader(file, id3.Options{Parse: true, ParseFrames: []string{"WOAS"}})
+	if err != nil {
+		return "", nil
+	}
+	if frame, ok := tag.GetLastFrame("WOAS").(id3.UnknownFrame); ok {
+		return spotifyMigrationTagID(string(bytes.Trim(frame.Body, "\x00"))), nil
+	}
+	return "", nil
 }
 
 var (
