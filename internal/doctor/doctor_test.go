@@ -486,10 +486,10 @@ func TestDoctorSpotifyDeemixReportsMissingARLAndCredentials(t *testing.T) {
 	}
 
 	report := checker.Check(context.Background(), spotifyDeemixConfig())
-	if !hasErrorContaining(report, "require Deezer ARL") {
+	if !hasErrorContaining(report, "UDL_DEEMIX_ARL") {
 		t.Fatalf("expected deemix ARL auth error, got %+v", report.Checks)
 	}
-	if !hasErrorContaining(report, "require Spotify app credentials") {
+	if !hasErrorContaining(report, "UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET") {
 		t.Fatalf("expected spotify credentials auth error, got %+v", report.Checks)
 	}
 	if !hasWarnContaining(report, "upstream transport may use insecure request paths") {
@@ -512,7 +512,7 @@ func TestDoctorSpotifyDeemixAuthChecksPassWhenCredentialsPresent(t *testing.T) {
 	}
 
 	report := checker.Check(context.Background(), spotifyDeemixConfig())
-	if hasErrorContaining(report, "require Deezer ARL") || hasErrorContaining(report, "require Spotify app credentials") {
+	if hasErrorContaining(report, "UDL_DEEMIX_ARL") || hasErrorContaining(report, "UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET") {
 		t.Fatalf("did not expect deemix auth errors, got %+v", report.Checks)
 	}
 	if !hasInfoContaining(report, "Deezer ARL is available") {
