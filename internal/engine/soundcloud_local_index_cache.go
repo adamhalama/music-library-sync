@@ -12,57 +12,59 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
-const soundCloudLocalIndexCacheSchema = 2
+const soundCloudLocalIndexCacheSchema = 3
 
 type soundCloudLocalIndexCacheRecord struct {
-	Schema          int            `json:"schema"`
-	SourceID        string         `json:"source_id"`
-	TargetDir       string         `json:"target_dir"`
-	TargetSignature string         `json:"target_signature"`
-	Index           map[string]int `json:"index"`
-	IntegrityHash   string         `json:"integrity_hash"`
+	Schema          int                   `json:"schema"`
+	SourceID        string                `json:"source_id"`
+	TargetDir       string                `json:"target_dir"`
+	TargetSignature string                `json:"target_signature"`
+	Index           map[string]int        `json:"index"`
+	Files           []soundCloudLocalFile `json:"files"`
+	IntegrityHash   string                `json:"integrity_hash"`
 }
 
 type soundCloudLocalIndexCachePayload struct {
-	Schema          int            `json:"schema"`
-	SourceID        string         `json:"source_id"`
-	TargetDir       string         `json:"target_dir"`
-	TargetSignature string         `json:"target_signature"`
-	Index           map[string]int `json:"index"`
+	Schema          int                   `json:"schema"`
+	SourceID        string                `json:"source_id"`
+	TargetDir       string                `json:"target_dir"`
+	TargetSignature string                `json:"target_signature"`
+	Index           map[string]int        `json:"index"`
+	Files           []soundCloudLocalFile `json:"files"`
 }
 
-func loadLocalIndexCache(stateDir string, sourceID string, targetDir string, signature string) (map[string]int, bool) {
+func loadLocalIndexCache(stateDir string, sourceID string, targetDir string, signature string) (map[string]int, []soundCloudLocalFile, bool) {
 	cachePath, err := localIndexCachePath(stateDir, sourceID)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	record := soundCloudLocalIndexCacheRecord{}
 	if err := json.Unmarshal(raw, &record); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	if record.Schema != soundCloudLocalIndexCacheSchema {
-		return nil, false
+		return nil, nil, false
 	}
 
 	normalizedTargetDir := filepath.Clean(strings.TrimSpace(targetDir))
 	if filepath.Clean(strings.TrimSpace(record.TargetDir)) != normalizedTargetDir {
-		return nil, false
+		return nil, nil, false
 	}
 	if strings.TrimSpace(record.SourceID) != strings.TrimSpace(sourceID) {
-		return nil, false
+		return nil, nil, false
 	}
 	if strings.TrimSpace(record.TargetSignature) == "" || strings.TrimSpace(record.TargetSignature) != strings.TrimSpace(signature) {
-		return nil, false
+		return nil, nil, false
 	}
-	if len(record.Index) == 0 {
-		return nil, false
+	if len(record.Index) == 0 || len(record.Files) == 0 {
+		return nil, nil, false
 	}
 
 	expectedHash, err := localIndexCacheHash(soundCloudLocalIndexCachePayload{
@@ -71,23 +73,24 @@ func loadLocalIndexCache(stateDir string, sourceID string, targetDir string, sig
 		TargetDir:       record.TargetDir,
 		TargetSignature: record.TargetSignature,
 		Index:           record.Index,
+		Files:           record.Files,
 	})
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	if expectedHash != strings.TrimSpace(record.IntegrityHash) {
-		return nil, false
+		return nil, nil, false
 	}
 
 	out := make(map[string]int, len(record.Index))
 	for key, count := range record.Index {
 		out[key] = count
 	}
-	return out, true
+	return out, append([]soundCloudLocalFile(nil), record.Files...), true
 }
 
-func storeLocalIndexCache(stateDir string, sourceID string, targetDir string, signature string, index map[string]int) {
-	if len(index) == 0 {
+func storeLocalIndexCache(stateDir string, sourceID string, targetDir string, signature string, index map[string]int, files []soundCloudLocalFile) {
+	if len(index) == 0 || len(files) == 0 {
 		return
 	}
 	cachePath, err := localIndexCachePath(stateDir, sourceID)
@@ -106,6 +109,7 @@ func storeLocalIndexCache(stateDir string, sourceID string, targetDir string, si
 		TargetDir:       normalizedTargetDir,
 		TargetSignature: strings.TrimSpace(signature),
 		Index:           map[string]int{},
+		Files:           append([]soundCloudLocalFile(nil), files...),
 	}
 	for key, count := range index {
 		payload.Index[key] = count
@@ -121,6 +125,7 @@ func storeLocalIndexCache(stateDir string, sourceID string, targetDir string, si
 		TargetDir:       payload.TargetDir,
 		TargetSignature: payload.TargetSignature,
 		Index:           payload.Index,
+		Files:           payload.Files,
 		IntegrityHash:   hash,
 	}
 	encoded, err := json.MarshalIndent(record, "", "  ")

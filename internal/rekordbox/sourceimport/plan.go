@@ -230,12 +230,14 @@ func BuildPlan(ctx context.Context, in Input) (Plan, error) {
 				row.Status = StatusImport
 				if in.TagReader == nil {
 					tags := TagsFromFilename(track.Path)
+					stripSoundCloudFilenameID(&tags, in.SourceType, track.ID)
 					row.Tags = &tags
 				} else {
 					tags, err := in.TagReader.ReadTags(ctx, track.Path)
 					if err != nil {
 						return Plan{}, err
 					}
+					stripSoundCloudFilenameID(&tags, in.SourceType, track.ID)
 					row.Tags = &tags
 				}
 				if plan.GenreOverride != "" {
@@ -256,7 +258,7 @@ func BuildPlan(ctx context.Context, in Input) (Plan, error) {
 	plan.Summary.LocalNotRemote = in.LocalNotRemote
 	for _, row := range plan.Rows {
 		if row.Tags != nil && row.Tags.Source == TagSourceFilename {
-			plan.Warnings = append(plan.Warnings, "ffprobe not found; new tracks get title/artist from their file names only")
+			plan.Warnings = append(plan.Warnings, "new tracks get title/artist from filename fallback")
 			break
 		}
 	}

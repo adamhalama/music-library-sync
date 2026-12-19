@@ -181,6 +181,9 @@ func ParseFFProbeJSON(payload []byte, path string) (Tags, error) {
 	fallback := TagsFromFilename(path)
 	if tags.Title == "" {
 		tags.Title = fallback.Title
+		// Mark the title as filename-derived so source-specific cleanup does not
+		// alter a legitimate title that was present in embedded metadata.
+		tags.Source = TagSourceFilename
 	}
 	if tags.Artist == "" {
 		tags.Artist = fallback.Artist
@@ -198,6 +201,39 @@ func TagsFromFilename(path string) Tags {
 		tags.Title = strings.TrimSpace(title)
 	}
 	return tags
+}
+
+// stripSoundCloudFilenameID removes the ID suffix only when it agrees with
+// the remote track. This keeps a legitimate numeric title and a filename from
+// another track intact while keeping an untagged SoundCloud import readable.
+func stripSoundCloudFilenameID(tags *Tags, sourceType, trackID string) {
+	if tags == nil || tags.Source != TagSourceFilename || strings.TrimSpace(sourceType) != "soundcloud" {
+		return
+	}
+	base, suffix, ok := splitTrailingNumericID(tags.Title)
+	if ok && suffix == strings.TrimSpace(trackID) {
+		tags.Title = base
+	}
+}
+
+func splitTrailingNumericID(raw string) (string, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasSuffix(trimmed, "]") {
+		return trimmed, "", false
+	}
+	open := strings.LastIndex(trimmed, "[")
+	if open <= 0 || open == len(trimmed)-2 {
+		return trimmed, "", false
+	}
+	suffix := trimmed[open+1 : len(trimmed)-1]
+	if strings.Trim(suffix, "0123456789") != "" {
+		return trimmed, "", false
+	}
+	base := strings.TrimSpace(trimmed[:open])
+	if base == "" {
+		return trimmed, "", false
+	}
+	return base, suffix, true
 }
 
 func leadingInt(raw string) int {

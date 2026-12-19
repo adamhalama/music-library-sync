@@ -164,7 +164,7 @@ func TestConfigMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	before.Sources[2].Adapter.ExtraArgs = []string{}
-	if !reflect.DeepEqual(before.Sources, after.Sources) || after.Version != 2 || after.Sources[1].NameFormats(after.Defaults) != (SCDLNames{}) || *after.Sources[0].NameFormats(after.Defaults).NameFormat != "{title} [{id}]" {
+	if !reflect.DeepEqual(before.Sources, after.Sources) || after.Version != 2 || after.Sources[1].NameFormats(after.Defaults) != (SCDLNames{}) || *after.Sources[0].NameFormats(after.Defaults).NameFormat != "{title} [{id}]" || *after.Sources[0].NameFormats(after.Defaults).PlaylistNameFormat != "{playlist[title]}_{title} [{id}]" {
 		t.Fatalf("unexpected changes: %s", raw)
 	}
 	if err := MigrateV2(path, false, io.Discard, nil); err == nil {

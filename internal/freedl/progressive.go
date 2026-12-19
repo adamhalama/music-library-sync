@@ -139,6 +139,7 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 	localPathByRemoteID := map[string]string{}
 	localReady := false
 	localTitleCounts := map[string]int{}
+	var localFilenameRecords []engine.SoundCloudLocalFile
 	var localErr error
 	localProbeReady := make(chan struct{})
 	var localProbeReadyOnce sync.Once
@@ -370,6 +371,12 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 		}
 		mu.Lock()
 		localTitleCounts = titleCounts
+		localFilenameRecords = make([]engine.SoundCloudLocalFile, 0, len(files))
+		for _, file := range files {
+			name := filepath.Base(file.Path)
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			localFilenameRecords = append(localFilenameRecords, engine.SoundCloudLocalFile{Stem: stem})
+		}
 		localReady = true
 		updated := make([]PlanRow, 0, len(rows))
 		for idx := range rows {
@@ -478,6 +485,7 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 		engine.SyncOptions{PlanLimit: job.PlanLimit},
 		tracks,
 		localTitleCounts,
+		localFilenameRecords,
 	)
 	if err != nil {
 		fail(err)

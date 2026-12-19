@@ -98,6 +98,27 @@ func TestBuildSoundCloudPreflightScanMode(t *testing.T) {
 	}
 }
 
+func TestSoundCloudLocalFilenameIDMatching(t *testing.T) {
+	matcher := newSoundCloudLocalMatcher([]soundCloudLocalFile{
+		{Stem: "Track [123]"},
+		{Stem: "Track [999]"},
+		{Stem: "Mix_Track [123]"},
+	})
+	if !matcher.consume("Track", "123") {
+		t.Fatal("matching SoundCloud ID filename was not consumed")
+	}
+	if matcher.consume("Track", "123") {
+		t.Fatal("a mismatched ID filename was treated as the requested track")
+	}
+	if matcher.consume("Track", "456") {
+		t.Fatal("a playlist filename was treated as a title-only match")
+	}
+	legitimate := newSoundCloudLocalMatcher([]soundCloudLocalFile{{Stem: "Track [123]"}})
+	if !legitimate.consume("Track [123]", "456") {
+		t.Fatal("a legitimate title containing a numeric bracket was rejected")
+	}
+}
+
 func TestBuildSoundCloudPreflightUsesArchiveWhenSyncMissing(t *testing.T) {
 	tmp := t.TempDir()
 	targetDir := filepath.Join(tmp, "target")
@@ -363,6 +384,9 @@ func TestLoadSoundCloudLocalIndexStageUsesCacheWhenValid(t *testing.T) {
 	}
 	if second.Index["track one"] != 1 {
 		t.Fatalf("expected cached index key for track one, got %+v", second.Index)
+	}
+	if len(second.Files) != 1 || second.Files[0].Stem != "Track One" {
+		t.Fatalf("expected cached filename data on cache hit, got %+v", second.Files)
 	}
 }
 

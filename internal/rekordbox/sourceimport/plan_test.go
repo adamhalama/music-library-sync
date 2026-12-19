@@ -91,6 +91,26 @@ func TestBuildPlanOrdersOldestFirstAndKeepsOrderedTimestamps(t *testing.T) {
 	}
 }
 
+func TestBuildPlanSoundCloudFilenameFallbackHidesOnlyMatchingID(t *testing.T) {
+	in := baseInput(t, []SourceTrack{
+		{Position: 1, ID: "123", Title: "Track", Path: "/music/src/Artist - Track [123].m4a"},
+		{Position: 2, ID: "456", Title: "Other", Path: "/music/src/Artist - Other [999].m4a"},
+	}, nil)
+	in.SourceType = "soundcloud"
+	in.TagReader = nil
+	plan, err := BuildPlan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsByPosition(plan)
+	if rows[1].Tags == nil || rows[1].Tags.Title != "Track" {
+		t.Fatalf("matching SoundCloud ID leaked into fallback title: %+v", rows[1].Tags)
+	}
+	if rows[2].Tags == nil || rows[2].Tags.Title != "Other [999]" {
+		t.Fatalf("mismatched SoundCloud ID changed fallback title: %+v", rows[2].Tags)
+	}
+}
+
 func TestBuildPlanNewTrackInsideExistingRunFollowsPreviousTrack(t *testing.T) {
 	tracks := []SourceTrack{
 		{Position: 1, ID: "a", Title: "A", Path: "/music/src/A - A.mp3"},

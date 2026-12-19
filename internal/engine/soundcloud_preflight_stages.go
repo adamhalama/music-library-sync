@@ -79,6 +79,7 @@ type soundCloudLocalIndexStageInput struct {
 
 type soundCloudLocalIndexStageResult struct {
 	Index    map[string]int
+	Files    []soundCloudLocalFile
 	CacheHit bool
 	Scanned  bool
 }
@@ -95,17 +96,19 @@ func loadSoundCloudLocalIndexStage(input soundCloudLocalIndexStageInput) (soundC
 	}
 
 	if input.UseCache {
-		if cached, hit := loadLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature); hit {
+		if cached, files, hit := loadLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature); hit {
 			result.Index = cached
+			result.Files = files
 			result.CacheHit = true
 			return result, nil
 		}
 	}
 
-	result.Index = scanLocalMediaTitleIndex(input.TargetDir)
+	result.Files = scanSoundCloudLocalFiles(input.TargetDir)
+	result.Index = localFileTitleCounts(result.Files)
 	result.Scanned = true
 	if input.UseCache {
-		storeLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature, result.Index)
+		storeLocalIndexCache(input.StateDir, input.SourceID, input.TargetDir, signature, result.Index, result.Files)
 	}
 	return result, nil
 }
@@ -115,6 +118,7 @@ type soundCloudPlanStageInput struct {
 	State          soundCloudSyncState
 	ArchiveKnownID idSet
 	LocalIndex     map[string]int
+	LocalFiles     []soundCloudLocalFile
 	TargetDir      string
 	Mode           SoundCloudMode
 	AppendOnly     bool
@@ -131,6 +135,7 @@ func planSoundCloudPreflightStage(input soundCloudPlanStageInput) soundCloudPlan
 	knownGapIDs := map[string]struct{}{}
 	archiveGapIDs := map[string]struct{}{}
 	availableLocalTitles := copyTitleCountMap(input.LocalIndex)
+	localMatcher := newSoundCloudLocalMatcher(input.LocalFiles)
 
 	knownCount := 0
 	firstExisting := 0
@@ -154,9 +159,15 @@ func planSoundCloudPreflightStage(input soundCloudPlanStageInput) soundCloudPlan
 			if stateEntryHasLocalFile(entry.FilePath, input.TargetDir) {
 				hasLocal = true
 			}
-			if !hasLocal && consumeLocalTitleMatch(availableLocalTitles, track.Title) {
-				hasLocal = true
+			if !hasLocal {
+				if len(localMatcher.files) > 0 {
+					hasLocal = localMatcher.consume(track.Title, track.ID)
+				} else {
+					hasLocal = consumeLocalTitleMatch(availableLocalTitles, track.Title)
+				}
 			}
+		} else if len(localMatcher.files) > 0 {
+			hasLocal = localMatcher.consume(track.Title, track.ID)
 		} else if consumeLocalTitleMatch(availableLocalTitles, track.Title) {
 			hasLocal = true
 		}
