@@ -34,6 +34,9 @@ func TestPeerRecordSSH(t *testing.T) {
 			}
 			return json.NewEncoder(out).Encode(map[string]ProviderMapping{trackName: {ProviderID: "123"}})
 		}
+		if args[4] == prefix+"check-record --source 'archive'" {
+			return json.NewEncoder(out).Encode([]RecordResult{{RelativePath: trackName, WouldRecordID: "123"}})
+		}
 		if args[4] != prefix+"record --source 'archive'" {
 			t.Fatal(args[4])
 		}
@@ -56,8 +59,12 @@ func TestPeerRecordSSH(t *testing.T) {
 	if err != nil || ids[trackName].ProviderID != "123" {
 		t.Fatalf("ids: %v %v", ids, err)
 	}
-	results, err := peer.record(context.Background(), "archive", []RecordEntry{trackEntry()})
-	if err != nil || len(results) != 1 || results[0].RecordedID != "123" || calls != 3 {
+	preview, err := peer.record(context.Background(), "archive", []RecordEntry{trackEntry()}, true)
+	if err != nil || len(preview) != 1 || preview[0].WouldRecordID != "123" || preview[0].RecordedID != "" {
+		t.Fatalf("preview: %v %v", preview, err)
+	}
+	results, err := peer.record(context.Background(), "archive", []RecordEntry{trackEntry()}, false)
+	if err != nil || len(results) != 1 || results[0].RecordedID != "123" || calls != 4 {
 		t.Fatalf("result: %v %v calls %d", results, err, calls)
 	}
 }

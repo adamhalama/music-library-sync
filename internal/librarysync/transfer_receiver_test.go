@@ -17,6 +17,10 @@ func TestAppendRecordReceiverPaths(t *testing.T) {
 		{"matching only", matching, "123", 0},
 		{"matching first", matching + other, "", 1},
 		{"matching last", other + matching, "", 1},
+		{"other only", other, "", 1},
+		{"pathless only", "soundcloud 123\n", "", 1},
+		{"directory suffix", matching + "soundcloud 123 nested/new song.mp3/\n", "", 1},
+		{"dot suffix", matching + "soundcloud 123 nested/new song.mp3/.\n", "", 1},
 	} {
 		for _, side := range []string{"peer", "local"} {
 			t.Run(side+"/"+tc.name, func(t *testing.T) {

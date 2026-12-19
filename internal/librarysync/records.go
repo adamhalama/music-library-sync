@@ -29,6 +29,7 @@ type RecordEntry struct {
 type RecordResult struct {
 	RelativePath  string `json:"relative_path"`
 	RecordedID    string `json:"recorded_id,omitempty"`
+	WouldRecordID string `json:"would_record_id,omitempty"`
 	IDNotRecorded string `json:"id_not_recorded,omitempty"`
 }
 
@@ -99,17 +100,19 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMappi
 	if err != nil {
 		return nil, err
 	}
-	// An interrupted append leaves a partial last line; never read it as a mapping.
-	for _, name := range []string{folder.State, folder.Archive} {
-		if _, err := inspectRecord(name); err != nil {
-			return nil, fmt.Errorf("%s: %w", filepath.Base(name), err)
-		}
+	state, err := inspectRecord(folder.State)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Base(folder.State), err)
 	}
-	rows, err := engine.LoadSoundCloudStateRows(folder.State)
+	archiveFile, err := inspectRecord(folder.Archive)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Base(folder.Archive), err)
+	}
+	rows, err := engine.ParseSoundCloudStateRows(state.data)
 	if err != nil {
 		return nil, err
 	}
-	archive, err := engine.LoadSoundCloudArchiveIDs(folder.Archive)
+	archive, err := engine.ParseSoundCloudArchiveIDs(archiveFile.data)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +153,16 @@ func addUniqueMapping(index map[string]string, key, value string) {
 // RecordAppendOnly runs only on the receiver. Check both record boundaries
 // before the first append. A partial pair is safe to finish on the next run.
 func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry) []RecordResult {
+	return recordAppendOnly(cfg, sourceID, entries, false)
+}
+
+// PreviewAppendOnly checks the receiver's records before the files exist.
+// It does not create a source lock or write either record.
+func PreviewAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry) []RecordResult {
+	return recordAppendOnly(cfg, sourceID, entries, true)
+}
+
+func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry, dry bool) []RecordResult {
 	results := make([]RecordResult, len(entries))
 	for i, e := range entries {
 		results[i].RelativePath = e.RelativePath
@@ -185,14 +198,16 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 	if folder.State == folder.Archive || folder.State == lock || folder.Archive == lock {
 		return fail(errors.New("record paths overlap"))
 	}
-	release, busy, err := engine.TryLockSourceState(folder.State)
-	if busy {
-		return fail(errors.New("source busy"))
+	if !dry {
+		release, busy, err := engine.TryLockSourceState(folder.State)
+		if busy {
+			return fail(errors.New("source busy"))
+		}
+		if err != nil {
+			return fail(err)
+		}
+		defer release()
 	}
-	if err != nil {
-		return fail(err)
-	}
-	defer release()
 	state, err := inspectRecord(folder.State)
 	if err != nil {
 		return fail(err)
@@ -204,11 +219,11 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 	if state.info != nil && archive.info != nil && os.SameFile(state.info, archive.info) {
 		return fail(errors.New("record paths overlap"))
 	}
-	known, err := engine.LoadSoundCloudStateRows(folder.State)
+	known, err := engine.ParseSoundCloudStateRows(state.data)
 	if err != nil {
 		return fail(err)
 	}
-	archived, err := engine.LoadSoundCloudArchiveIDs(folder.Archive)
+	archived, err := engine.ParseSoundCloudArchiveIDs(archive.data)
 	if err != nil {
 		return fail(err)
 	}
@@ -232,7 +247,7 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 			results[i].IDNotRecorded = "ambiguous: ID appears for more than one path"
 			continue
 		}
-		absolute, err := l.verifyEntry(folder, e)
+		absolute, err := l.verifyEntry(folder, e, dry)
 		if err != nil {
 			results[i].IDNotRecorded = err.Error()
 			continue
@@ -241,7 +256,8 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 			results[i].IDNotRecorded = "conflict: path already recorded with another ID"
 			continue
 		}
-		if path, ok := recordedIDs[e.ProviderID]; ok {
+		path, knownID := recordedIDs[e.ProviderID]
+		if knownID {
 			if path == "" {
 				results[i].IDNotRecorded = "conflict: ID has conflicting or unresolved paths"
 				continue
@@ -250,7 +266,12 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 				results[i].IDNotRecorded = "conflict: ID already recorded for another path"
 				continue
 			}
-		} else {
+		}
+		if dry {
+			results[i].WouldRecordID = e.ProviderID
+			continue
+		}
+		if !knownID {
 			if err := state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
 				return fail(err)
 			}
@@ -270,7 +291,7 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 
 // recordRelative maps a state path to its library-relative name, or "".
 func (l *Library) recordRelative(folder appendFolder, raw string) string {
-	if raw == "" {
+	if raw == "" || strings.HasSuffix(raw, "/") || filepath.Base(raw) == "." {
 		return ""
 	}
 	if !filepath.IsAbs(raw) {
@@ -284,7 +305,7 @@ func (l *Library) recordRelative(folder appendFolder, raw string) string {
 	return rel
 }
 
-func (l *Library) verifyEntry(folder appendFolder, e RecordEntry) (string, error) {
+func (l *Library) verifyEntry(folder appendFolder, e RecordEntry, dry bool) (string, error) {
 	name := e.RelativePath
 	if !validProviderID(e.ProviderID) || !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
 		return "", errors.New("invalid provider ID or source path")
@@ -295,6 +316,9 @@ func (l *Library) verifyEntry(folder appendFolder, e RecordEntry) (string, error
 	}
 	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
 		return "", errors.New("path cannot be represented in state")
+	}
+	if dry {
+		return absolute, nil
 	}
 	ctx := context.Background()
 	f, err := l.local.DeleteStat(ctx, name)
@@ -317,6 +341,7 @@ func (l *Library) verifyEntry(folder appendFolder, e RecordEntry) (string, error
 type recordFile struct {
 	name string
 	info os.FileInfo
+	data []byte
 }
 
 func inspectRecord(name string) (recordFile, error) {
@@ -339,19 +364,13 @@ func inspectRecord(name string) (recordFile, error) {
 		return r, errors.New("record must be a regular file with one link")
 	}
 	r.info = info
-	if info.Size() > 0 {
-		f, err := os.Open(name)
-		if err != nil {
-			return r, err
-		}
-		var last [1]byte
-		_, err = f.ReadAt(last[:], info.Size()-1)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return r, err
-		}
-		if last[0] != '\n' {
-			return r, errors.New("record file ends mid-line")
-		}
+	// Validate the exact bytes that the parser consumes, even during an append.
+	r.data, err = os.ReadFile(name)
+	if err != nil {
+		return r, err
+	}
+	if len(r.data) > 0 && r.data[len(r.data)-1] != '\n' {
+		return r, errors.New("record file ends mid-line")
 	}
 	return r, nil
 }

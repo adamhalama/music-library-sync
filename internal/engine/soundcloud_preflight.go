@@ -394,19 +394,18 @@ func parseSoundCloudTrackLine(raw string) (soundCloudRemoteTrack, bool) {
 }
 
 func parseSoundCloudSyncState(path string) (soundCloudSyncState, error) {
+	payload, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return soundCloudSyncState{}, err
+	}
+	return parseSoundCloudSyncStateBytes(payload)
+}
+
+func parseSoundCloudSyncStateBytes(payload []byte) (soundCloudSyncState, error) {
 	state := soundCloudSyncState{
 		Entries: make([]soundCloudSyncEntry, 0),
 		ByID:    map[string]soundCloudSyncEntry{},
 	}
-
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return state, nil
-		}
-		return state, err
-	}
-
 	scanner := bufio.NewScanner(bytes.NewReader(payload))
 	for scanner.Scan() {
 		raw := strings.TrimSpace(scanner.Text())
@@ -433,15 +432,16 @@ func parseSoundCloudSyncState(path string) (soundCloudSyncState, error) {
 }
 
 func parseSoundCloudArchive(path string) (idSet, error) {
-	known := idSet{}
 	payload, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return known, nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	return ParseSoundCloudArchiveIDs(payload)
+}
 
+// ParseSoundCloudArchiveIDs reads the provider IDs in an archive snapshot.
+func ParseSoundCloudArchiveIDs(payload []byte) (map[string]struct{}, error) {
+	known := idSet{}
 	scanner := bufio.NewScanner(bytes.NewReader(payload))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -826,10 +826,10 @@ func LoadSoundCloudStatePaths(path string) (map[string]string, error) {
 	return paths, nil
 }
 
-// LoadSoundCloudStateRows preserves duplicate IDs and pathless IDs. Callers
+// ParseSoundCloudStateRows preserves duplicate IDs and pathless IDs. Callers
 // checking uniqueness cannot use the last-entry-wins ByID index.
-func LoadSoundCloudStateRows(path string) (map[string][]string, error) {
-	state, err := parseSoundCloudSyncState(path)
+func ParseSoundCloudStateRows(payload []byte) (map[string][]string, error) {
+	state, err := parseSoundCloudSyncStateBytes(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -840,8 +840,4 @@ func LoadSoundCloudStateRows(path string) (map[string][]string, error) {
 		}
 	}
 	return rows, nil
-}
-
-func LoadSoundCloudArchiveIDs(path string) (map[string]struct{}, error) {
-	return parseSoundCloudArchive(path)
 }

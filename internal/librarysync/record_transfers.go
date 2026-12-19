@@ -21,14 +21,13 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 	var localBatch, peerBatch recordBatch
 	queue := func(i int, toPeer bool) {
 		item := &report.Items[i]
-		sender, receiver, batch := peerIDs, localIDs, &localBatch
+		sender, batch := peerIDs, &localBatch
 		item.Direction, item.Receiver = "peer_to_local", "local"
 		if toPeer {
-			sender, receiver, batch = localIDs, peerIDs, &peerBatch
+			sender, batch = localIDs, &peerBatch
 			item.Direction, item.Receiver = "local_to_peer", "peer"
 		}
 		mapping := sender.ids[item.Path]
-		existing := receiver.ids[item.Path]
 		item.ProviderID = mapping.ProviderID
 		switch {
 		case peerIDs.err != nil:
@@ -39,10 +38,6 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 			item.IDNotRecorded = mapping.Reason
 		case mapping.ProviderID == "":
 			item.IDNotRecorded = "no id"
-		case dry && (existing.Reason != "" || existing.ProviderID != "" && existing.ProviderID != mapping.ProviderID):
-			item.IDNotRecorded = "ambiguous"
-		case dry:
-			item.WouldRecordID = mapping.ProviderID
 		default:
 			batch.entries = append(batch.entries, RecordEntry{item.Path, item.sum, mapping.ProviderID})
 			batch.indexes = append(batch.indexes, i)
@@ -78,10 +73,10 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 		}
 	}
 	if len(localBatch.entries) > 0 {
-		localBatch.apply(report, RecordAppendOnly(l.cfg, source, localBatch.entries), nil)
+		localBatch.apply(report, recordAppendOnly(l.cfg, source, localBatch.entries, dry), nil)
 	}
 	if len(peerBatch.entries) > 0 {
-		results, err := peer.record(ctx, source, peerBatch.entries)
+		results, err := peer.record(ctx, source, peerBatch.entries, dry)
 		peerBatch.apply(report, results, err)
 	}
 	// Keep clean reruns compact even for large libraries.
@@ -103,6 +98,7 @@ func (b recordBatch) apply(report *TransferReport, results []RecordResult, err e
 			item.IDNotRecorded = err.Error()
 			continue
 		}
+		item.WouldRecordID = results[j].WouldRecordID
 		item.RecordedID, item.IDNotRecorded = results[j].RecordedID, results[j].IDNotRecorded
 	}
 }

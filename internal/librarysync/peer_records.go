@@ -118,16 +118,20 @@ func (p recordPeer) ids(ctx context.Context, source string) (map[string]Provider
 	return ids, nil
 }
 
-func (p recordPeer) record(ctx context.Context, source string, entries []RecordEntry) ([]RecordResult, error) {
+func (p recordPeer) record(ctx context.Context, source string, entries []RecordEntry, dry bool) ([]RecordResult, error) {
 	if p.run == nil {
-		return RecordAppendOnly(p.cfg, source, entries), nil
+		return recordAppendOnly(p.cfg, source, entries, dry), nil
 	}
 	body, err := json.Marshal(entries)
 	if err != nil {
 		return nil, err
 	}
 	var out bytes.Buffer
-	err = p.command(ctx, "record", source, bytes.NewReader(body), &out)
+	action := "record"
+	if dry {
+		action = "check-record"
+	}
+	err = p.command(ctx, action, source, bytes.NewReader(body), &out)
 	// The plumbing returns per-entry details even for partial success.
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != exitcode.PartialSuccess) {
@@ -139,7 +143,11 @@ func (p recordPeer) record(ctx context.Context, source string, entries []RecordE
 	}
 	failed := false
 	for i, r := range results {
-		if r.RelativePath != entries[i].RelativePath || (r.RecordedID == "") == (r.IDNotRecorded == "") || r.RecordedID != "" && r.RecordedID != entries[i].ProviderID {
+		id, unexpected := r.RecordedID, r.WouldRecordID
+		if dry {
+			id, unexpected = r.WouldRecordID, r.RecordedID
+		}
+		if r.RelativePath != entries[i].RelativePath || unexpected != "" || (id == "") == (r.IDNotRecorded == "") || id != "" && id != entries[i].ProviderID {
 			return nil, fmt.Errorf("invalid peer record result for %q", entries[i].RelativePath)
 		}
 		failed = failed || r.IDNotRecorded != ""

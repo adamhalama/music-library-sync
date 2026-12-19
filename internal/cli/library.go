@@ -20,7 +20,7 @@ import (
 func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
-	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "record"))
+	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
 	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app))
 	return group
 }
@@ -296,7 +296,7 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 	return cmd
 }
 
-// SSH plumbing uses plain JSON and only the local machine's config. Neither
+// SSH plumbing uses plain JSON and only the local machine's config. No
 // command needs a peer section or opens a connection back to the caller.
 func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 	var source string
@@ -336,7 +336,11 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 			if decoder.Decode(&entries) != nil || entries == nil || decoder.Decode(new(any)) != io.EOF {
 				return withExitCode(exitcode.InvalidUsage, errors.New("invalid append-only manifest"))
 			}
-			results := librarysync.RecordAppendOnly(cfg, source, entries)
+			record := librarysync.PreviewAppendOnly
+			if action == "record" {
+				record = librarysync.RecordAppendOnly
+			}
+			results := record(cfg, source, entries)
 			if err := encoder.Encode(results); err != nil {
 				return err
 			}

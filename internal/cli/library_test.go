@@ -264,11 +264,15 @@ func TestLibraryRecordPlumbing(t *testing.T) {
 	if code, _, _, _ := runLibraryCLI(file, input, append(args, "--dry-run")...); code != exitcode.InvalidUsage {
 		t.Fatal(code)
 	}
+	code, out, _, err := runLibraryCLI(file, input, "append-only", "check-record", "--source", "archive")
+	if code != 0 || !strings.Contains(out, `"would_record_id":"123"`) || strings.Contains(out, `"recorded_id"`) {
+		t.Fatalf("preview %d %q %v", code, out, err)
+	}
 	state := filepath.Join(cfg.Defaults.StateDir, cfg.Sources[0].StateFile)
 	if _, err := os.Stat(state); !os.IsNotExist(err) {
 		t.Fatal("unexpected state before record")
 	}
-	code, out, _, err := runLibraryCLI(file, "", "append-only", "ids", "--protected-only", "--json")
+	code, out, _, err = runLibraryCLI(file, "", "append-only", "ids", "--protected-only", "--json")
 	if code != 0 || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("protected paths %d %q %v", code, out, err)
 	}
