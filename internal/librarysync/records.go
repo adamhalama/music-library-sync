@@ -228,17 +228,18 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 		return fail(err)
 	}
 	batch := make(map[string]string, len(entries))
+	pathOwners := make(map[string]string, len(entries))
 	for _, e := range entries {
 		addUniqueMapping(batch, e.ProviderID, e.RelativePath)
+		addUniqueMapping(pathOwners, comparisonKey(e.RelativePath), e.ProviderID)
 	}
 	recordedIDs := make(map[string]string, len(known))
-	recordedPaths := make(map[string]string)
 	for id, paths := range known {
 		for _, raw := range paths {
 			rel := l.recordRelative(folder, raw)
 			addUniqueMapping(recordedIDs, id, rel)
 			if rel != "" {
-				addUniqueMapping(recordedPaths, comparisonKey(rel), id)
+				addUniqueMapping(pathOwners, comparisonKey(rel), id)
 			}
 		}
 	}
@@ -252,8 +253,8 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 			results[i].IDNotRecorded = err.Error()
 			continue
 		}
-		if other, ok := recordedPaths[comparisonKey(e.RelativePath)]; ok && other != e.ProviderID {
-			results[i].IDNotRecorded = "conflict: path already recorded with another ID"
+		if pathOwners[comparisonKey(e.RelativePath)] != e.ProviderID {
+			results[i].IDNotRecorded = "conflict: path claimed by another ID"
 			continue
 		}
 		path, knownID := recordedIDs[e.ProviderID]
@@ -276,7 +277,6 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 				return fail(err)
 			}
 			recordedIDs[e.ProviderID] = e.RelativePath
-			recordedPaths[comparisonKey(e.RelativePath)] = e.ProviderID
 		}
 		if _, ok := archived[e.ProviderID]; !ok {
 			if err := archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
@@ -317,10 +317,20 @@ func (l *Library) verifyEntry(folder appendFolder, e RecordEntry, dry bool) (str
 	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
 		return "", errors.New("path cannot be represented in state")
 	}
+	ctx := context.Background()
 	if dry {
+		if _, err := l.local.Stat(ctx, name); err != nil {
+			return "", err
+		}
+		spelling, err := appendPathSpelling(l.root, name)
+		if err != nil {
+			return "", err
+		}
+		if spelling != name {
+			return "", errors.New("path spelling differs")
+		}
 		return absolute, nil
 	}
-	ctx := context.Background()
 	f, err := l.local.DeleteStat(ctx, name)
 	if err != nil {
 		return "", err

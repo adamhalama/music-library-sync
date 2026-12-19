@@ -392,8 +392,8 @@ func TestRecordAppendOnlyRefusesConflictingPairs(t *testing.T) {
 		reason      string
 	}{
 		{"id recorded for another path", "soundcloud 123 other.mp3\n", []RecordEntry{trackEntry()}, "ID already recorded for another path"},
-		{"path recorded with another id", "soundcloud 999 nested/new song.mp3\n", []RecordEntry{trackEntry()}, "path already recorded with another ID"},
-		{"path recorded with both ids", "soundcloud 123 nested/new song.mp3\nsoundcloud 999 nested/new song.mp3\n", []RecordEntry{trackEntry()}, "path already recorded with another ID"},
+		{"path recorded with another id", "soundcloud 999 nested/new song.mp3\n", []RecordEntry{trackEntry()}, "path claimed by another ID"},
+		{"path recorded with both ids", "soundcloud 123 nested/new song.mp3\nsoundcloud 999 nested/new song.mp3\n", []RecordEntry{trackEntry()}, "path claimed by another ID"},
 		{"different case for same id", "soundcloud 123 nested/new song.mp3\nsoundcloud 123 nested/New song.mp3\n", []RecordEntry{trackEntry()}, "conflicting or unresolved paths"},
 		{"duplicate id in batch", "", []RecordEntry{trackEntry(), {"archive/second.mp3", fmt.Sprintf("%x", sha256.Sum256([]byte("music"))), "123"}}, "more than one path"},
 	}

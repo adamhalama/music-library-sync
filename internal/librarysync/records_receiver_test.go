@@ -1,6 +1,7 @@
 package librarysync
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,4 +72,38 @@ func TestRecordAppendOnlyReceiverSameIDRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReceiverPreviewRequiresExistingParentSpelling(t *testing.T) {
+	cfg, _ := libraryFixture(t)
+	putFile(t, cfg.LibrarySync.Root, "archive/Nested/old.mp3", "old")
+	_, err := os.Stat(filepath.Join(cfg.LibrarySync.Root, "archive/nested"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	got := PreviewAppendOnly(cfg, "archive", []RecordEntry{trackEntry()})[0]
+	if err == nil {
+		if got.WouldRecordID != "" || got.IDNotRecorded == "" {
+			t.Fatalf("mismatched parent spelling: %+v", got)
+		}
+	} else if got.WouldRecordID != "123" || got.IDNotRecorded != "" {
+		t.Fatalf("missing parent: %+v", got)
+	}
+}
+
+func TestReceiverRefusesTwoIDsForOneBatchPath(t *testing.T) {
+	cfg, _ := libraryFixture(t)
+	putFile(t, cfg.LibrarySync.Root, trackName, "music")
+	entries := []RecordEntry{trackEntry(), trackEntry()}
+	entries[1].ProviderID = "456"
+	for _, dry := range []bool{true, false} {
+		for _, got := range recordAppendOnly(cfg, "archive", entries, dry) {
+			if got.RecordedID != "" || got.WouldRecordID != "" || got.IDNotRecorded == "" {
+				t.Errorf("dry=%t: %+v", dry, got)
+			}
+		}
+	}
+	state, archive := recordPaths(cfg)
+	assertMissing(t, state)
+	assertMissing(t, archive)
 }
