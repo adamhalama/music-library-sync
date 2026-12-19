@@ -21,23 +21,26 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 	var localBatch, peerBatch recordBatch
 	queue := func(i int, toPeer bool) {
 		item := &report.Items[i]
-		sender, batch := peerIDs, &localBatch
+		sender, receiver, batch := peerIDs, localIDs, &localBatch
 		item.Direction, item.Receiver = "peer_to_local", "local"
 		if toPeer {
-			sender, batch = localIDs, &peerBatch
+			sender, receiver, batch = localIDs, peerIDs, &peerBatch
 			item.Direction, item.Receiver = "local_to_peer", "peer"
 		}
 		mapping := sender.ids[item.Path]
+		existing := receiver.ids[item.Path]
 		item.ProviderID = mapping.ProviderID
 		switch {
 		case peerIDs.err != nil:
 			item.IDNotRecorded = peerIDs.err.Error()
-		case sender.err != nil:
-			item.IDNotRecorded = sender.err.Error()
+		case localIDs.err != nil:
+			item.IDNotRecorded = localIDs.err.Error()
 		case mapping.Reason != "":
 			item.IDNotRecorded = mapping.Reason
 		case mapping.ProviderID == "":
 			item.IDNotRecorded = "no id"
+		case dry && (existing.Reason != "" || existing.ProviderID != "" && existing.ProviderID != mapping.ProviderID):
+			item.IDNotRecorded = "ambiguous"
 		case dry:
 			item.WouldRecordID = mapping.ProviderID
 		default:

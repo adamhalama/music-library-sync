@@ -116,19 +116,9 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMappi
 	ids := l.reservedNames()
 	for id, paths := range rows {
 		distinct := make(map[string]bool)
-		for _, name := range paths {
-			if name == "" {
-				continue
-			}
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(l.root, filepath.FromSlash(folder.Path), name)
-			}
-			relative, err := RelativePath(l.settings.Root, name)
-			if err != nil {
-				distinct[name] = true
-				continue
-			}
-			distinct[relative] = true
+		for _, raw := range paths {
+			// An unresolved row also makes any matching row ambiguous.
+			distinct[l.recordRelative(folder, raw)] = true
 		}
 		for name := range distinct {
 			if !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
@@ -146,6 +136,15 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMappi
 		}
 	}
 	return ids, nil
+}
+
+// Keep conflicts independent of row order. An empty value cannot match a
+// verified ID or path, even if a later row repeats a previous mapping.
+func addUniqueMapping(index map[string]string, key, value string) {
+	if previous, ok := index[key]; ok && previous != value {
+		value = ""
+	}
+	index[key] = value
 }
 
 // RecordAppendOnly runs only on the receiver. Check both record boundaries
@@ -215,17 +214,16 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 	}
 	batch := make(map[string]string, len(entries))
 	for _, e := range entries {
-		if other, seen := batch[e.ProviderID]; seen && comparisonKey(other) != comparisonKey(e.RelativePath) {
-			batch[e.ProviderID] = ""
-		} else if !seen {
-			batch[e.ProviderID] = e.RelativePath
-		}
+		addUniqueMapping(batch, e.ProviderID, e.RelativePath)
 	}
+	recordedIDs := make(map[string]string, len(known))
 	recordedPaths := make(map[string]string)
 	for id, paths := range known {
 		for _, raw := range paths {
-			if rel := l.recordRelative(folder, raw); rel != "" {
-				recordedPaths[comparisonKey(rel)] = id
+			rel := l.recordRelative(folder, raw)
+			addUniqueMapping(recordedIDs, id, rel)
+			if rel != "" {
+				addUniqueMapping(recordedPaths, comparisonKey(rel), id)
 			}
 		}
 	}
@@ -243,23 +241,20 @@ func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry)
 			results[i].IDNotRecorded = "conflict: path already recorded with another ID"
 			continue
 		}
-		if paths, ok := known[e.ProviderID]; ok {
-			same := false
-			for _, raw := range paths {
-				if rel := l.recordRelative(folder, raw); rel != "" && comparisonKey(rel) == comparisonKey(e.RelativePath) {
-					same = true
-				}
+		if path, ok := recordedIDs[e.ProviderID]; ok {
+			if path == "" {
+				results[i].IDNotRecorded = "conflict: ID has conflicting or unresolved paths"
+				continue
 			}
-			if !same {
+			if path != e.RelativePath {
 				results[i].IDNotRecorded = "conflict: ID already recorded for another path"
 				continue
 			}
-		}
-		if _, ok := known[e.ProviderID]; !ok {
+		} else {
 			if err := state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
 				return fail(err)
 			}
-			known[e.ProviderID] = []string{absolute}
+			recordedIDs[e.ProviderID] = e.RelativePath
 			recordedPaths[comparisonKey(e.RelativePath)] = e.ProviderID
 		}
 		if _, ok := archived[e.ProviderID]; !ok {
@@ -279,7 +274,8 @@ func (l *Library) recordRelative(folder appendFolder, raw string) string {
 		return ""
 	}
 	if !filepath.IsAbs(raw) {
-		raw = filepath.Join(l.root, filepath.FromSlash(folder.Path), raw)
+		// Let RelativePath reject traversal before filepath.Join can clean it away.
+		raw = filepath.Join(l.root, filepath.FromSlash(folder.Path)) + string(filepath.Separator) + raw
 	}
 	rel, err := RelativePath(l.settings.Root, raw)
 	if err != nil {
