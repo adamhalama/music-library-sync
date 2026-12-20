@@ -13,6 +13,10 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
+// ErrLikeDestinationConflict means a complete read proved that another
+// file occupies an uncommitted Like's destination.
+var ErrLikeDestinationConflict = errors.New("Likes destination contains different bytes")
+
 type likesPublication struct {
 	library, path, url string
 	files              map[string]VerifiedMedia
@@ -139,7 +143,7 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		// The intent was synced before linking. Recover a link only when its
 		// published bytes match. A failed install never claims another file.
 		if err := recoverFile(file); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrLikeDestinationConflict) {
 				delete(p.files, id)
 				continue
 			}

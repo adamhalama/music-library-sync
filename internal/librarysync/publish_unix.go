@@ -93,7 +93,9 @@ func recoverPublishedLike(ctx context.Context, library, relative, sum string) er
 	} else if !exists {
 		return os.ErrNotExist
 	}
-	if err := verifyDestFile(ctx, destParent, name, sum); err != nil {
+	if err := verifyDestFile(ctx, destParent, name, sum); errors.Is(err, errDigestMismatch) || errors.Is(err, errEmptyMedia) {
+		return engine.ErrLikeDestinationConflict
+	} else if err != nil {
 		return err
 	}
 	return destParent.Sync()
@@ -227,7 +229,7 @@ func openRegularNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, e
 	if err == nil && !info.Mode().IsRegular() {
 		err = errNotRegular
 	} else if err == nil && info.Size() <= 0 {
-		err = errors.New("empty file")
+		err = errEmptyMedia
 	}
 	if err != nil {
 		_ = f.Close()
@@ -248,14 +250,20 @@ func verifyDestFile(ctx context.Context, destParent *os.File, fileName, wantSHA 
 	return nil
 }
 
+var errEmptyMedia = errors.New("empty file")
+var errDigestMismatch = errors.New("SHA-256 mismatch")
+
 func hashMatches(ctx context.Context, f *os.File, wantSize int64, wantSHA string) error {
 	sum := sha256.New()
 	n, err := io.Copy(sum, contextReader{ctx, f})
 	if err != nil {
 		return err
 	}
-	if n != wantSize || hex.EncodeToString(sum.Sum(nil)) != wantSHA {
-		return errors.New("SHA-256 mismatch")
+	if n != wantSize {
+		return errors.New("file size changed during verification")
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != wantSHA {
+		return errDigestMismatch
 	}
 	return nil
 }

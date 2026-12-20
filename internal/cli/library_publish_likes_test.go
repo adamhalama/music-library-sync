@@ -282,7 +282,22 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if entries, err := os.ReadDir(filepath.Join(root, folder)); err != nil || len(entries) != 3 {
 		t.Fatal(entries, err)
 	}
-	write("listing", strings.Split(listing.String(), "\n")[0]+"\n")
+	// An interruption before installation can leave a verified intent
+	// pointing at an occupied name. It must not block a different new Like.
+	write("state/likes.scdl", snapshot)
+	write(folder+"2.m4a", "different bytes")
+	ids = []string{"4", "2"}
+	write("4.mp3", read(newest+".mp3"))
+	digests["4"] = digests[newest]
+	lines := strings.Split(listing.String(), "\n")
+	write("listing", strings.ReplaceAll(lines[0], newest, "4")+"\n"+lines[2]+"\n")
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":2}`)
+	run("new", "failed")
+	if read(folder+"2.m4a") != "different bytes" || read(folder+"4.mp3") != read("4.mp3") || strings.Contains(read("state/likes.scdl"), "soundcloud 2 ") {
+		t.Fatal("conflicting intent blocked unrelated publication")
+	}
+	ids = []string{newest}
+	write("listing", lines[0]+"\n")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":1}`)
 	run("present")
 	if read(folder+"1.flac") != read("1.flac") {
