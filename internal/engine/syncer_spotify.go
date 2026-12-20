@@ -16,6 +16,7 @@ import (
 )
 
 type spotifyDeemixExecutionPlan struct {
+	verified         *verifiedDownload
 	Source           config.Source
 	Preflight        *SoundCloudPreflight
 	PlannedTrackIDs  []string
@@ -209,7 +210,9 @@ func (s *Syncer) runSpotifyDeemix(
 		}
 		trackSource := sourceForExec
 		trackLabel := spotifyTrackDisplayNameFromState(trackID, plan.TrackMetadata, plan.State)
-		if trackID != "" {
+		if plan.verified != nil {
+			trackSource.URL = deezerTrackURL(plan.verified.deezerID)
+		} else if trackID != "" {
 			trackSource.URL = spotifyTrackURL(trackID)
 			deezerID, found, lookupErr := lookupDeezerTrackForSpotifyFn(ctx, deezerLookup, trackID)
 			switch {
@@ -269,7 +272,7 @@ func (s *Syncer) runSpotifyDeemix(
 		trackSource.DeemixRuntimeDir = runtimeDir
 		spec.Dir = runtimeDir
 
-		if trackID != "" && strings.TrimSpace(runtimeDir) != "" {
+		if plan.verified == nil && trackID != "" && strings.TrimSpace(runtimeDir) != "" {
 			metadata, metadataErr := resolveSpotifyTrackMetadataForExecution(ctx, trackID, plan.TrackMetadata)
 			if metadataErr != nil {
 				_ = s.Emitter.Emit(output.Event{
@@ -396,12 +399,16 @@ func (s *Syncer) runSpotifyDeemix(
 			break
 		}
 
+		localPath := ""
 		files, err := stage.stagedFiles()
+		if err == nil && plan.verified != nil {
+			localPath, err = plan.verified.publish(stage, files)
+			files = nil
+		}
 		if err != nil {
 			failTrack(fmt.Sprintf("read staged deemix downloads: %v", err), "stage-read-failed")
 			break
 		}
-		localPath := ""
 		mediaCount, mediaClashes := 0, 0
 		noMediaReason := "no-media"
 		var publicationErr error

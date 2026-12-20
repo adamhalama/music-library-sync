@@ -13,10 +13,11 @@ import (
 )
 
 type LibrarySyncConfig struct {
-	Root      string           `yaml:"root,omitempty"`
-	Peer      LibraryPeer      `yaml:"peer,omitempty"`
-	Syncthing LibrarySyncthing `yaml:"syncthing,omitempty"`
-	Navidrome LibraryNavidrome `yaml:"navidrome,omitempty"`
+	PublishSource string           `yaml:"publish_source,omitempty"`
+	Root          string           `yaml:"root,omitempty"`
+	Peer          LibraryPeer      `yaml:"peer,omitempty"`
+	Syncthing     LibrarySyncthing `yaml:"syncthing,omitempty"`
+	Navidrome     LibraryNavidrome `yaml:"navidrome,omitempty"`
 }
 
 type LibraryPeer struct {
@@ -55,6 +56,21 @@ func (cfg *LibrarySyncConfig) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("invalid library_sync field or value (use api_key_file and password_file for credentials)")
 	}
 	return nil
+}
+
+// LoadPublicationConfig uses only the named file. In particular a service
+// must not inherit the interactive user's state directory or source overrides.
+func LoadPublicationConfig(path string) (Config, error) {
+	cfg := DefaultConfig()
+	cfg.Defaults.StateDir = ""
+	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path || !filepath.IsAbs(path) {
+		return Config{}, fmt.Errorf("publication requires a canonical configuration path")
+	}
+	if err := mergeFile(&cfg, path, true); err != nil {
+		return Config{}, err
+	}
+	normalize(&cfg)
+	return cfg, nil
 }
 
 // ResolveLibrarySync expands and validates paths without opening either library.

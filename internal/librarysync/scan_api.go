@@ -58,15 +58,15 @@ type subsonicResponse struct {
 	} `json:"subsonic-response"`
 }
 
-func (s Scanner) scanNavidrome(ctx context.Context) error {
+func (s Scanner) subsonicParams() (url.Values, error) {
 	settings := s.settings.Navidrome
 	password, err := readSecret(settings.PasswordFile, "UDL_NAVIDROME_PASSWORD")
 	if err != nil {
-		return fmt.Errorf("Navidrome password: %w", err)
+		return nil, fmt.Errorf("Navidrome password: %w", err)
 	}
 	var saltBytes [16]byte
 	if _, err := rand.Read(saltBytes[:]); err != nil {
-		return err
+		return nil, err
 	}
 	salt := hex.EncodeToString(saltBytes[:])
 	sum := md5.Sum([]byte(password + salt))
@@ -74,7 +74,15 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 		"u": {settings.Username}, "t": {hex.EncodeToString(sum[:])},
 		"s": {salt}, "v": {"1.16.1"}, "c": {"udl"}, "f": {"json"},
 	}
-	base := strings.TrimRight(settings.URL, "/") + "/rest/"
+	return params, nil
+}
+
+func (s Scanner) scanNavidrome(ctx context.Context) error {
+	params, err := s.subsonicParams()
+	if err != nil {
+		return err
+	}
+	base := strings.TrimRight(s.settings.Navidrome.URL, "/") + "/rest/"
 	request := func(method string) (subsonicResponse, error) {
 		var response subsonicResponse
 		label := "Navidrome " + method
