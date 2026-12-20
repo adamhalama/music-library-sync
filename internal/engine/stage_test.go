@@ -426,6 +426,55 @@ func TestStagedSourceLockAllowsOtherSources(t *testing.T) {
 	}
 }
 
+func TestSpotifyStageLockSurvivesFirstStateWrite(t *testing.T) {
+	defaults := config.Defaults{StateDir: t.TempDir()}
+	source := config.Source{Type: config.SourceTypeSpotify, StateFile: "songs.sync.spotify", Adapter: config.AdapterSpec{Kind: "deemix"}}
+	state := filepath.Join(defaults.StateDir, source.StateFile)
+	if err := os.Symlink("missing.spotify", state); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := func() string {
+		path, err := resolveStageStatePath(source, defaults)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path + ".lock"
+	}
+	first, busy, err := trySourceLock(lockPath())
+	if err != nil || busy {
+		t.Fatalf("first lock: %v, busy %t", err, busy)
+	}
+	defer first.release()
+	if err := upsertSpotifySyncStateEntry(state, "0000000001", "Song", "Song.mp3"); err != nil {
+		t.Fatal(err)
+	}
+	second, busy, err := trySourceLock(lockPath())
+	if !busy && err != nil {
+		t.Fatal(err)
+	}
+	if !busy {
+		second.release()
+		t.Fatal("second sync bypassed the active lock after the first Spotify state write")
+	}
+}
+
+func TestSCDLStageLockFollowsMissingRecordTarget(t *testing.T) {
+	defaults := config.Defaults{StateDir: t.TempDir()}
+	source := config.Source{Type: config.SourceTypeSoundCloud, StateFile: "songs.sync.scdl",
+		Adapter: config.AdapterSpec{Kind: "scdl"}, Sync: config.SyncPolicy{AppendOnly: true}}
+	target := filepath.Join(defaults.StateDir, "missing.scdl")
+	if err := os.Symlink(target, filepath.Join(defaults.StateDir, source.StateFile)); err != nil {
+		t.Fatal(err)
+	}
+	path, err := resolveStageStatePath(source, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != filepath.Join(stageTestCanonical(t, defaults.StateDir), "missing.scdl") {
+		t.Fatal("scdl would not lock the receiver's missing state target")
+	}
+}
+
 func TestStateFileAliasRespectsActiveStageLock(t *testing.T) {
 	target, stateDir := syncerTestDirs(t, t.TempDir(), "alias")
 	state := filepath.Join(stateDir, "sample.scdl")

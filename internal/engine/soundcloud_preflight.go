@@ -394,19 +394,18 @@ func parseSoundCloudTrackLine(raw string) (soundCloudRemoteTrack, bool) {
 }
 
 func parseSoundCloudSyncState(path string) (soundCloudSyncState, error) {
+	payload, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return soundCloudSyncState{}, err
+	}
+	return parseSoundCloudSyncStateBytes(payload)
+}
+
+func parseSoundCloudSyncStateBytes(payload []byte) (soundCloudSyncState, error) {
 	state := soundCloudSyncState{
 		Entries: make([]soundCloudSyncEntry, 0),
 		ByID:    map[string]soundCloudSyncEntry{},
 	}
-
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return state, nil
-		}
-		return state, err
-	}
-
 	scanner := bufio.NewScanner(bytes.NewReader(payload))
 	for scanner.Scan() {
 		raw := strings.TrimSpace(scanner.Text())
@@ -433,15 +432,16 @@ func parseSoundCloudSyncState(path string) (soundCloudSyncState, error) {
 }
 
 func parseSoundCloudArchive(path string) (idSet, error) {
-	known := idSet{}
 	payload, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return known, nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	return ParseSoundCloudArchiveIDs(payload)
+}
 
+// ParseSoundCloudArchiveIDs reads the provider IDs in an archive snapshot.
+func ParseSoundCloudArchiveIDs(payload []byte) (map[string]struct{}, error) {
+	known := idSet{}
 	scanner := bufio.NewScanner(bytes.NewReader(payload))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -468,6 +468,11 @@ func parseSoundCloudArchive(path string) (idSet, error) {
 }
 
 func resolveSoundCloudArchivePath(source config.Source, defaults config.Defaults) (string, error) {
+	return ResolveSoundCloudArchivePath(source, defaults)
+}
+
+// ResolveSoundCloudArchivePath includes a downloader-specific archive override.
+func ResolveSoundCloudArchivePath(source config.Source, defaults config.Defaults) (string, error) {
 	if raw, ok := extractYTDLPArgs(source.Adapter.ExtraArgs); ok {
 		if archiveArg, found := extractDownloadArchiveArg(raw); found {
 			return config.ResolveArchiveFile(defaults.StateDir, archiveArg, source.ID)
@@ -819,4 +824,20 @@ func LoadSoundCloudStatePaths(path string) (map[string]string, error) {
 		paths[id] = entry.FilePath
 	}
 	return paths, nil
+}
+
+// ParseSoundCloudStateRows preserves duplicate IDs and pathless IDs. Callers
+// checking uniqueness cannot use the last-entry-wins ByID index.
+func ParseSoundCloudStateRows(payload []byte) (map[string][]string, error) {
+	state, err := parseSoundCloudSyncStateBytes(payload)
+	if err != nil {
+		return nil, err
+	}
+	rows := make(map[string][]string, len(state.ByID))
+	for _, entry := range state.Entries {
+		if id := parseSoundCloudArchiveLineID(entry.RawLine); id != "" {
+			rows[id] = append(rows[id], entry.FilePath)
+		}
+	}
+	return rows, nil
 }
