@@ -41,7 +41,7 @@ func localRecords(cfg config.Config) (*Library, error) {
 	return newLocalLibrary(cfg, settings, nil)
 }
 
-// ProtectedRecordPaths lets status and delete exclude the peer's own record
+// ProtectedRecordPaths lets library operations exclude the peer's own record
 // names without requesting its source IDs or reading the record contents.
 func ProtectedRecordPaths(cfg config.Config) (map[string]ProviderMapping, error) {
 	l, err := localRecords(cfg)

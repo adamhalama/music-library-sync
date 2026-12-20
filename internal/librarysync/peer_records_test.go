@@ -100,3 +100,32 @@ func TestPeerRecordFailureIsNotRetried(t *testing.T) {
 		assertMissing(t, archive)
 	}
 }
+
+func TestAppendSyncRejectsInvalidPeerProtectionsBeforeListing(t *testing.T) {
+	cfg, _ := libraryFixture(t)
+	cfg.LibrarySync.Peer.SSHHost = "server"
+	cfg.LibrarySync.Peer.UDLPath = "/opt/udl"
+	cfg.LibrarySync.Peer.UDLConfig = "/etc/udl/peer.yaml"
+	l := fixtureLibrary(t, cfg)
+	putFile(t, cfg.LibrarySync.Root, trackName, "music")
+	peer := l.peer.(sshFS)
+	calls := 0
+	peer.run = func(_ context.Context, args []string, _ io.Reader, out io.Writer) error {
+		calls++
+		switch {
+		case calls == 1 && strings.Contains(args[4], "true"):
+			return nil // Peer root check.
+		case calls == 2 && strings.HasSuffix(args[4], "ids --protected-only --json"):
+			_, err := io.WriteString(out, `{"archive/file":{"provider_id":"123"}}`)
+			return err
+		default:
+			t.Fatalf("unexpected peer command: %s", args[4])
+			return nil
+		}
+	}
+	l.peer = peer
+	got, err := l.SyncAppendOnly(context.Background(), "", false)
+	if err == nil || !strings.Contains(err.Error(), "protected path") || calls != 2 || len(got.Items) != 0 {
+		t.Fatalf("calls=%d report=%+v err=%v", calls, got, err)
+	}
+}

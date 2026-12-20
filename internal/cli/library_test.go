@@ -219,16 +219,28 @@ func TestLibraryDeleteWithoutInputAndDryRun(t *testing.T) {
 func TestLibraryAppendSyncCLI(t *testing.T) {
 	cfg, file := libraryCLIFixture(t)
 	makeLibraryCLIFile(t, cfg.LibrarySync.Root, "archive/local.mp3")
-	code, out, _, err := runLibraryCLI(file, "", "append-only", "sync", "--source", "archive", "--dry-run")
-	if code != exitcode.PartialSuccess || !strings.Contains(out, "would copy 1") || !strings.Contains(out, "id_not_recorded: peer receiver not configured") {
-		t.Fatalf("append dry run: %d %q %v", code, out, err)
+	for _, extra := range [][]string{{"--dry-run"}, nil} {
+		args := append([]string{"append-only", "sync", "--source", "archive"}, extra...)
+		code, out, _, err := runLibraryCLI(file, "", args...)
+		if code != exitcode.RuntimeFailure || err == nil || !strings.Contains(err.Error(), "peer receiver not configured") || !strings.Contains(out, "Copied 0, would copy 0") {
+			t.Fatalf("unconfigured peer: %d %q %v", code, out, err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.LibrarySync.Peer.Root, "archive")); !os.IsNotExist(err) {
+			t.Fatalf("peer changed: %v", err)
+		}
 	}
-	code, out, _, err = runLibraryCLI(file, "", "append-only", "sync", "--source", "archive")
-	if code != exitcode.PartialSuccess || !strings.Contains(out, "Copied 1") || !strings.Contains(out, "id_not_recorded: peer receiver not configured") {
-		t.Fatalf("append sync: %d %q %v", code, out, err)
-	}
-	if _, err := os.Stat(filepath.Join(cfg.LibrarySync.Peer.Root, "archive", "local.mp3")); err != nil {
+	peer, peerPath := libraryCLIFixture(t)
+	cfg.LibrarySync.Peer = config.LibraryPeer{Root: peer.LibrarySync.Root, UDLConfig: peerPath}
+	body, err := config.MarshalCanonical(cfg)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err := runLibraryCLI(file, "", "append-only", "sync", "--source", "archive")
+	if code != exitcode.PartialSuccess || !strings.Contains(out, "Copied 1") || !strings.Contains(out, "id_not_recorded: no id") {
+		t.Fatalf("append sync: %d %q %v", code, out, err)
 	}
 	makeLibraryCLIFile(t, cfg.LibrarySync.Root, "archive/renamed.mp3")
 	code, out, _, err = runLibraryCLI(file, "", "append-only", "sync")

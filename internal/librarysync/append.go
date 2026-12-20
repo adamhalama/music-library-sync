@@ -109,18 +109,23 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 		return report, fmt.Errorf("another append-only sync holds the library lock")
 	}
 
-	recorder, peerErr := l.recordPeer()
+	recorder, err := l.recordPeer()
+	if err != nil {
+		return report, fmt.Errorf("cannot protect peer records: %w", err)
+	}
+	// Reserve peer paths before either inventory, even when a partial record
+	// makes the per-source ID lookup fail.
+	l, err = l.withPeerProtections(ctx, recorder)
+	if err != nil {
+		return report, err
+	}
 	handledFolders := make(map[string]bool)
 	for _, folder := range l.folders {
 		if sourceID != "" && folder.ID != sourceID || handledFolders[comparisonKey(folder.Path)] || ignoredPath(folder.Path) {
 			continue
 		}
 		localIDs, localErr := AppendOnlyIDs(l.cfg, folder.ID)
-		var peerIDs map[string]ProviderMapping
-		lookupErr := peerErr
-		if lookupErr == nil {
-			peerIDs, lookupErr = recorder.ids(ctx, folder.ID)
-		}
+		peerIDs, lookupErr := recorder.ids(ctx, folder.ID)
 		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders, peerIDs)
 		if err != nil {
 			return report, fmt.Errorf("list local append-only source %q: %w", folder.ID, err)
@@ -162,9 +167,14 @@ func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, h
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	inv := &inventory{fs: fs, byName: make(map[string][]*inventoryFile), bySize: make(map[int64][]*inventoryFile)}
+filesLoop:
 	for _, file := range files {
-		if key := comparisonKey(file.Path); l.state[key] || peerIDs[key].Reason == "protected" {
-			continue
+		// Creating a parent directory at a dangling record target would
+		// prevent the downloader from ever creating that record.
+		for key := comparisonKey(file.Path); key != "."; key = path.Dir(key) {
+			if l.state[key] || peerIDs[key].Reason == "protected" {
+				continue filesLoop
+			}
 		}
 		handled := false
 		for previous := range handledFolders {

@@ -33,7 +33,7 @@ func fixtureLibrary(t *testing.T, cfg config.Config) *Library {
 func TestLibraryProtectsRecordTargets(t *testing.T) {
 	for _, kind := range []string{"state", "archive", "archive override", "lock", "resolved lock", "chain", "parent", "configured"} {
 		t.Run(kind, func(t *testing.T) {
-			cfg, _ := libraryFixture(t)
+			cfg, _ := recordPair(t)
 			root, peer, dir := cfg.LibrarySync.Root, cfg.LibrarySync.Peer.Root, cfg.Defaults.StateDir
 			state := filepath.Join(dir, cfg.Sources[0].StateFile)
 			archive, err := config.ResolveArchiveFile(dir, cfg.Defaults.ArchiveFile, cfg.Sources[0].ID)
@@ -100,7 +100,7 @@ func TestLibraryProtectsRecordTargets(t *testing.T) {
 }
 
 func TestLibraryProtectsMissingRecordTargetFromPeer(t *testing.T) {
-	cfg, _ := libraryFixture(t)
+	cfg, _ := recordPair(t)
 	const name = "archive/protected"
 	target := filepath.Join(cfg.LibrarySync.Root, name)
 	linkFixture(t, target, filepath.Join(cfg.Defaults.StateDir, cfg.Sources[0].StateFile))
@@ -438,4 +438,89 @@ func TestAppendOnlyIDsRejectsPartialSenderRecord(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppendSyncProtectsPeerRecordsWhenIDsFail(t *testing.T) {
+	for _, broken := range []string{"state", "archive"} {
+		t.Run(broken, func(t *testing.T) {
+			local, peer := recordPair(t)
+			bad, missing := recordPaths(peer)
+			if broken == "archive" {
+				bad, missing = missing, bad
+			}
+			const partial = "soundcloud 123 incomplete"
+			const existingName = "archive/existing.mp3"
+			const missingName = "archive/missing.mp3"
+			existing := putFile(t, peer.LibrarySync.Root, existingName, partial)
+			target := filepath.Join(peer.LibrarySync.Root, missingName)
+			linkFixture(t, existing, bad)
+			linkFixture(t, target, missing)
+			song := putFile(t, local.LibrarySync.Root, missingName, "music")
+			if _, err := AppendOnlyIDs(peer, "archive"); err == nil || !strings.Contains(err.Error(), "mid-line") {
+				t.Fatalf("expected a partial peer record, got %v", err)
+			}
+			l := fixtureLibrary(t, local)
+			for _, dry := range []bool{true, false} {
+				got, err := l.SyncAppendOnly(context.Background(), "archive", dry)
+				if err != nil || len(got.Items) != 0 {
+					t.Errorf("dry=%t: copied=%d previewed=%d items=%d err=%v", dry, got.Copied, got.WouldCopy, len(got.Items), err)
+				}
+				assertMissing(t, filepath.Join(local.LibrarySync.Root, existingName))
+				assertMissing(t, target)
+				if readFile(t, existing) != partial || readFile(t, song) != "music" {
+					t.Fatal("original bytes changed")
+				}
+				for link, want := range map[string]string{bad: existing, missing: target} {
+					if got, err := os.Readlink(link); err != nil || got != want {
+						t.Fatalf("record symlink changed: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAppendSyncStopsBeforeTransferWithoutPeerProtections(t *testing.T) {
+	for _, kind := range []string{"unconfigured", "missing config", "symlink loop"} {
+		t.Run(kind, func(t *testing.T) {
+			local, peer := recordPair(t)
+			state, archive := recordPaths(peer)
+			switch kind {
+			case "unconfigured":
+				local.LibrarySync.Peer.UDLConfig = ""
+			case "missing config":
+				local.LibrarySync.Peer.UDLConfig += ".missing"
+			case "symlink loop":
+				linkFixture(t, state, state)
+			}
+			a := putFile(t, local.LibrarySync.Root, "archive/local.mp3", "local")
+			b := putFile(t, peer.LibrarySync.Root, "archive/peer.mp3", "peer")
+			l := fixtureLibrary(t, local)
+			for _, dry := range []bool{true, false} {
+				got, err := l.SyncAppendOnly(context.Background(), "", dry)
+				if err == nil || len(got.Items) != 0 {
+					t.Errorf("dry=%t: copied=%d previewed=%d items=%d err=%v", dry, got.Copied, got.WouldCopy, len(got.Items), err)
+				}
+				assertMissing(t, filepath.Join(peer.LibrarySync.Root, "archive/local.mp3"))
+				assertMissing(t, filepath.Join(local.LibrarySync.Root, "archive/peer.mp3"))
+				assertMissing(t, archive)
+				if readFile(t, a) != "local" || readFile(t, b) != "peer" {
+					t.Fatal("original bytes changed")
+				}
+			}
+		})
+	}
+}
+
+func TestAppendSyncDoesNotCreateDirectoryAtPeerRecord(t *testing.T) {
+	local, peer := recordPair(t)
+	state, _ := recordPaths(peer)
+	target := filepath.Join(peer.LibrarySync.Root, "archive/reserved")
+	linkFixture(t, target, state)
+	putFile(t, local.LibrarySync.Root, "archive/reserved/song.mp3", "music")
+	got, err := fixtureLibrary(t, local).SyncAppendOnly(context.Background(), "", false)
+	if err != nil || len(got.Items) != 0 {
+		t.Errorf("copied=%d items=%d err=%v", got.Copied, len(got.Items), err)
+	}
+	assertMissing(t, target)
 }

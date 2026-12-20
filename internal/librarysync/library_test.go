@@ -368,7 +368,8 @@ func TestAppendOnlyProviderIDsUseRecordedPaths(t *testing.T) {
 }
 
 func TestAppendSyncPreservesExistingFiles(t *testing.T) {
-	cfg, library := libraryFixture(t)
+	cfg, _ := recordPair(t)
+	library := fixtureLibrary(t, cfg)
 	local, peer := cfg.LibrarySync.Root, cfg.LibrarySync.Peer.Root
 	originals := map[string]string{
 		putFile(t, local, "archive/from-local.mp3", "local song"):               "local song",
@@ -437,7 +438,8 @@ type badStageFS struct{ filesystem }
 func (f badStageFS) Hash(context.Context, string) (string, error) { return "corrupt", nil }
 
 func TestAppendOnlyFailedVerificationCleansStaging(t *testing.T) {
-	cfg, library := libraryFixture(t)
+	cfg, _ := recordPair(t)
+	library := fixtureLibrary(t, cfg)
 	putFile(t, cfg.LibrarySync.Root, "archive/new.mp3", "track")
 	library.peer = badStageFS{library.peer}
 	if _, err := library.SyncAppendOnly(context.Background(), "", false); err == nil || !strings.Contains(err.Error(), "SHA-256 verification") {
@@ -461,7 +463,8 @@ func (f concurrentTargetFS) Link(ctx context.Context, from, to string) error {
 }
 
 func TestAppendPublishingNeverClobbersConcurrentFile(t *testing.T) {
-	cfg, library := libraryFixture(t)
+	cfg, _ := recordPair(t)
+	library := fixtureLibrary(t, cfg)
 	putFile(t, cfg.LibrarySync.Root, "archive/new.mp3", "incoming")
 	var target string
 	var original os.FileInfo

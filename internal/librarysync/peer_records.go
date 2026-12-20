@@ -166,6 +166,10 @@ func (l *Library) withPeerRecords(ctx context.Context) (*Library, error) {
 	if err != nil {
 		return nil, err
 	}
+	return l.withPeerProtections(ctx, peer)
+}
+
+func (l *Library) withPeerProtections(ctx context.Context, peer recordPeer) (*Library, error) {
 	names, err := peer.ids(ctx, "")
 	if err != nil {
 		return nil, fmt.Errorf("read peer protected paths: %w", err)
