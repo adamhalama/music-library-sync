@@ -293,6 +293,7 @@ func TestPublishTrackSourceInterruptionAndValidation(t *testing.T) {
 	s, l := publishRoots(t)
 	good := []byte("verified")
 	_, goodSum := writeFixture(t, s, "good.mp3", good)
+	writeFixture(t, s, "t.m4a", good) // Must still be refused for Spotify even with matching bytes.
 	writeFixture(t, s, "corrupt.mp3", []byte("bad"))
 	a, e := PublishTrack(context.Background(), s, l, testPublishSource, "corrupt.mp3", goodSum)
 	wantFail(t, "corrupt scratch", a, e)

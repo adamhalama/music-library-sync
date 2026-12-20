@@ -159,8 +159,11 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 }
 
 func validPublicationPath(path string) bool {
-	return validStagePath(path) && normalizeSpotifyStatePath(path) == path && !strings.Contains(path, "\\") && !strings.HasPrefix(path, ".") && !strings.Contains(path, "/.") &&
-		(strings.EqualFold(filepath.Ext(path), ".mp3") || strings.EqualFold(filepath.Ext(path), ".flac"))
+	return safePublicationPath(path) && (strings.EqualFold(filepath.Ext(path), ".mp3") || strings.EqualFold(filepath.Ext(path), ".flac"))
+}
+
+func safePublicationPath(path string) bool {
+	return validStagePath(path) && normalizeSpotifyStatePath(path) == path && !strings.Contains(path, "\\") && !strings.HasPrefix(path, ".") && !strings.Contains(path, "/.")
 }
 
 // Read raw v2 rows before the sync reader can normalize paths or merge claims.

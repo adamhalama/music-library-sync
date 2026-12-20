@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/jaa/update-downloads/internal/engine"
 )
 
 const (
@@ -37,7 +39,7 @@ func PublishTrack(ctx context.Context, scratch, library, sourceID, relative, sha
 	if len(sha256Hex) != 64 || strings.Trim(sha256Hex, "0123456789abcdef") != "" {
 		return false, fmt.Errorf("invalid verified sha256 %q", sha256Hex)
 	}
-	relParts, err := validatePublishRelative(relative)
+	relParts, err := validatePublishRelative(sourceID, relative)
 	if err != nil {
 		return false, err
 	}
@@ -55,7 +57,7 @@ func validPublishSourceID(id string) bool {
 		!ignoredPath(id) && !isBlockedPublishSegment(id)
 }
 
-func validatePublishRelative(relative string) ([]string, error) {
+func validatePublishRelative(sourceID, relative string) ([]string, error) {
 	if relative == "" || relative == "." || strings.Contains(relative, "\\") ||
 		strings.ContainsFunc(relative, unicode.IsControl) || !validRelative(relative) || ignoredPath(relative) {
 		return nil, fmt.Errorf("unsafe or ignored scratch-relative path %q", relative)
@@ -68,7 +70,7 @@ func validatePublishRelative(relative string) ([]string, error) {
 	}
 	base := parts[len(parts)-1]
 	rawExt := path.Ext(base)
-	if ext := strings.ToLower(rawExt); ext != ".mp3" && ext != ".flac" {
+	if ext := strings.ToLower(rawExt); ext != ".mp3" && ext != ".flac" && !(sourceID == engine.LikesSourceID && ext == ".m4a") {
 		return nil, fmt.Errorf("unsupported media path %q", relative)
 	}
 	if strings.Trim(strings.TrimSuffix(base, rawExt), ".") == "" {

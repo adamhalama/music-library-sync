@@ -119,6 +119,7 @@ echo "$id" >> "$HOME/calls"
 [ "$id" != 2 ] || [ -f "$HOME/retry" ] || exit 1
 ext=mp3
 [ "$id" != 1 ] || ext=flac
+[ "$id" != 2 ] || ext=m4a
 cp "$HOME/$id.$ext" "$PWD/" || exit 1
 printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 `))
@@ -131,7 +132,12 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		if id == "1" {
 			name = "1.flac"
 		}
-		if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=5", 440+i*90), filepath.Join(root, name)).CombinedOutput(); err != nil {
+		args := []string{"-v", "error", "-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=5", 440+i*90)}
+		if id == "2" {
+			name = "2.m4a"
+			args = append(args, "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.04", "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "mjpeg", "-disposition:v", "attached_pic", "-metadata", "title=Original", "-movflags", "+faststart")
+		}
+		if out, err := exec.Command("ffmpeg", append(args, filepath.Join(root, name))...).CombinedOutput(); err != nil {
 			t.Fatal(err, string(out))
 		}
 		digests[id] = fmt.Sprintf("%x", sha256.Sum256([]byte(read(name))))
@@ -162,7 +168,11 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		for i, row := range result.Tracks {
 			fields := raw.Tracks[i]
 			_, hasDigest := fields["sha256"]
-			if hasDigest != (row.Publication == "published") || len(fields) != 7+map[bool]int{true: 1}[hasDigest] {
+			expectedFields := 7
+			if hasDigest {
+				expectedFields++
+			}
+			if hasDigest != (row.Publication == "published") || len(fields) != expectedFields {
 				t.Fatalf("unexpected worker fields %v", fields)
 			}
 			if row.Position != i+1 || row.SoundCloudID != ids[i] || row.Outcome != outcomes[i] || row.Playback != "unavailable" || row.AudioID != "" {
@@ -207,6 +217,12 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		t.Fatal("wrong destination")
 	}
 	snapshot := read("state/likes.scdl")
+	if snapshot != "soundcloud 1 1.flac\nsoundcloud "+newest+" "+newest+".mp3\n" {
+		t.Fatal("mixed run did not commit successful rows")
+	}
+	write("state/likes.scdl", snapshot+"soundcloud 2 orphan.m4a\n")
+	run()
+	write("state/likes.scdl", snapshot)
 	record := read("state/likes.scdl.verified.json")
 	write("config.yaml", strings.Replace(cfg, "/music", "/other", 1))
 	run()
@@ -217,18 +233,36 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	// Simulate exit after the final link and before its sync row was committed.
 	write("state/likes.scdl", "soundcloud 1 1.flac\n")
 	write("retry", "")
-	write(folder+"2.mp3", "occupied")
-	run("present", "skipped", "failed", "present")
-	if read(folder+"2.mp3") != "occupied" {
-		t.Fatal("overwritten")
+	original := read("2.m4a")
+	for _, bad := range []string{read(newest + ".mp3"), original[:len(original)-50]} {
+		write("2.m4a", bad)
+		run("present", "skipped", "failed", "present")
+		if strings.Contains(read("state/likes.scdl"), "soundcloud 2 ") || strings.Contains(read("state/likes.scdl.verified.json"), "2.m4a") {
+			t.Fatal("invalid M4A recorded")
+		}
+		if _, err := os.Stat(filepath.Join(root, folder, "2.m4a")); !os.IsNotExist(err) {
+			t.Fatal("invalid M4A published")
+		}
 	}
-	if err := os.Remove(filepath.Join(root, folder+"2.mp3")); err != nil {
+	if read("state/likes.scdl") != snapshot {
+		t.Fatal("missing row was not recovered")
+	}
+	write("2.m4a", original)
+	write(folder+"2.m4a", "occupied")
+	run("present", "skipped", "failed", "present")
+	if read(folder+"2.m4a") != "occupied" || strings.Contains(read("state/likes.scdl.verified.json"), "2.m4a") {
+		t.Fatal("overwritten or recorded conflicting destination")
+	}
+	if err := os.Remove(filepath.Join(root, folder+"2.m4a")); err != nil {
 		t.Fatal(err)
 	}
 	run("present", "skipped", "new", "present")
 	run("present", "skipped", "present", "present")
-	if read("calls") != "1\n2\n"+newest+"\n2\n2\n" {
+	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n" {
 		t.Fatal("repeated download", read("calls"))
+	}
+	if read(folder+"2.m4a") != original {
+		t.Fatal("original M4A bytes changed")
 	}
 	if entries, err := os.ReadDir(filepath.Join(root, folder)); err != nil || len(entries) != 3 {
 		t.Fatal(entries, err)

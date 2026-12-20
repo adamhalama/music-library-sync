@@ -128,7 +128,7 @@ func (p *likesPublication) load(root string) error {
 		}
 	}
 	for id, file := range p.files {
-		if id == "" || strings.Trim(id, "0123456789") != "" || !validPublicationPath(file.Path) || len(file.SHA256) != 64 || strings.Trim(file.SHA256, "0123456789abcdef") != "" || file.Size <= 0 {
+		if id == "" || strings.Trim(id, "0123456789") != "" || !validLikesPath(file.Path) || len(file.SHA256) != 64 || strings.Trim(file.SHA256, "0123456789abcdef") != "" || file.Size <= 0 {
 			return invalid
 		}
 		if len(rows[id]) != 0 {
@@ -147,21 +147,29 @@ func (p *likesPublication) load(root string) error {
 	return nil
 }
 
+func validLikesPath(rel string) bool {
+	return validPublicationPath(rel) || (strings.EqualFold(filepath.Ext(rel), ".m4a") && safePublicationPath(rel))
+}
+
 func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum string, seconds float64) (bool, error) {
 	p := j.publication
-	if !validPublicationPath(rel) {
+	if !validLikesPath(rel) {
 		return false, errors.New("unsupported Likes media")
 	}
-	file, err := verifyAudio(ctx, downloadStage{dir: dir}, rel, time.Duration(seconds*float64(time.Second)), func(spotifyMigrationLocal) bool { return true })
+	var file VerifiedMedia
+	var err error
+	stage := downloadStage{dir: dir}
+	duration := time.Duration(seconds * float64(time.Second))
+	if strings.EqualFold(filepath.Ext(rel), ".m4a") {
+		file, err = verifyLikesM4A(ctx, stage, rel, duration)
+	} else {
+		file, err = verifyAudio(ctx, stage, rel, duration, func(spotifyMigrationLocal) bool { return true })
+	}
 	if err != nil || file.SHA256 != sum {
 		return false, errors.New("invalid Likes audio")
 	}
 	p.files[id] = file
-	data, err := json.Marshal(likesRecord{URL: p.url, Library: p.library, Files: p.files})
-	if err == nil {
-		err = savePublicationFile(p.path+".verified.json", data)
-	}
-	if err != nil {
+	if err := p.saveRecord(); err != nil {
 		p.fatal = err
 		return false, ErrInterrupted
 	}
@@ -172,6 +180,10 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 			return false, ErrInterrupted
 		}
 		delete(p.files, id)
+		if saveErr := p.saveRecord(); saveErr != nil {
+			p.fatal = saveErr
+			return false, ErrInterrupted
+		}
 		return false, err
 	}
 	p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, rel)
@@ -181,4 +193,12 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 	}
 	p.recovered = false
 	return added, nil
+}
+
+func (p *likesPublication) saveRecord() error {
+	data, err := json.Marshal(likesRecord{URL: p.url, Library: p.library, Files: p.files})
+	if err != nil {
+		return err
+	}
+	return savePublicationFile(p.path+".verified.json", data)
 }
