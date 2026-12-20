@@ -43,10 +43,20 @@ func localRecords(cfg config.Config) (*Library, error) {
 
 // ProtectedRecordPaths lets library operations exclude the peer's own record
 // names without requesting its source IDs or reading the record contents.
-func ProtectedRecordPaths(cfg config.Config) (map[string]ProviderMapping, error) {
+func ProtectedRecordPaths(cfg config.Config, expectedRoot string) (map[string]ProviderMapping, error) {
 	l, err := localRecords(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if expectedRoot != "" {
+		actual, err := os.Stat(l.root)
+		if err != nil {
+			return nil, err
+		}
+		expected, err := os.Stat(expectedRoot)
+		if err != nil || !actual.IsDir() || !os.SameFile(expected, actual) {
+			return nil, errors.New("peer config library root mismatch")
+		}
 	}
 	return l.reservedNames(), nil
 }

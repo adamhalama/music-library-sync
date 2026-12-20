@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"os/exec"
 
 	"github.com/jaa/update-downloads/internal/exitcode"
@@ -43,18 +42,6 @@ func (l *Library) recordPeer() (recordPeer, error) {
 	if err != nil {
 		return p, err
 	}
-	settings, err := config.ResolveLibrarySync(cfg)
-	if err != nil {
-		return p, err
-	}
-	actual, err := os.Stat(settings.Root)
-	if err != nil {
-		return p, err
-	}
-	expected, err := os.Stat(p.settings.Root)
-	if err != nil || !os.SameFile(expected, actual) {
-		return p, errors.New("peer config library root mismatch")
-	}
 	p.cfg = cfg
 	return p, nil
 }
@@ -62,7 +49,7 @@ func (l *Library) recordPeer() (recordPeer, error) {
 func (p recordPeer) command(ctx context.Context, action, source string, in io.Reader, out *bytes.Buffer) error {
 	cmd := shellQuote(p.settings.UDLPath) + " --config " + shellQuote(p.settings.UDLConfig) + " library append-only " + action
 	if source == "" && action == "ids" {
-		cmd += " --protected-only"
+		cmd += " --protected-only --expect-root " + shellQuote(p.settings.Root)
 	} else {
 		cmd += " --source " + shellQuote(source)
 	}
@@ -84,7 +71,7 @@ func decodeReply(out *bytes.Buffer, result any) error {
 func (p recordPeer) ids(ctx context.Context, source string) (map[string]ProviderMapping, error) {
 	if p.run == nil {
 		if source == "" {
-			return ProtectedRecordPaths(p.cfg)
+			return ProtectedRecordPaths(p.cfg, p.settings.Root)
 		}
 		return AppendOnlyIDs(p.cfg, source)
 	}

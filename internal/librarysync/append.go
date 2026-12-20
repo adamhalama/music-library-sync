@@ -126,11 +126,17 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 		}
 		localIDs, localErr := AppendOnlyIDs(l.cfg, folder.ID)
 		peerIDs, lookupErr := recorder.ids(ctx, folder.ID)
-		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders, peerIDs)
+		// Also retain any additional protections observed during ID lookup.
+		for name, mapping := range peerIDs {
+			if mapping.Reason == "protected" {
+				l.state[comparisonKey(name)] = true
+			}
+		}
+		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders)
 		if err != nil {
 			return report, fmt.Errorf("list local append-only source %q: %w", folder.ID, err)
 		}
-		peer, err := l.inventory(ctx, l.peer, folder.Path, handledFolders, peerIDs)
+		peer, err := l.inventory(ctx, l.peer, folder.Path, handledFolders)
 		if err != nil {
 			return report, fmt.Errorf("list peer append-only source %q: %w", folder.ID, err)
 		}
@@ -160,7 +166,7 @@ type inventory struct {
 	bySize map[int64][]*inventoryFile
 }
 
-func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, handledFolders map[string]bool, peerIDs map[string]ProviderMapping) (*inventory, error) {
+func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, handledFolders map[string]bool) (*inventory, error) {
 	files, err := fs.List(ctx, folder)
 	if err != nil {
 		return nil, err
@@ -169,10 +175,10 @@ func (l *Library) inventory(ctx context.Context, fs filesystem, folder string, h
 	inv := &inventory{fs: fs, byName: make(map[string][]*inventoryFile), bySize: make(map[int64][]*inventoryFile)}
 filesLoop:
 	for _, file := range files {
-		// Creating a parent directory at a dangling record target would
-		// prevent the downloader from ever creating that record.
-		for key := comparisonKey(file.Path); key != "."; key = path.Dir(key) {
-			if l.state[key] || peerIDs[key].Reason == "protected" {
+		// Neither a file nor its parent directories may occupy a record
+		// target or block a directory needed by a missing record.
+		for reserved := range l.state {
+			if containsPath(reserved, file.Path) || containsPath(file.Path, reserved) {
 				continue filesLoop
 			}
 		}

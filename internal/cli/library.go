@@ -301,6 +301,7 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 	var source string
 	var protectedOnly bool
+	var expectedRoot string
 	cmd := &cobra.Command{
 		Use: action, Hidden: true, Short: "SSH plumbing for local append-only source records", Args: libraryArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -318,7 +319,7 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 			if action == "ids" {
 				var ids map[string]librarysync.ProviderMapping
 				if protectedOnly {
-					ids, err = librarysync.ProtectedRecordPaths(cfg)
+					ids, err = librarysync.ProtectedRecordPaths(cfg, expectedRoot)
 				} else {
 					ids, err = librarysync.AppendOnlyIDs(cfg, source)
 				}
@@ -353,6 +354,7 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 		},
 	}
 	if action == "ids" {
+		cmd.Flags().StringVar(&expectedRoot, "expect-root", "", "Check the peer library root before returning protected paths")
 		cmd.Flags().BoolVar(&protectedOnly, "protected-only", false, "Return only protected library paths")
 	}
 	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")

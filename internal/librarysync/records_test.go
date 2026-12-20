@@ -512,15 +512,26 @@ func TestAppendSyncStopsBeforeTransferWithoutPeerProtections(t *testing.T) {
 	}
 }
 
-func TestAppendSyncDoesNotCreateDirectoryAtPeerRecord(t *testing.T) {
-	local, peer := recordPair(t)
-	state, _ := recordPaths(peer)
-	target := filepath.Join(peer.LibrarySync.Root, "archive/reserved")
-	linkFixture(t, target, state)
-	putFile(t, local.LibrarySync.Root, "archive/reserved/song.mp3", "music")
-	got, err := fixtureLibrary(t, local).SyncAppendOnly(context.Background(), "", false)
-	if err != nil || len(got.Items) != 0 {
-		t.Errorf("copied=%d items=%d err=%v", got.Copied, len(got.Items), err)
+func TestAppendSyncRejectsOverlappingPeerRecordPaths(t *testing.T) {
+	for _, tc := range []struct{ target, song string }{
+		{"archive/reserved", "archive/reserved/song.mp3"},
+		{"archive/reserved/record", "archive/reserved"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			local, peer := recordPair(t)
+			state, archive := recordPaths(peer)
+			target := filepath.Join(peer.LibrarySync.Root, tc.target)
+			linkFixture(t, target, archive)
+			putFile(t, peer.Defaults.StateDir, filepath.Base(state), "soundcloud 7 incomplete")
+			putFile(t, local.LibrarySync.Root, tc.song, "music")
+			l := fixtureLibrary(t, local)
+			for _, dry := range []bool{true, false} {
+				got, err := l.SyncAppendOnly(context.Background(), "", dry)
+				if err != nil || len(got.Items) != 0 {
+					t.Errorf("dry=%t copied=%d items=%d err=%v", dry, got.Copied, len(got.Items), err)
+				}
+				assertMissing(t, filepath.Join(peer.LibrarySync.Root, "archive/reserved"))
+			}
+		})
 	}
-	assertMissing(t, target)
 }

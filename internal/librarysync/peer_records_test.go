@@ -14,6 +14,7 @@ func TestPeerRecordSSH(t *testing.T) {
 	cfg, _ := libraryFixture(t)
 	p := &cfg.LibrarySync.Peer
 	p.SSHHost = "server"
+	p.Root = "/srv/music library"
 	p.UDLPath = "/opt/a 'quoted' tool/udl"
 	p.UDLConfig = "/srv/it's $(false)/config.yaml"
 	l := fixtureLibrary(t, cfg)
@@ -25,7 +26,7 @@ func TestPeerRecordSSH(t *testing.T) {
 			t.Fatalf("ssh: %q", args)
 		}
 		const prefix = `'/opt/a '"'"'quoted'"'"' tool/udl' --config '/srv/it'"'"'s $(false)/config.yaml' library append-only `
-		if args[4] == prefix+"ids --protected-only --json" && in == nil {
+		if args[4] == prefix+"ids --protected-only --expect-root '/srv/music library' --json" && in == nil {
 			return json.NewEncoder(out).Encode(map[string]ProviderMapping{"metadata": {Reason: "protected"}})
 		}
 		if in == nil {
@@ -115,7 +116,7 @@ func TestAppendSyncRejectsInvalidPeerProtectionsBeforeListing(t *testing.T) {
 		switch {
 		case calls == 1 && strings.Contains(args[4], "true"):
 			return nil // Peer root check.
-		case calls == 2 && strings.HasSuffix(args[4], "ids --protected-only --json"):
+		case calls == 2 && strings.Contains(args[4], "ids --protected-only --expect-root "):
 			_, err := io.WriteString(out, `{"archive/file":{"provider_id":"123"}}`)
 			return err
 		default:

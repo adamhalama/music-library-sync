@@ -284,7 +284,16 @@ func TestLibraryRecordPlumbing(t *testing.T) {
 	if _, err := os.Stat(state); !os.IsNotExist(err) {
 		t.Fatal("unexpected state before record")
 	}
-	code, out, _, err = runLibraryCLI(file, "", "append-only", "ids", "--protected-only", "--json")
+	protected := []string{"append-only", "ids", "--protected-only", "--json", "--expect-root"}
+	code, out, _, err = runLibraryCLI(file, "", append(protected, t.TempDir())...)
+	if code == 0 || out != "" || err == nil || !strings.Contains(err.Error(), "root mismatch") {
+		t.Fatalf("wrong peer root %d %q %v", code, out, err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(cfg.LibrarySync.Root, alias); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _, err = runLibraryCLI(file, "", append(protected, alias)...)
 	if code != 0 || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("protected paths %d %q %v", code, out, err)
 	}
