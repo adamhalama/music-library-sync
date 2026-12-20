@@ -41,7 +41,16 @@ func resolveStageStatePath(source config.Source, defaults config.Defaults) (stri
 	if err != nil {
 		return "", err
 	}
-	return fileops.ResolveRecordPath(path)
+	// scdl publishes to the link target and must share the receiver's lock
+	// before it exists. Spotify's first atomic rename replaces a dangling link.
+	if source.Adapter.Kind == "scdl" {
+		return fileops.ResolveRecordPath(path)
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return fileops.ResolveSymlinks(path)
 }
 
 func resolveDownloadTarget(target string) (string, error) {
