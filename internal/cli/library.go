@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/adapters/deemix"
+	"github.com/jaa/update-downloads/internal/adapters/scdl"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/exitcode"
@@ -367,7 +368,7 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 
 func newLibraryPublishCommand(app *AppContext) *cobra.Command {
 	return &cobra.Command{
-		Use: "publish <source-id>", Short: "Publish verified Spotify downloads and report playback as JSON",
+		Use: "publish <source-id>", Short: "Publish verified downloads and report playback as JSON",
 		Args: libraryArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if app.Opts.DryRun || !cmd.Flags().Changed("config") || !filepath.IsAbs(app.Opts.ConfigPath) {
@@ -379,7 +380,7 @@ func newLibraryPublishCommand(app *AppContext) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
-			syncer := engine.NewSyncer(map[string]engine.Adapter{"deemix": deemix.New()}, engine.NewSubprocessRunner(nil, io.Discard, io.Discard), nil)
+			syncer := engine.NewSyncer(map[string]engine.Adapter{"deemix": deemix.New(), "scdl": scdl.New()}, engine.NewSubprocessRunner(nil, io.Discard, io.Discard), nil)
 			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer)
 			if err != nil {
 				return libraryRunError(err)

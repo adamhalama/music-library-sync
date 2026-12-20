@@ -1,0 +1,244 @@
+package cli
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/librarysync"
+)
+
+// Run with a fresh scdl runtime cache. No HTTP request leaves the fixture.
+func TestLikesPublicationHelper(t *testing.T) {
+	if os.Getenv("LIKES_HELPER") != "1" {
+		return
+	}
+	http.DefaultTransport = publicationTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "fixture.invalid" {
+			return (policySoundCloudTransport{}).RoundTrip(r)
+		}
+		body := `{"subsonic-response":{"status":"failed"}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})
+	code, out, _, err := runLibraryCLI(os.Getenv("LIKES_CONFIG"), "", "publish", engine.LikesSourceID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	fmt.Print(out)
+	os.Exit(code)
+}
+
+func TestLikesPublication(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe", "sh"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool)
+		}
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"state", "scratch", "music", "other"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	cfg := fmt.Sprintf(`version: 1
+defaults:
+  state_dir: %[1]s/state
+sources:
+  - id: soundcloud-likes
+    enabled: true
+    type: soundcloud
+    url: https://soundcloud.com/listener/likes
+    target_dir: %[1]s/scratch
+    state_file: likes.scdl
+    adapter: {kind: scdl}
+library_sync:
+  publish_source: soundcloud-likes
+  root: %[1]s/music
+  navidrome:
+    url: http://fixture.invalid
+    username: demo
+    scan_lock: %[1]s/state/scan.lock
+`, root)
+	t.Setenv("LIKES_CONFIG", write("config.yaml", cfg))
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("LIKES_HELPER", "1")
+	t.Setenv("SCDL_CLIENT_ID", "test-client-id")
+	t.Setenv("UDL_TEST_SC_RESOURCE", "https://soundcloud.com/listener")
+	t.Setenv("UDL_NAVIDROME_PASSWORD", "fixture")
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const newest = "9007199254740993"
+	ids := []string{newest, "3", "2", "1"}
+	var listing strings.Builder
+	for _, id := range ids {
+		fmt.Fprintf(&listing, `{"id":%q,"title":"Title","uploader":"Artist","webpage_url":"https://soundcloud.com/artist/%s","ie_key":"Soundcloud"}`+"\n", id, id)
+	}
+	write("listing", listing.String())
+	write("yt-dlp", `#!/bin/sh
+for url do :; done
+id=${url##*/}
+case "$id" in
+ likes) cat "$HOME/listing";;
+ 3) printf '3\t1201\tLong\n';;
+ *) printf '%s\t5\tTitle\n' "$id";;
+esac
+`)
+	t.Setenv("UDL_SCDL_BIN", write("scdl", `#!/bin/sh
+case "$1" in --version) echo 3.0.9; exit;; -h) echo --yt-dlp-args; exit;; esac
+[ "$1" = -l ] || exit 1
+id=${2##*/}
+case "$PWD" in "$HOME"/scratch/.udl-stage-*) ;; *) exit 1;; esac
+echo "$id" >> "$HOME/calls"
+[ "$id" != 2 ] || [ -f "$HOME/retry" ] || exit 1
+ext=mp3
+[ "$id" != 1 ] || ext=flac
+cp "$HOME/$id.$ext" "$PWD/" || exit 1
+printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
+`))
+	digests := map[string]string{}
+	for i, id := range ids {
+		if id == "3" {
+			continue
+		}
+		name := id + ".mp3"
+		if id == "1" {
+			name = "1.flac"
+		}
+		if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=5", 440+i*90), filepath.Join(root, name)).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+		digests[id] = fmt.Sprintf("%x", sha256.Sum256([]byte(read(name))))
+	}
+	run := func(outcomes ...string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLikesPublicationHelper$")
+		out, err := cmd.Output()
+		if len(outcomes) == 0 {
+			if err == nil || len(out) != 0 {
+				t.Fatalf("expected refusal, got %q %v", out, err)
+			}
+			return
+		}
+		if e, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("%v %s", err, e.Stderr)
+		}
+		var result librarysync.Publication
+		if err != nil || json.Unmarshal(out, &result) != nil || result.SourceID != engine.LikesSourceID || len(result.Tracks) != len(outcomes) || strings.Contains(string(out), "spotifyId") || strings.Contains(string(out), root) || strings.Contains(string(out), "fixture") || strings.Contains(string(out), ".mp3") {
+			t.Fatalf("unexpected result %q %v", out, err)
+		}
+		var raw struct {
+			Tracks []map[string]json.RawMessage `json:"tracks"`
+		}
+		if err := json.Unmarshal(out, &raw); err != nil {
+			t.Fatal(err)
+		}
+		for i, row := range result.Tracks {
+			fields := raw.Tracks[i]
+			_, hasDigest := fields["sha256"]
+			if hasDigest != (row.Publication == "published") || len(fields) != 7+map[bool]int{true: 1}[hasDigest] {
+				t.Fatalf("unexpected worker fields %v", fields)
+			}
+			if row.Position != i+1 || row.SoundCloudID != ids[i] || row.Outcome != outcomes[i] || row.Playback != "unavailable" || row.AudioID != "" {
+				t.Fatal(row)
+			}
+			if row.Outcome == "present" || row.Outcome == "new" {
+				if row.Publication != "published" || row.SHA256 != digests[ids[i]] {
+					t.Fatal(row)
+				}
+			} else if row.Publication != "unpublished" || row.SHA256 != "" {
+				t.Fatal(row)
+			}
+		}
+	}
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
+	for _, change := range [][2]string{{"publish_source: soundcloud-likes", ""}, {"enabled: true", "enabled: false"}, {"enabled: true", ""}, {"/scratch", "/music"}, {"/listener/likes", "/listener/sets/mix"}} {
+		write("config.yaml", strings.Replace(cfg, change[0], change[1], 1))
+		run()
+	}
+	write("config.yaml", cfg)
+	for _, counts := range []string{`{"kind":"user"}`, `{"kind":"user","likes_count":5}`} {
+		t.Setenv("UDL_TEST_SC_MEMBERSHIP", counts)
+		run()
+	}
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
+	state := filepath.Join(root, "state/likes.scdl")
+	release, busy, err := engine.TryLockSourceState(state)
+	if err != nil || busy {
+		t.Fatal(err)
+	}
+	run()
+	release()
+	if _, err := os.Stat(filepath.Join(root, "calls")); !os.IsNotExist(err) {
+		t.Fatal("downloaded before verification")
+	}
+	run("new", "skipped", "failed", "new")
+	if read("calls") != "1\n2\n"+newest+"\n" {
+		t.Fatal("wrong download order")
+	}
+	const folder = "music/soundcloud-likes/"
+	if read(folder+"1.flac") != read("1.flac") || read(folder+newest+".mp3") != read(newest+".mp3") {
+		t.Fatal("wrong destination")
+	}
+	snapshot := read("state/likes.scdl")
+	record := read("state/likes.scdl.verified.json")
+	write("config.yaml", strings.Replace(cfg, "/music", "/other", 1))
+	run()
+	if entries, err := os.ReadDir(filepath.Join(root, "other")); err != nil || len(entries) != 0 || read("state/likes.scdl") != snapshot || read("state/likes.scdl.verified.json") != record {
+		t.Fatal("mismatched library changed files")
+	}
+	write("config.yaml", cfg)
+	// Simulate exit after the final link and before its sync row was committed.
+	write("state/likes.scdl", "soundcloud 1 1.flac\n")
+	write("retry", "")
+	write(folder+"2.mp3", "occupied")
+	run("present", "skipped", "failed", "present")
+	if read(folder+"2.mp3") != "occupied" {
+		t.Fatal("overwritten")
+	}
+	if err := os.Remove(filepath.Join(root, folder+"2.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	run("present", "skipped", "new", "present")
+	run("present", "skipped", "present", "present")
+	if read("calls") != "1\n2\n"+newest+"\n2\n2\n" {
+		t.Fatal("repeated download", read("calls"))
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, folder)); err != nil || len(entries) != 3 {
+		t.Fatal(entries, err)
+	}
+	write("listing", strings.Split(listing.String(), "\n")[0]+"\n")
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":1}`)
+	run("present")
+	if read(folder+"1.flac") != read("1.flac") {
+		t.Fatal("removed older Like")
+	}
+	write(folder+newest+".mp3", "changed")
+	run("failed")
+}

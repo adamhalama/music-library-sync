@@ -21,7 +21,7 @@ import (
 	"github.com/jaa/update-downloads/internal/fileops"
 )
 
-// VerifiedMedia binds a Spotify recording to exact bytes in the scratch folder.
+// VerifiedMedia binds a recording to exact bytes.
 type VerifiedMedia struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
@@ -188,6 +188,10 @@ func (r verifiedPlaylist) save(path string) error {
 	if err != nil {
 		return err
 	}
+	return savePublicationFile(path, data)
+}
+
+func savePublicationFile(path string, data []byte) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
@@ -393,6 +397,10 @@ func syncScratchPath(root, rel string) error {
 }
 
 func verifyRecording(ctx context.Context, stage downloadStage, rel, id, isrc string, duration time.Duration) (VerifiedMedia, error) {
+	return verifyAudio(ctx, stage, rel, duration, func(tags spotifyMigrationLocal) bool { return tags.ISRC == isrc && (tags.ID == "" || tags.ID == id) })
+}
+
+func verifyAudio(ctx context.Context, stage downloadStage, rel string, duration time.Duration, matches func(spotifyMigrationLocal) bool) (VerifiedMedia, error) {
 	var file VerifiedMedia
 	path, err := stage.regularPath(rel)
 	if err != nil {
@@ -408,8 +416,8 @@ func verifyRecording(ctx context.Context, stage downloadStage, rel, id, isrc str
 		args = append(args, "-count_packets")
 	}
 	tags, err := probeSpotifyTags(ctx, path, args...)
-	if err != nil || tags.ISRC != isrc || (tags.ID != "" && tags.ID != id) || tags.Duration <= 0 || (tags.Duration-duration).Abs() > spotifyMigrationDurationTolerance {
-		return file, errors.New("recording does not match Spotify")
+	if err != nil || !matches(tags) || tags.Duration <= 0 || (tags.Duration-duration).Abs() > spotifyMigrationDurationTolerance {
+		return file, errors.New("recording does not match provider metadata")
 	}
 	// A truncated file can still advertise the full duration in its header.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -442,7 +450,7 @@ func verifyRecording(ctx context.Context, stage downloadStage, rel, id, isrc str
 	if err != nil || !os.SameFile(before, after) || after.Size() != size || before.Size() != size || !before.ModTime().Equal(after.ModTime()) {
 		return file, errors.New("audio changed during verification")
 	}
-	return VerifiedMedia{Path: rel, SHA256: fmt.Sprintf("%x", h.Sum(nil)), Size: size, ISRC: isrc}, nil
+	return VerifiedMedia{Path: rel, SHA256: fmt.Sprintf("%x", h.Sum(nil)), Size: size, ISRC: tags.ISRC}, nil
 }
 
 // An MP3 can end cleanly at any frame. Compare the number of packets actually

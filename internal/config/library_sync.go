@@ -66,9 +66,24 @@ func LoadPublicationConfig(path string) (Config, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path || !filepath.IsAbs(path) {
 		return Config{}, fmt.Errorf("publication requires a canonical configuration path")
 	}
-	if err := mergeFile(&cfg, path, true); err != nil {
+	payload, err := os.ReadFile(path)
+	if err != nil {
 		return Config{}, err
 	}
+	fc, err := parseFileConfig(payload, path)
+	if err != nil {
+		return Config{}, err
+	}
+	// Ordinary sync defaults to enabled. A server Likes job requires an
+	// explicit source opt-in in addition to the publication allowlist.
+	if fc.Sources != nil {
+		for _, source := range *fc.Sources {
+			if source.Type == SourceTypeSoundCloud && source.Enabled == nil {
+				return Config{}, fmt.Errorf("SoundCloud publication requires explicit enabled: true")
+			}
+		}
+	}
+	applyFileConfig(&cfg, fc)
 	normalize(&cfg)
 	return cfg, nil
 }

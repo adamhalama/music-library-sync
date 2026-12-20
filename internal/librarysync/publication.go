@@ -19,15 +19,16 @@ type Publication struct {
 }
 
 type PublishedTrack struct {
-	SpotifyID   string `json:"spotifyId"`
-	Position    int    `json:"position"`
-	Title       string `json:"title"`
-	Artist      string `json:"artist"`
-	Outcome     string `json:"outcome"`
-	Publication string `json:"publication"`
-	SHA256      string `json:"sha256,omitempty"`
-	Playback    string `json:"playback"`
-	AudioID     string `json:"audioId,omitempty"`
+	SpotifyID    string `json:"spotifyId,omitempty"`
+	SoundCloudID string `json:"soundcloudId,omitempty"`
+	Position     int    `json:"position"`
+	Title        string `json:"title"`
+	Artist       string `json:"artist"`
+	Outcome      string `json:"outcome"`
+	Publication  string `json:"publication"`
+	SHA256       string `json:"sha256,omitempty"`
+	Playback     string `json:"playback"`
+	AudioID      string `json:"audioId,omitempty"`
 }
 
 // PublishPlaylist accepts one dedicated server configuration. No peer, local
@@ -39,6 +40,9 @@ func PublishPlaylist(ctx context.Context, cfg config.Config, id string, syncer *
 		return result, err
 	}
 	source := cfg.Sources[0]
+	if id == engine.LikesSourceID {
+		return scanner.publishLikes(ctx, cfg, syncer)
+	}
 	err = syncer.WithVerifiedSpotify(ctx, cfg, source, func(tracks []engine.VerifiedTrack) error {
 		files := map[string]engine.VerifiedMedia{}
 		results := map[string]PublishedTrack{}
@@ -90,8 +94,14 @@ func publicationScanner(cfg config.Config, id string) (Scanner, error) {
 		return Scanner{}, errors.New("publication requires one allowlisted source")
 	}
 	src := cfg.Sources[0]
-	if src.ID != id || !src.Enabled || src.Type != config.SourceTypeSpotify || src.Adapter.Kind != "deemix" || src.Sync.AppendOnly || cfg.Rekordbox != nil {
-		return Scanner{}, errors.New("publication requires an enabled Spotify deemix source")
+	extension := ".spotify"
+	supported := src.Type == config.SourceTypeSpotify && src.Adapter.Kind == "deemix"
+	if id == engine.LikesSourceID {
+		extension = ".scdl"
+		supported = src.Type == config.SourceTypeSoundCloud && src.Adapter.Kind == "scdl"
+	}
+	if src.ID != id || !src.Enabled || !supported || src.Sync.AppendOnly || cfg.Rekordbox != nil {
+		return Scanner{}, errors.New("publication requires an enabled Spotify deemix or SoundCloud Likes source")
 	}
 	if err := config.Validate(cfg); err != nil {
 		return Scanner{}, err
@@ -114,8 +124,8 @@ func publicationScanner(cfg config.Config, id string) (Scanner, error) {
 			}
 		}
 	}
-	if strings.TrimSpace(src.StateFile) != src.StateFile || !strings.HasSuffix(src.StateFile, ".spotify") || filepath.Base(src.StateFile) != src.StateFile || strings.Contains(src.StateFile, "$") {
-		return Scanner{}, errors.New("publication requires a .spotify state filename")
+	if strings.TrimSpace(src.StateFile) != src.StateFile || !strings.HasSuffix(src.StateFile, extension) || filepath.Base(src.StateFile) != src.StateFile || strings.Contains(src.StateFile, "$") {
+		return Scanner{}, fmt.Errorf("publication requires a %s state filename", extension)
 	}
 	path := filepath.Join(state, src.StateFile)
 	controls := []string{path, path + ".lock", path + ".verified.json", settings.Navidrome.ScanLock}

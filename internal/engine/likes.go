@@ -35,6 +35,7 @@ type LikeResult struct {
 }
 
 type LikesJob struct {
+	publication   *likesPublication
 	Source        config.Source
 	ExpectedCount *int // Independent Likes count. A missing count cannot establish completeness.
 	Scratch       string
@@ -58,7 +59,14 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		!likesURL.MatchString(effectiveSoundCloudListURL(s)) || j.Download == nil || j.PublishTrack == nil {
 		return LikesResult{}, errors.New("expected an enabled SoundCloud Likes source and isolated downloader and publisher")
 	}
-	if err := checkLikesRoots(j.Scratch, s.TargetDir); err != nil {
+	root := s.TargetDir
+	if j.publication != nil {
+		root = j.publication.library
+		if s.TargetDir != filepath.Join(root, s.ID) {
+			return LikesResult{}, errors.New("invalid Likes publication root")
+		}
+	}
+	if err := checkLikesRoots(j.Scratch, root); err != nil {
 		return LikesResult{}, err
 	}
 	state, err := ParseSoundCloudStateRows(j.State)
@@ -88,7 +96,11 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	if err != nil {
 		return LikesResult{}, err
 	}
-	if j.ExpectedCount == nil || len(tracks) != *j.ExpectedCount {
+	if j.publication != nil {
+		if err := verifySoundCloudMembership(ctx, effectiveSoundCloudListURL(s), tracks); err != nil {
+			return LikesResult{}, err
+		}
+	} else if j.ExpectedCount == nil || len(tracks) != *j.ExpectedCount {
 		return LikesResult{}, errIncompleteSoundCloudList
 	}
 	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, len(tracks))}
@@ -122,6 +134,9 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 		sum, err := presentLike(j.Source.TargetDir, rel)
 		if err != nil {
 			return err
+		}
+		if j.publication != nil && j.publication.files[t.ID].SHA256 != sum {
+			return errors.New("published Like changed")
 		}
 		row.Relative, row.SHA256 = rel, sum
 		row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
@@ -160,7 +175,12 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 	if _, ok := owners[key]; ok {
 		return errors.New("SoundCloud filename already belongs to another ID")
 	}
-	added, err := j.PublishTrack(ctx, dir, j.Source.TargetDir, j.Source.ID, rel, sum)
+	var added bool
+	if j.publication != nil {
+		added, err = j.publishVerifiedLike(ctx, t.ID, dir, rel, sum, duration)
+	} else {
+		added, err = j.PublishTrack(ctx, dir, j.Source.TargetDir, j.Source.ID, rel, sum)
+	}
 	if err != nil {
 		return err
 	}
