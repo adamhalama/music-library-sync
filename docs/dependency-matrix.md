@@ -51,3 +51,7 @@ The public macOS release path now uses the external dependency contract by defau
 
 - Homebrew installs `udl` with external `scdl` and `yt-dlp` formula dependencies
 - Tarball installs ship `udl` only and rely on `doctor` / TUI repair guidance when tools are missing
+
+## Linux server
+
+The [server installer](linux-server.md) pins scdl 3.0.9, yt-dlp 2026.11.23, a static FFmpeg and ffprobe build from the 8.1.4 series, and deemix CLI 0.1.0. The deemix release embeds Node 20.

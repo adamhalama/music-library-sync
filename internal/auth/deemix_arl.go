@@ -46,6 +46,9 @@ func (r DeemixARLResolver) ResolveWithSource() (string, CredentialStorageSource,
 	if value := strings.TrimSpace(getenv("UDL_DEEMIX_ARL")); value != "" {
 		return value, CredentialStorageSourceEnv, nil
 	}
+	if value := readSystemdCredential(getenv, "deezer-arl"); value != "" {
+		return value, CredentialStorageSourceSystemd, nil
+	}
 
 	command := r.Command
 	if command == nil {

@@ -1,4 +1,4 @@
-.PHONY: build test smoke-main smoke-freedl smoke-all install uninstall clean legacy-install legacy-uninstall
+.PHONY: build build-linux-amd64 test smoke-main smoke-freedl smoke-all install uninstall clean legacy-install legacy-uninstall
 
 GO ?= go
 PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /usr/local)
@@ -19,6 +19,11 @@ build:
 	@mkdir -p "$(CURDIR)/bin"
 	@$(GO) build -ldflags "$(LDFLAGS)" -o "$(OUT)" $(CMD)
 	@echo "Built -> $(OUT)"
+
+build-linux-amd64:
+	@mkdir -p "$(CURDIR)/dist/linux-amd64"
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o "$(CURDIR)/dist/linux-amd64/$(NAME)" $(CMD)
+	@echo "Built -> $(CURDIR)/dist/linux-amd64/$(NAME)"
 
 test:
 	@$(GO) test ./...

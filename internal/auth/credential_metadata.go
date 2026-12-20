@@ -22,11 +22,12 @@ const (
 type CredentialStorageSource string
 
 const (
-	CredentialStorageSourceNone        CredentialStorageSource = ""
-	CredentialStorageSourceEnv         CredentialStorageSource = "env"
-	CredentialStorageSourceKeychain    CredentialStorageSource = "keychain"
-	CredentialStorageSourceSpotDL      CredentialStorageSource = "spotdl_config"
-	CredentialStorageSourceUnknown     CredentialStorageSource = "unknown"
+	CredentialStorageSourceNone     CredentialStorageSource = ""
+	CredentialStorageSourceEnv      CredentialStorageSource = "env"
+	CredentialStorageSourceSystemd  CredentialStorageSource = "systemd"
+	CredentialStorageSourceKeychain CredentialStorageSource = "keychain"
+	CredentialStorageSourceSpotDL   CredentialStorageSource = "spotdl_config"
+	CredentialStorageSourceUnknown  CredentialStorageSource = "unknown"
 )
 
 type CredentialHealth string
@@ -39,10 +40,10 @@ const (
 )
 
 type CredentialMetadata struct {
-	LastCheckedAt     time.Time               `json:"last_checked_at,omitempty"`
-	LastFailureKind   string                  `json:"last_failure_kind,omitempty"`
-	LastFailureMessage string                 `json:"last_failure_message,omitempty"`
-	StorageSource     CredentialStorageSource `json:"storage_source,omitempty"`
+	LastCheckedAt      time.Time               `json:"last_checked_at,omitempty"`
+	LastFailureKind    string                  `json:"last_failure_kind,omitempty"`
+	LastFailureMessage string                  `json:"last_failure_message,omitempty"`
+	StorageSource      CredentialStorageSource `json:"storage_source,omitempty"`
 }
 
 type CredentialMetadataStore struct {

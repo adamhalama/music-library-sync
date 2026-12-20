@@ -114,17 +114,19 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	stdoutTail := newTailBuffer(64 * 1024)
 	stderrTail := newTailBuffer(64 * 1024)
 
-	rateLimitAbort := false
-	var rateLimitAbortOnce sync.Once
-	abortForRateLimit := func(line string) {
-		retryAfter, ok := parseSpotifyRateLimitRetryAfterSeconds(line)
-		if !ok || retryAfter < spotifyRateLimitAbortThresholdSeconds {
-			return
+	var outputFailure error
+	var abortOnce sync.Once
+	abortOnOutput := func(line string) {
+		var failure error
+		if spec.AbortOnOutput != nil {
+			failure = spec.AbortOnOutput(line)
 		}
-		rateLimitAbortOnce.Do(func() {
-			rateLimitAbort = true
-			cancel()
-		})
+		if retryAfter, ok := parseSpotifyRateLimitRetryAfterSeconds(line); failure == nil && ok && retryAfter >= spotifyRateLimitAbortThresholdSeconds {
+			failure = errors.New("Spotify rate-limit retry window is too long")
+		}
+		if failure != nil {
+			abortOnce.Do(func() { outputFailure = failure; cancel() })
+		}
 	}
 
 	stdoutSink := io.Writer(stdoutTail)
@@ -135,8 +137,8 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 	if r.Stderr != nil {
 		stderrSink = io.MultiWriter(r.Stderr, stderrTail)
 	}
-	stdoutSink = newLineObserverWriter(stdoutSink, joinLineObservers(abortForRateLimit, spec.StdoutObservers))
-	stderrSink = newLineObserverWriter(stderrSink, joinLineObservers(abortForRateLimit, spec.StderrObservers))
+	stdoutSink = newLineObserverWriter(stdoutSink, joinLineObservers(abortOnOutput, spec.StdoutObservers))
+	stderrSink = newLineObserverWriter(stderrSink, joinLineObservers(abortOnOutput, spec.StderrObservers))
 	var stdoutRedactor, stderrRedactor *redactingOutput
 	if spec.RedactOutput != nil {
 		stdoutRedactor = &redactingOutput{dst: stdoutSink, redact: spec.RedactOutput}
@@ -181,6 +183,11 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		StderrTail: stderrTail.String(),
 		Err:        err,
 	}
+	if outputFailure != nil {
+		result.Err = outputFailure
+		result.ExitCode = 1
+		return result
+	}
 	if err == nil {
 		result.ExitCode = 0
 		return result
@@ -190,10 +197,6 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 		result.TimedOut = true
 	}
 	if runCtx.Err() == context.Canceled {
-		if rateLimitAbort {
-			result.ExitCode = 1
-			return result
-		}
 		result.Interrupted = true
 		result.ExitCode = 130
 		return result

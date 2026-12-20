@@ -32,6 +32,9 @@ func InspectSoundCloudClientID(stateDir string) CredentialStatus {
 		case CredentialStorageSourceKeychain:
 			status.Health = CredentialHealthAvailable
 			status.Summary = "Available in macOS Keychain."
+		case CredentialStorageSourceSystemd:
+			status.Health = CredentialHealthExternalOverride
+			status.Summary = "Available via systemd credential file."
 		case CredentialStorageSourceEnv:
 			status.Health = CredentialHealthExternalOverride
 			status.Summary = "Available via environment override."
@@ -59,6 +62,9 @@ func InspectDeemixARL(stateDir string) CredentialStatus {
 		case CredentialStorageSourceKeychain:
 			status.Health = CredentialHealthAvailable
 			status.Summary = "Available in macOS Keychain."
+		case CredentialStorageSourceSystemd:
+			status.Health = CredentialHealthExternalOverride
+			status.Summary = "Available via systemd credential file."
 		case CredentialStorageSourceEnv:
 			status.Health = CredentialHealthExternalOverride
 			status.Summary = "Available via environment override."
@@ -86,6 +92,9 @@ func InspectSpotifyCredentials(stateDir string) CredentialStatus {
 		case CredentialStorageSourceKeychain:
 			status.Health = CredentialHealthAvailable
 			status.Summary = "Available in macOS Keychain."
+		case CredentialStorageSourceSystemd:
+			status.Health = CredentialHealthExternalOverride
+			status.Summary = "Available via systemd credential file."
 		case CredentialStorageSourceEnv:
 			status.Health = CredentialHealthExternalOverride
 			status.Summary = "Available via environment override."

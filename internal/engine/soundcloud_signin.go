@@ -164,7 +164,7 @@ func (a soundCloudSignIn) lookup(ctx context.Context, resource, template string,
 		return nil, false, errUntrustedSoundCloudSignInURL
 	}
 	const rowPrefix = "udl-track\t"
-	args := []string{"--ignore-config", "--no-plugin-dirs", "--no-quiet", "--no-progress", "--simulate", "--print", rowPrefix + template}
+	args := []string{"--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-quiet", "--no-progress", "--simulate", "--print", rowPrefix + template}
 	args = append(args, options...)
 	args = append(args, "--", resource)
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)

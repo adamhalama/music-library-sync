@@ -67,6 +67,15 @@ func (r SpotifyCredentialsResolver) ResolveWithSource() (SpotifyCredentials, Cre
 		return SpotifyCredentials{}, CredentialStorageSourceEnv, fmt.Errorf("both UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET are required")
 	}
 
+	clientID = readSystemdCredential(getenv, "spotify-client-id")
+	clientSecret = readSystemdCredential(getenv, "spotify-client-secret")
+	if clientID != "" && clientSecret != "" {
+		return SpotifyCredentials{ClientID: clientID, ClientSecret: clientSecret}, CredentialStorageSourceSystemd, nil
+	}
+	if clientID != "" || clientSecret != "" {
+		return SpotifyCredentials{}, CredentialStorageSourceSystemd, fmt.Errorf("both Spotify systemd credential files are required")
+	}
+
 	command := r.Command
 	if command == nil {
 		command = runCommandOutput

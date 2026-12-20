@@ -3,10 +3,14 @@ package auth
 import (
 	"fmt"
 	"os/exec"
+	"runtime"
 	"strings"
 )
 
 func runCommandOutput(name string, args ...string) ([]byte, error) {
+	if name == "security" && runtime.GOOS != "darwin" {
+		return nil, fmt.Errorf("macOS Keychain is unavailable on %s", runtime.GOOS)
+	}
 	return exec.Command(name, args...).Output()
 }
 

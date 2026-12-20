@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -171,6 +172,82 @@ func (a fakeSpotifyAdapter) BuildExecSpec(source config.Source, defaults config.
 }
 
 type fakeDeemixAdapter struct{}
+
+func TestSpotifyDeemixARLRejectionPreservesPublishedTrackState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test is POSIX-specific")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+set -eu
+state="$(dirname "$3")/state"
+case "$1" in
+  */1abc234def)
+    grep -q '^4abc234def' "$state"
+    printf 'complete' > "$3/published.mp3"
+    ;;
+  */2abc234def)
+    grep -q '^1abc234def' "$state"
+    printf 'partial' > "$3/rejected.mp3"
+    printf 'Enter your ARL: ' >&2
+    exec sleep 15
+    ;;
+  *) touch "$(dirname "$3")/unexpected"
+     exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "deemix"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state")
+	if err := os.WriteFile(statePath, []byte("9abc234def\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stageTestWrite(t, filepath.Join(dir, "local.mp3"), "existing")
+	runtimeDir := filepath.Join(dir, "runtime")
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := config.Source{
+		ID: "spotify", Type: config.SourceTypeSpotify, TargetDir: dir,
+		Adapter: config.AdapterSpec{Kind: "deemix"}, DeemixRuntimeDir: runtimeDir,
+	}
+	plan := spotifyDeemixExecutionPlan{
+		Source: source, StateWritePath: statePath,
+		PlannedTrackIDs: []string{"1abc234def", "2abc234def", "3abc234def"},
+		BackfillEntries: []spotifyStateBackfillEntry{{ID: "4abc234def", DisplayName: "Local track", LocalPath: "local.mp3"}},
+		TrackMetadata: map[string]spotifyTrackMetadata{
+			"1abc234def": {Title: "First track", Artist: "Artist"},
+			"2abc234def": {Title: "Second track", Artist: "Artist"},
+			"3abc234def": {Title: "Third track", Artist: "Artist"},
+		},
+	}
+	var messages bytes.Buffer
+	syncer := NewSyncer(nil, NewSubprocessRunner(nil, nil, nil), output.NewHumanEmitter(&messages, &messages, false, true))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	outcome := syncer.runSpotifyDeemix(ctx, config.Config{}, source, fakeDeemixAdapter{}, source, nil, &plan, SyncOptions{})
+	if outcome.Failed != 1 || outcome.Succeeded != 0 || outcome.Interrupted ||
+		!strings.Contains(messages.String(), "needs attention: Deezer ARL invalid or expired") || ctx.Err() != nil {
+		t.Fatalf("expected prompt to fail the source immediately, got %+v and %s", outcome, messages.String())
+	}
+	wantState := "9abc234def\n\n4abc234def\ttitle=Local+track\tpath=local.mp3\n\n1abc234def\ttitle=Artist+-+First+track\tpath=published.mp3\n"
+	if payload, err := os.ReadFile(statePath); err != nil || string(payload) != wantState {
+		t.Fatalf("expected state for existing and published tracks only, got %q, %v", payload, err)
+	}
+	if payload, err := os.ReadFile(filepath.Join(dir, "published.mp3")); err != nil || string(payload) != "complete" {
+		t.Fatalf("earlier publication lost: %q, %v", payload, err)
+	}
+	for _, name := range []string{"rejected.mp3", "unexpected", "runtime"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be absent, got %v", name, err)
+		}
+	}
+	if stages, err := filepath.Glob(filepath.Join(dir, stagePrefix(source.ID)+"*")); err != nil || len(stages) > 0 {
+		t.Fatalf("unexpected stages after ARL failure: %v, %v", stages, err)
+	}
+}
 
 func (a fakeDeemixAdapter) Kind() string                              { return "deemix" }
 func (a fakeDeemixAdapter) Binary() string                            { return "deemix" }

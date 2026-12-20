@@ -20,6 +20,7 @@ type ExecSpec struct {
 	Timeout            time.Duration
 	DisplayCommand     string
 	RedactOutput       func(string) string
+	AbortOnOutput      func(string) error
 	Stdin              io.Reader
 	StdoutObservers    []func(line string)
 	StderrObservers    []func(line string)

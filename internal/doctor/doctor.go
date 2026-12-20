@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -248,9 +249,9 @@ func (c *Checker) Check(ctx context.Context, cfg config.Config) Report {
 		if targetAccess.Err != nil {
 			report.Checks = append(report.Checks, Check{Severity: SeverityError, Name: "filesystem", Message: fmt.Sprintf("source %s target_dir is not writable: %v", source.ID, targetAccess.Err)})
 		} else if targetAccess.Creatable {
-			report.Checks = append(report.Checks, Check{Severity: SeverityInfo, Name: "filesystem", Message: fmt.Sprintf("source %s target directory will be created on first sync", source.ID)})
+			report.Checks = append(report.Checks, Check{Severity: SeverityError, Name: "filesystem", Message: fmt.Sprintf("source %s target_dir does not exist; create it before sync (%s)", source.ID, targetDir)})
 		} else {
-			report.Checks = append(report.Checks, Check{Severity: SeverityInfo, Name: "filesystem", Message: fmt.Sprintf("source %s target_dir is writable", source.ID)})
+			report.Checks = append(report.Checks, Check{Severity: SeverityInfo, Name: "filesystem", Message: fmt.Sprintf("source %s target_dir is writable (%s)", source.ID, targetDir)})
 		}
 
 		if source.Type == config.SourceTypeSpotify {
@@ -449,6 +450,8 @@ func (c *Checker) soundCloudClientIDCheck(stateDir string) Check {
 			}
 		}
 		switch source {
+		case auth.CredentialStorageSourceSystemd:
+			return Check{Severity: SeverityInfo, Name: "auth", Message: "SoundCloud client ID is available via systemd credential file"}
 		case auth.CredentialStorageSourceEnv:
 			return Check{
 				Severity: SeverityInfo,
@@ -479,8 +482,15 @@ func (c *Checker) soundCloudClientIDCheck(stateDir string) Check {
 	return Check{
 		Severity: SeverityError,
 		Name:     "auth",
-		Message:  "SoundCloud client ID is missing; open `udl tui`, choose Credentials, and save it to Keychain or set SCDL_CLIENT_ID",
+		Message:  credentialGuidance("SoundCloud client ID", "SCDL_CLIENT_ID", "SoundCloud client ID is missing; open `udl tui`, choose Credentials, and save it to Keychain or set SCDL_CLIENT_ID"),
 	}
+}
+
+func credentialGuidance(name, env, macOSMessage string) string {
+	if runtime.GOOS == "linux" {
+		return fmt.Sprintf("%s missing; set %s or supply the systemd credential files", name, env)
+	}
+	return macOSMessage
 }
 
 func (c *Checker) soundCloudCredentialFailure(stateDir string, source auth.CredentialStorageSource) (bool, string) {
@@ -523,10 +533,12 @@ func (c *Checker) deemixARLCheck() []Check {
 		return []Check{{
 			Severity: SeverityError,
 			Name:     "auth",
-			Message:  "deemix Spotify sources require Deezer ARL; open `udl tui`, choose Credentials, and save it to Keychain or set UDL_DEEMIX_ARL",
+			Message:  credentialGuidance("Deezer ARL", "UDL_DEEMIX_ARL", "deemix Spotify sources require Deezer ARL; open `udl tui`, choose Credentials, and save it to Keychain or set UDL_DEEMIX_ARL"),
 		}}
 	}
 	switch source {
+	case auth.CredentialStorageSourceSystemd:
+		return []Check{{Severity: SeverityInfo, Name: "auth", Message: "Deezer ARL available via systemd credential files"}}
 	case auth.CredentialStorageSourceEnv:
 		return []Check{{Severity: SeverityInfo, Name: "auth", Message: "Deezer ARL is available via environment override"}}
 	case auth.CredentialStorageSourceKeychain:
@@ -553,10 +565,12 @@ func (c *Checker) spotifyCredentialsCheck() []Check {
 		return []Check{{
 			Severity: SeverityError,
 			Name:     "auth",
-			Message:  "deemix Spotify sources require Spotify app credentials; open `udl tui`, choose Credentials, and save them to Keychain or set UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET",
+			Message:  credentialGuidance("Spotify app credentials", "UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET", "deemix Spotify sources require Spotify app credentials; open `udl tui`, choose Credentials, and save them to Keychain or set UDL_SPOTIFY_CLIENT_ID and UDL_SPOTIFY_CLIENT_SECRET"),
 		}}
 	}
 	switch source {
+	case auth.CredentialStorageSourceSystemd:
+		return []Check{{Severity: SeverityInfo, Name: "auth", Message: "Spotify app credentials available via systemd credential files"}}
 	case auth.CredentialStorageSourceEnv:
 		return []Check{{Severity: SeverityInfo, Name: "auth", Message: "Spotify app credentials are available via environment override"}}
 	case auth.CredentialStorageSourceKeychain:
@@ -768,6 +782,9 @@ func requiredBinaries(cfg config.Config, matrix map[string]dependencyMatrixRule)
 				MinVersion: minVersionOrDefault(source.Adapter.MinVersion, "0.1.0"),
 			}
 		case "scdl":
+			if runtime.GOOS == "linux" {
+				seen["ffmpeg"] = dependency{Binary: "ffmpeg", MinVersion: "0.0.0"}
+			}
 			scdlMin := "3.0.0"
 			if hasSCDLRule && strings.TrimSpace(scdlRule.MinVersion) != "" {
 				scdlMin = scdlRule.MinVersion
@@ -865,7 +882,11 @@ func minVersionOrDefault(candidate string, fallback string) string {
 }
 
 func defaultReadVersion(ctx context.Context, binary string) (string, error) {
-	cmd := exec.CommandContext(ctx, binary, "--version")
+	flag := "--version"
+	if binary == "ffmpeg" {
+		flag = "-version"
+	}
+	cmd := exec.CommandContext(ctx, binary, flag)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
