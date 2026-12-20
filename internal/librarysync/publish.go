@@ -143,13 +143,15 @@ func hasSameFileAncestor(p string, target os.FileInfo) bool {
 	}
 }
 
+var errPathAlias = errors.New("ambiguous path alias")
+
 func checkDirEntryAliases(entries []string, want string) (bool, error) {
 	wantKey, hasExact := comparisonKey(want), false
 	for _, entry := range entries {
 		if entry == want {
 			hasExact = true
 		} else if comparisonKey(entry) == wantKey {
-			return false, fmt.Errorf("ambiguous path alias %q for %q", entry, want)
+			return false, fmt.Errorf("%w %q for %q", errPathAlias, entry, want)
 		}
 	}
 	return hasExact, nil

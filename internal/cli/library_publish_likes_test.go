@@ -284,17 +284,28 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	// An interruption before installation can leave a verified intent
 	// pointing at an occupied name. It must not block a different new Like.
-	write("state/likes.scdl", snapshot)
-	write(folder+"2.m4a", "different bytes")
-	ids = []string{"4", "2"}
-	write("4.mp3", read(newest+".mp3"))
-	digests["4"] = digests[newest]
+	intent := read("state/likes.scdl.verified.json")
 	lines := strings.Split(listing.String(), "\n")
-	write("listing", strings.ReplaceAll(lines[0], newest, "4")+"\n"+lines[2]+"\n")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":2}`)
-	run("new", "failed")
-	if read(folder+"2.m4a") != "different bytes" || read(folder+"4.mp3") != read("4.mp3") || strings.Contains(read("state/likes.scdl"), "soundcloud 2 ") {
-		t.Fatal("conflicting intent blocked unrelated publication")
+	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
+		t.Fatal(err)
+	}
+	for i, occupied := range []string{"2.m4a", "2.M4A"} {
+		write("state/likes.scdl", snapshot)
+		write("state/likes.scdl.verified.json", intent)
+		write(folder+occupied, "different bytes")
+		id := fmt.Sprint(i + 4)
+		ids = []string{id, "2"}
+		write(id+".mp3", read(newest+".mp3"))
+		digests[id] = digests[newest]
+		write("listing", strings.ReplaceAll(lines[0], newest, id)+"\n"+lines[2]+"\n")
+		run("new", "failed")
+		if read(folder+occupied) != "different bytes" || read(folder+id+".mp3") != read(id+".mp3") || strings.Contains(read("state/likes.scdl"), "soundcloud 2 ") {
+			t.Fatal("conflicting intent blocked unrelated publication")
+		}
+		if err := os.Remove(filepath.Join(root, folder, occupied)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ids = []string{newest}
 	write("listing", lines[0]+"\n")

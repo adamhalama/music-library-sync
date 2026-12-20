@@ -13,8 +13,8 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
-// ErrLikeDestinationConflict means a complete read proved that another
-// file occupies an uncommitted Like's destination.
+// ErrLikeDestinationConflict means a different file or filename alias
+// occupies an uncommitted Like's destination.
 var ErrLikeDestinationConflict = errors.New("Likes destination contains different bytes")
 
 type likesPublication struct {

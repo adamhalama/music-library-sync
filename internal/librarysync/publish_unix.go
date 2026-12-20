@@ -83,17 +83,22 @@ func recoverPublishedLike(ctx context.Context, library, relative, sum string) er
 	}
 	defer root.Close()
 	destParent, closeParent, err := walkDirs(ctx, root, append([]string{engine.LikesSourceID}, parts[:len(parts)-1]...), false)
+	if errors.Is(err, errPathAlias) {
+		return engine.ErrLikeDestinationConflict
+	}
 	if err != nil {
 		return err
 	}
 	defer closeParent()
 	name := parts[len(parts)-1]
-	if exists, err := inspectDirEntry(destParent, name); err != nil {
+	if exists, err := inspectDirEntry(destParent, name); errors.Is(err, errPathAlias) {
+		return engine.ErrLikeDestinationConflict
+	} else if err != nil {
 		return err
 	} else if !exists {
 		return os.ErrNotExist
 	}
-	if err := verifyDestFile(ctx, destParent, name, sum); errors.Is(err, errDigestMismatch) || errors.Is(err, errEmptyMedia) {
+	if err := verifyDestFile(ctx, destParent, name, sum); errors.Is(err, errDigestMismatch) || errors.Is(err, errEmptyMedia) || errors.Is(err, errNotRegular) {
 		return engine.ErrLikeDestinationConflict
 	} else if err != nil {
 		return err
