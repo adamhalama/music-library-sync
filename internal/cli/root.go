@@ -76,6 +76,7 @@ Start here:
 	root.AddCommand(newTUICommand(app))
 	root.AddCommand(newDoctorCommand(app))
 	root.AddCommand(newSyncCommand(app))
+	root.AddCommand(newAuditCommand(app))
 	root.AddCommand(newValidateCommand(app))
 	root.AddCommand(newMigrateCommand(app))
 	root.AddCommand(newConfigCommand(app))

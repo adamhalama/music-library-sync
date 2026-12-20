@@ -387,6 +387,14 @@ func appendSpotifyStateBackfillEntries(path string, entries []spotifyStateBackfi
 }
 
 func parseSpotifyStateLine(line string) (string, spotifyStateEntry) {
+	id, entry := parseSpotifyStateLineRaw(line)
+	entry.LocalPath = normalizeSpotifyStatePath(entry.LocalPath)
+	return id, entry
+}
+
+// The audit validates paths before normalization can remove a leading slash
+// or a parent directory component.
+func parseSpotifyStateLineRaw(line string) (string, spotifyStateEntry) {
 	entry := spotifyStateEntry{}
 	raw := strings.TrimSpace(line)
 	if raw == "" {
@@ -412,7 +420,7 @@ func parseSpotifyStateLine(line string) (string, spotifyStateEntry) {
 		case strings.HasPrefix(trimmed, "title="):
 			entry.DisplayName = decodeSpotifyStateValue(strings.TrimPrefix(trimmed, "title="))
 		case strings.HasPrefix(trimmed, "path="):
-			entry.LocalPath = normalizeSpotifyStatePath(decodeSpotifyStateValue(strings.TrimPrefix(trimmed, "path=")))
+			entry.LocalPath = decodeSpotifyStateValue(strings.TrimPrefix(trimmed, "path="))
 		case entry.DisplayName == "":
 			entry.DisplayName = trimmed
 		}
