@@ -29,11 +29,13 @@ type likesRecord struct {
 
 // WithVerifiedLikes holds the normal scdl lock through the scan. The configured
 // target is private scratch. State paths are relative to the published source.
-func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, source config.Source, library string,
-	publish func(context.Context, string, string, string, string, string) (bool, error), finish func(LikesResult, map[string]VerifiedMedia) error) error {
-	if cfg.LibrarySync == nil || cfg.LibrarySync.Root != library || source.ID != LikesSourceID || cfg.LibrarySync.PublishSource != source.ID {
+func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, source config.Source,
+	publish func(context.Context, string, string, string, string, string) (bool, error),
+	recoverFile func(context.Context, string, string, string) error, finish func(LikesResult, map[string]VerifiedMedia) error) error {
+	if cfg.LibrarySync == nil || cfg.LibrarySync.Root == "" || recoverFile == nil || source.ID != LikesSourceID || cfg.LibrarySync.PublishSource != source.ID {
 		return errors.New("unexpected Likes publication destination")
 	}
+	library := cfg.LibrarySync.Root
 	adapter := s.Registry["scdl"]
 	if adapter == nil || s.Runner == nil || !soundCloudSignInStillAnonymous(source) {
 		return errors.New("Likes publication requires guest scdl")
@@ -56,7 +58,7 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 	p := &likesPublication{library: library, path: path, url: effectiveSoundCloudListURL(source), files: map[string]VerifiedMedia{}}
 	job := LikesJob{Source: source, Scratch: source.TargetDir, PublishTrack: publish, publication: p}
 	job.Source.TargetDir = filepath.Join(library, source.ID)
-	if err := p.load(job.Source.TargetDir); err != nil {
+	if err := p.load(func(file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }); err != nil {
 		return err
 	}
 	job.State = p.state
@@ -94,7 +96,7 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 	return finish(result, p.files)
 }
 
-func (p *likesPublication) load(root string) error {
+func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 	data, err := os.ReadFile(p.path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -136,10 +138,12 @@ func (p *likesPublication) load(root string) error {
 		}
 		// The intent was synced before linking. Recover a link only when its
 		// published bytes match. A failed install never claims another file.
-		sum, err := presentLike(root, file.Path)
-		if err != nil || sum != file.SHA256 {
-			delete(p.files, id)
-			continue
+		if err := recoverFile(file); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				delete(p.files, id)
+				continue
+			}
+			return err
 		}
 		p.recovered = true
 		p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)

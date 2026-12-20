@@ -198,6 +198,14 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		run()
 	}
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
+	// A liked set between tracks is unsupported even when the total matches.
+	mixed := strings.Replace(listing.String(), `"webpage_url":"https://soundcloud.com/artist/3","ie_key":"Soundcloud"`, `"webpage_url":"https://soundcloud.com/artist/sets/mix","ie_key":"SoundcloudSet"`, 1)
+	write("listing", mixed)
+	run()
+	if entries, err := os.ReadDir(filepath.Join(root, "music")); err != nil || len(entries) != 0 {
+		t.Fatal("mixed feed published media")
+	}
+	write("listing", listing.String())
 	state := filepath.Join(root, "state/likes.scdl")
 	release, busy, err := engine.TryLockSourceState(state)
 	if err != nil || busy {
@@ -217,13 +225,20 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		t.Fatal("wrong destination")
 	}
 	snapshot := read("state/likes.scdl")
+	record := read("state/likes.scdl.verified.json")
+	write("listing", mixed)
+	run()
+	if read("state/likes.scdl") != snapshot || read("state/likes.scdl.verified.json") != record || read("calls") != "1\n2\n"+newest+"\n" {
+		t.Fatal("mixed feed changed publication")
+	}
+	write("listing", listing.String())
 	if snapshot != "soundcloud 1 1.flac\nsoundcloud "+newest+" "+newest+".mp3\n" {
 		t.Fatal("mixed run did not commit successful rows")
 	}
 	write("state/likes.scdl", snapshot+"soundcloud 2 orphan.m4a\n")
 	run()
 	write("state/likes.scdl", snapshot)
-	record := read("state/likes.scdl.verified.json")
+
 	write("config.yaml", strings.Replace(cfg, "/music", "/other", 1))
 	run()
 	if entries, err := os.ReadDir(filepath.Join(root, "other")); err != nil || len(entries) != 0 || read("state/likes.scdl") != snapshot || read("state/likes.scdl.verified.json") != record {

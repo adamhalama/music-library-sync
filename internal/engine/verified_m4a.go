@@ -33,6 +33,11 @@ func m4aBoxes(r io.ReaderAt, parent m4aBox) ([]m4aBox, error) {
 		size := int64(binary.BigEndian.Uint32(h[:4]))
 		kind := string(h[4:])
 		header := int64(8)
+		// A terminal top-level mdat can extend to EOF. Its sample table
+		// still has to account for every byte in the remaining payload.
+		if size == 0 && parent.kind == "" && kind == "mdat" {
+			size = parent.end - off
+		}
 		if size == 1 {
 			if _, err := r.ReadAt(h[:], off+8); err != nil {
 				return nil, err

@@ -279,3 +279,21 @@ func TestLikesProfileAndCleanTruncation(t *testing.T) {
 		t.Fatal(result, err)
 	}
 }
+
+func TestLikesRecoveryRequiresDurableDestination(t *testing.T) {
+	file := VerifiedMedia{Path: "track.m4a", SHA256: strings.Repeat("a", 64), Size: 100}
+	p := likesPublication{path: filepath.Join(t.TempDir(), "likes.scdl"), files: map[string]VerifiedMedia{"123": file}}
+	if err := p.saveRecord(); err != nil {
+		t.Fatal(err)
+	}
+	syncErr := errors.New("directory sync failed")
+	err := p.load(func(got VerifiedMedia) error {
+		if got != file {
+			t.Fatal("wrong recovery identity")
+		}
+		return syncErr
+	})
+	if !errors.Is(err, syncErr) || p.recovered || len(p.state) != 0 {
+		t.Fatal("recovered a row without a durable destination", err)
+	}
+}

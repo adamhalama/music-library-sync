@@ -238,6 +238,14 @@ func TestVerifyLikesM4ARejectsTruncation(t *testing.T) {
 	corrupt := bytes.Clone(fastData)
 	mdat, sz := findTopBox(t, corrupt, "mdat")
 	clear(corrupt[mdat+sz/2 : mdat+sz/2+1024])
+	complete := bytes.Clone(fastData)
+	clear(complete[mdat : mdat+4])
+	if err := os.WriteFile(filepath.Join(assetsDir, "terminal.m4a"), complete, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyLikesM4A(ctx, downloadStage{dir: assetsDir}, "terminal.m4a", 6*time.Second); err != nil {
+		t.Errorf("valid terminal mdat: %v", err)
+	}
 	external := bytes.Clone(fastData)
 	ref := bytes.Index(external, []byte("url "))
 	if ref < 0 {

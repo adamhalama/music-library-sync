@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/jaa/update-downloads/internal/engine"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,6 +68,35 @@ func publishTrackPlatform(ctx context.Context, scratch, library string, relParts
 	}
 
 	return copyAndInstall(ctx, destParent, fileName, src, srcInfo.Size(), sha256Hex)
+}
+
+// A crash can leave a visible link before its parent directory was
+// synced. Reopen through the publisher's exact, no-follow path walk.
+func recoverPublishedLike(ctx context.Context, library, relative, sum string) error {
+	parts, err := validatePublishRelative(engine.LikesSourceID, relative)
+	if err != nil {
+		return err
+	}
+	root, err := openDirNoFollow(unix.AT_FDCWD, library)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	destParent, closeParent, err := walkDirs(ctx, root, append([]string{engine.LikesSourceID}, parts[:len(parts)-1]...), false)
+	if err != nil {
+		return err
+	}
+	defer closeParent()
+	name := parts[len(parts)-1]
+	if exists, err := inspectDirEntry(destParent, name); err != nil {
+		return err
+	} else if !exists {
+		return os.ErrNotExist
+	}
+	if err := verifyDestFile(ctx, destParent, name, sum); err != nil {
+		return err
+	}
+	return destParent.Sync()
 }
 
 // Keep each lookup relative to an open directory. Leave new directories in
