@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +22,8 @@ var ErrLikeDestinationConflict = errors.New("Likes destination contains differen
 type likesPublication struct {
 	library, path, url string
 	files              map[string]VerifiedMedia
+	order              []string
+	feedOrder          []string
 	state              []byte
 	recoverFile        func(VerifiedMedia) error
 	fatal              error
@@ -29,6 +33,7 @@ type likesPublication struct {
 type likesRecord struct {
 	URL     string                   `json:"url"`
 	Library string                   `json:"library"`
+	Order   []string                 `json:"order,omitempty"`
 	Files   map[string]VerifiedMedia `json:"files"`
 }
 
@@ -98,9 +103,19 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 		return err
 	}
 	// A complete listing has a row for each individual failure.
-	if p.recovered {
-		if err := savePublicationFile(p.path, p.state); err != nil {
-			return err
+	if request == nil || !request.RetryPlayback {
+		if p.recovered {
+			if err := savePublicationFile(p.path, p.state); err != nil {
+				return err
+			}
+		}
+		if request == nil || p.recovered || hasRecordedLikeOutcome(result) {
+			if next := p.nextOrder(); !slices.Equal(next, p.order) {
+				p.order = next
+				if err := p.saveRecord(); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return finish(result, p.files)
@@ -121,12 +136,19 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 	}
 	invalid := errors.New("invalid or unrelated Likes publication state")
 	recordData, err := os.ReadFile(p.path + ".verified.json")
+	var rawOrder json.RawMessage
 	if err == nil {
-		var r likesRecord
+		var r struct {
+			URL     string                   `json:"url"`
+			Library string                   `json:"library"`
+			Order   json.RawMessage          `json:"order"`
+			Files   map[string]VerifiedMedia `json:"files"`
+		}
 		if json.Unmarshal(recordData, &r) != nil || r.URL != p.url || r.Library != p.library || r.Files == nil {
 			return invalid
 		}
 		p.files = r.Files
+		rawOrder = r.Order
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -140,9 +162,31 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		}
 	}
 	for id, file := range p.files {
-		if id == "" || strings.Trim(id, "0123456789") != "" || !validLikesPath(file.Path) || len(file.SHA256) != 64 || strings.Trim(file.SHA256, "0123456789abcdef") != "" || file.Size <= 0 {
+		if !validLikeID(id) || !validLikesPath(file.Path) || len(file.SHA256) != 64 || strings.Trim(file.SHA256, "0123456789abcdef") != "" || file.Size <= 0 {
 			return invalid
 		}
+	}
+	p.order = nil
+	if len(rawOrder) > 0 {
+		trimmed := bytes.TrimSpace(rawOrder)
+		if bytes.Equal(trimmed, []byte("null")) {
+			return invalid
+		}
+		var order []string
+		if json.Unmarshal(trimmed, &order) != nil {
+			return invalid
+		}
+		seen := make(map[string]bool, len(order))
+		for _, id := range order {
+			if !validLikeID(id) || seen[id] {
+				return invalid
+			}
+			if _, ok := p.files[id]; !ok {
+				return invalid
+			}
+			seen[id] = true
+		}
+		p.order = order
 	}
 	if recoverFile == nil {
 		return nil
@@ -162,6 +206,9 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		}
 		p.recovered = true
 		p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)
+	}
+	if len(p.order) > 0 {
+		p.order = mergeLikesOrder(nil, p.order, p.files)
 	}
 	return nil
 }
@@ -204,6 +251,13 @@ func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners map
 		p.fatal = err
 		return false, ErrInterrupted
 	}
+	if next := p.nextOrder(); !slices.Equal(next, p.order) {
+		p.order = next
+		if err := p.saveRecord(); err != nil {
+			p.fatal = err
+			return false, ErrInterrupted
+		}
+	}
 	owners[key] = id
 	row.Relative, row.SHA256 = file.Path, file.SHA256
 	row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
@@ -232,7 +286,9 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 		return false, errors.New("invalid Likes audio")
 	}
 	previous, pending := p.files[id]
+	prevOrder := p.order
 	p.files[id] = file
+	p.order = p.nextOrder()
 	if err := p.saveRecord(); err != nil {
 		p.fatal = err
 		return false, ErrInterrupted
@@ -248,6 +304,7 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 		} else {
 			delete(p.files, id)
 		}
+		p.order = prevOrder
 		if saveErr := p.saveRecord(); saveErr != nil {
 			p.fatal = saveErr
 			return false, ErrInterrupted
@@ -263,8 +320,63 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 	return added, nil
 }
 
+func validLikeID(id string) bool {
+	return id != "" && strings.Trim(id, "0123456789") == ""
+}
+
+func hasRecordedLikeOutcome(result LikesResult) bool {
+	for _, track := range result.Tracks {
+		if track.Outcome == "new" || track.Outcome == "present" {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *likesPublication) setFeedOrder(tracks []SoundCloudRemoteTrack) {
+	p.feedOrder = make([]string, 0, len(tracks))
+	for _, track := range tracks {
+		p.feedOrder = append(p.feedOrder, track.ID)
+	}
+}
+
+func (p *likesPublication) nextOrder() []string {
+	return mergeLikesOrder(p.feedOrder, p.order, p.files)
+}
+
+// mergeLikesOrder derives newest-first order for known Like records from the
+// verified feed. Previously ordered IDs absent from the feed remain in a stable
+// tail; legacy records that were never observed stay omitted until seen.
+// Committed membership remains authoritative in .scdl; callers filter order by
+// .scdl when reading committed tracks.
+func mergeLikesOrder(feed, previous []string, known map[string]VerifiedMedia) []string {
+	if len(known) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(known))
+	order := make([]string, 0, len(known))
+	for _, id := range feed {
+		if _, ok := known[id]; !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		order = append(order, id)
+	}
+	for _, id := range previous {
+		if _, ok := known[id]; !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		order = append(order, id)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	return order
+}
+
 func (p *likesPublication) saveRecord() error {
-	data, err := json.Marshal(likesRecord{URL: p.url, Library: p.library, Files: p.files})
+	data, err := json.Marshal(likesRecord{URL: p.url, Library: p.library, Order: p.order, Files: p.files})
 	if err != nil {
 		return err
 	}

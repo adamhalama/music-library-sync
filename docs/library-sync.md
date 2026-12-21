@@ -353,3 +353,17 @@ scanning. It never downloads, tags or installs files. A track whose publication
 was interrupted before its state row committed can still appear as `new`.
 Selecting it for publication recovers a matching linked file without another
 download.
+
+For SoundCloud Likes, the private verified publication record alongside state
+(`<state-file>.verified.json`) stores an `order` array of known SoundCloud IDs
+in newest-first feed order. The worker derives relative order only from a
+complete verified Likes listing after selection validation, never from download
+completion, `.scdl` append order, dates or numeric IDs. The `.scdl` state file
+remains authoritative for committed tracks; `order` is not evidence of success
+and may include an in-flight intent alongside `files` until it commits or is
+cleared, so readers filter `order` by `.scdl` for committed Likes. Previously
+ordered IDs absent from the current listing remain in a stable tail preserving
+their prior relative order, while legacy recorded IDs that have never been
+observed in a verified listing stay omitted from `order` until observed.
+Discovery, playback retries, stale selections and invalid listings never write
+the record, and malformed `order` values are rejected.

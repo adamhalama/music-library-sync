@@ -126,6 +126,9 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 			return LikesResult{}, err
 		}
 	}
+	if j.publication != nil && (j.request == nil || !j.request.RetryPlayback) {
+		j.publication.setFeedOrder(OrderSoundCloudTracks(s, tracks, DownloadOrderNewestFirst))
+	}
 	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, 0, len(tracks))}
 	positions := make(map[string]int, len(tracks))
 	for i, t := range tracks {

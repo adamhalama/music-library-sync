@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,6 +79,18 @@ func TestLikesPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 		return string(data)
+	}
+	checkOrder := func(want ...string) {
+		t.Helper()
+		var rec struct {
+			Order []string `json:"order"`
+		}
+		if err := json.Unmarshal([]byte(read("state/likes.scdl.verified.json")), &rec); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(rec.Order, want) {
+			t.Fatalf("verified order = %v, want %v", rec.Order, want)
+		}
 	}
 	cfg := fmt.Sprintf(`version: 1
 defaults:
@@ -280,6 +293,7 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	snapshot := read("state/likes.scdl")
 	record := read("state/likes.scdl.verified.json")
+	checkOrder(newest, "1")
 	write("listing", mixed)
 	selection("discover", false)
 	selection(selectionJSON(rev, "1"), false)
@@ -315,6 +329,7 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if !strings.Contains(recovered, `"outcome":"present"`) || read("state/likes.scdl") != snapshot || read("calls") != "1\n2\n"+newest+"\n2\n" {
 		t.Fatal("selected recovery did not reuse linked audio", recovered)
 	}
+	checkOrder(newest, "1")
 	write("state/likes.scdl", partial)
 	write("retry", "")
 	original := read("2.m4a")
@@ -351,17 +366,22 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if !strings.Contains(retry, digests[newest]) || !strings.Contains(retry, `"playback":"unavailable"`) {
 		t.Fatal(retry)
 	}
+	if read("state/likes.scdl.verified.json") != record {
+		t.Fatal("playback retry modified verified record")
+	}
 	var chosen librarysync.Publication
 	out := selection(selectionJSON(rev, "2"), true)
 	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "2", "success", len(original))
 	if json.Unmarshal([]byte(out), &chosen) != nil || len(chosen.Tracks) != 1 || chosen.Tracks[0].SoundCloudID != "2" || chosen.Tracks[0].Position != 3 || chosen.Tracks[0].SHA256 != digests["2"] || chosen.Tracks[0].Outcome != "new" {
 		t.Fatal(out)
 	}
+	checkOrder(newest, "2", "1")
 	selection(selectionJSON(rev, "2"), false)
 	if progress.String() != "discovery changed, fetch again\n" {
 		t.Fatal("missing stale selection diagnostic", progress.String())
 	}
 	run("present", "skipped", "present", "present")
+	checkOrder(newest, "2", "1")
 	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n2\n" {
 		t.Fatal("repeated download", read("calls"))
 	}
@@ -405,6 +425,7 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if strings.Count(selection(selectionJSON(rev, "2", "6"), true), `"outcome":"new"`) != 2 {
 		t.Fatal("committed replacement retained the old name")
 	}
+	checkOrder("6", "2", newest, "1")
 	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
 		t.Fatal(err)
 	}
@@ -421,6 +442,7 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		if read(folder+occupied) != "different bytes" || read(folder+id+".mp3") != read(id+".mp3") || strings.Contains(read("state/likes.scdl"), "soundcloud 2 ") {
 			t.Fatal("conflicting intent blocked unrelated publication")
 		}
+		checkOrder(id, newest, "1")
 		if err := os.Remove(filepath.Join(root, folder, occupied)); err != nil {
 			t.Fatal(err)
 		}
@@ -436,13 +458,50 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		t.Fatal("identical destination was not reused")
 	}
 	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "7", "success", len(audio))
+	checkOrder("7", "5", newest, "1")
 	ids = []string{newest}
 	write("listing", lines[0]+"\n")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":1}`)
 	run("present")
+	checkOrder(newest, "7", "5", "1")
 	if read(folder+"1.flac") != read("1.flac") {
 		t.Fatal("removed older Like")
 	}
+	// Legacy records without order stay untouched on discovery and retry-playback,
+	// and never infer order for unobserved tracks absent from the feed.
+	var legacy map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(read("state/likes.scdl.verified.json")), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	delete(legacy, "order")
+	legacyBytes, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("state/likes.scdl.verified.json", string(legacyBytes))
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"present"})
+	if read("state/likes.scdl.verified.json") != string(legacyBytes) {
+		t.Fatal("discover modified legacy verified record")
+	}
+	selection("retry:"+selectionJSON(rev, newest), true)
+	if read("state/likes.scdl.verified.json") != string(legacyBytes) {
+		t.Fatal("retry-playback modified legacy verified record")
+	}
+	run("present")
+	checkOrder(newest)
+	// Reject malformed order in verified record.
+	legacy["order"] = json.RawMessage(`null`)
+	malformedBytes, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("state/likes.scdl.verified.json", string(malformedBytes))
+	selection("discover", false)
+	run()
+	// Restore valid record for final tampered-bytes checks.
+	delete(legacy, "order")
+	legacyBytes, _ = json.Marshal(legacy)
+	write("state/likes.scdl.verified.json", string(legacyBytes))
 	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"present"})
 	write(folder+newest+".mp3", "changed")
 	selection("retry:"+selectionJSON(rev, newest), false)
