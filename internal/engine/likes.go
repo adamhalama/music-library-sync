@@ -264,7 +264,11 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 	}
 	var added bool
 	if j.publication != nil {
+		previous := likePathKey(j.publication.files[t.ID].Path)
 		added, err = j.publishVerifiedLike(ctx, t.ID, dir, rel, sum, duration)
+		if err == nil && previous != key && owners[previous] == t.ID {
+			delete(owners, previous)
+		}
 	} else {
 		added, err = j.PublishTrack(ctx, dir, j.Source.TargetDir, j.Source.ID, rel, sum)
 	}

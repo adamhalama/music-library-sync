@@ -371,6 +371,16 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
 		t.Fatal(err)
 	}
+	// Reverse the order. The owner now commits a replacement first,
+	// releasing the old name for the other selected track.
+	write("listing", strings.ReplaceAll(lines[0], newest, "6")+"\n"+lines[2]+"\n")
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, []string{"6", "2"}, []string{"new", "new"})
+	if strings.Count(selection(selectionJSON(rev, "2", "6"), true), `"outcome":"new"`) != 2 {
+		t.Fatal("committed replacement retained the old name")
+	}
+	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
+		t.Fatal(err)
+	}
 	for i, occupied := range []string{"2.m4a", "2.M4A"} {
 		write("state/likes.scdl", snapshot)
 		write("state/likes.scdl.verified.json", intent)
