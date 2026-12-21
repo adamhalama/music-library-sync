@@ -370,13 +370,16 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
 	discover := action == "discover"
 	retry := action == "retry-playback"
-	var selected bool
+	var selected, saveApproval bool
 	command := &cobra.Command{
 		Use: action + " <source-id>", Short: "Publish verified downloads and report playback as JSON",
 		Args: libraryArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if app.Opts.DryRun || !cmd.Flags().Changed("config") || !filepath.IsAbs(app.Opts.ConfigPath) {
 				return withExitCode(exitcode.InvalidUsage, errors.New("library "+action+" requires an absolute --config and does not support --dry-run"))
+			}
+			if saveApproval && (!selected || args[0] != engine.LikesSourceID) {
+				return withExitCode(exitcode.InvalidUsage, errors.New("--save-approval requires --selection-stdin and the "+engine.LikesSourceID+" source"))
 			}
 			cfg, err := config.LoadPublicationConfig(app.Opts.ConfigPath)
 			if err != nil || cfg.Defaults.StateDir == "" {
@@ -408,6 +411,7 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 					return withExitCode(exitcode.InvalidUsage, err)
 				}
 				request.RetryPlayback = retry
+				request.SaveApproval = saveApproval
 			}
 			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
 			if err != nil {
@@ -433,6 +437,7 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 		command.Short = "Verify playback for existing tracks selected on stdin"
 	} else {
 		command.Flags().BoolVar(&selected, "selection-stdin", false, "Read a discovery revision and selected track IDs from stdin")
+		command.Flags().BoolVar(&saveApproval, "save-approval", false, "Save the approved Likes and their feed positions in the state directory before transferring")
 	}
 	return command
 }

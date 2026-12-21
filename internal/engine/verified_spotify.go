@@ -295,24 +295,7 @@ func (r verifiedPlaylist) save(path string) error {
 }
 
 func savePublicationFile(path string, data []byte) error {
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	f, err := os.CreateTemp(dir.Name(), ".udl-verified-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return dir.Sync()
+	return fileops.ReplaceDurable(path, data)
 }
 
 // A missing or unverifiable recording fails only its own rows. Losing the

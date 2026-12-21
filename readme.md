@@ -175,9 +175,74 @@ Global flags:
 - After a verified Rekordbox write, udl keeps the five newest automatic backups in the selected backup root, ordered by the timestamp in each folder name.
 - Never run apply while Rekordbox is open. Use global `--dry-run` to validate a complete plan and report the effective backup location without writing a backup or database changes.
 - `udl rekordbox import-source <source-id> [--genre <name>] [--step-seconds N] [--backup-dir <path>] [--force] [--new-only[=false]]` imports downloaded files from a Spotify or SoundCloud `scdl` source into Rekordbox. Spotify uses playlist order. SoundCloud oldest first reverses likes, tracks, reposts, and other user streams that enumerate newest first, while sets and playlists keep their position order. Files come from the source state file. By default, existing rows keep their Date Added and new imports follow every existing source row and the current time. `--new-only` selects this mode for one run. `--new-only=false` allows Date Added changes to put existing and new tracks in source order. Sources with `sync.append_only: true` always use new-only mode. `--genre` replaces file tags only when given. `--dry-run` prints the mode and its reason, status counts, first/last imports, genres, and existing/local-not-remote counts. A real run needs Rekordbox and RBxport closed and writes a full backup first.
+- `udl rekordbox import-likes [--approval <file>] [--skip <id> | --restore <id>] [--force]` imports approved SoundCloud Likes at Date Added values reserved for the batch; see below.
 - `udl rekordbox analyse`: analyse selected collection tracks; see the analysis section below.
 - `udl rekordbox snapshot` and `udl rekordbox changes` inventory the library and report which changes are visible to the local update counter.
 - Rekordbox sorts Date Added by `created_at`; RBxport sorts by the day only (`StockDate`) and breaks ties by database row order, so tracks imported on the same day in another order keep that order in RBxport.
+
+### Import approved Likes at reserved dates
+
+`import-source` always adds new tracks after every existing one. If one Like in
+a batch fails to download, it would normally end up after the Likes that
+succeeded. `import-likes` reserves a Date Added for every approved Like first,
+so a late track can take its place between them.
+
+```bash
+udl rekordbox import-likes --approval /private/path/<name>.approval.json --dry-run
+udl rekordbox import-likes --approval /private/path/<name>.approval.json
+udl rekordbox import-likes                 # retry after missing tracks arrive
+udl rekordbox import-likes --skip <id>     # pause one Like, keep its date
+udl rekordbox import-likes --restore <id>  # resume it at the same date
+```
+
+The [worker saves the approval](docs/library-sync.md#save-approved-likes-for-a-rekordbox-import).
+The command works only for a source with the ID `soundcloud-likes`, a SoundCloud
+Likes URL and `adapter.kind: scdl`. It takes the music folder and Rekordbox
+library from the configuration and has no option for a date, a file or another
+library. Append-only sources, and folders shared with one, are refused.
+
+- The first run saves all dates, one second apart, before importing anything.
+  They follow the current time, every existing source track and every earlier
+  reservation.
+- Each file must match the worker's verified path, size and SHA-256. A Like
+  without a verified file stays `waiting`. Files found on disk never add
+  themselves to a batch.
+- Existing rows are never updated. Before writing, and again before committing,
+  the import checks the Rekordbox library ID, the track before the batch, its
+  imported siblings, its date range and every file. If one of these rows changed,
+  the pending tracks of that batch are `refused`; other batches continue.
+- A Like older than one that already has a Date Added gets no reserved date, even
+  if there is unused time between two rows. It is `not reserved`, and
+  `import-source` can still add it as the newest track.
+- `import-source soundcloud-likes` leaves reserved Likes alone, adds newer tracks
+  after the reserved dates, and refuses `--new-only=false` while a date is
+  pending. Skipped Likes also keep their dates. Other sources are unaffected.
+- A run interrupted after Rekordbox committed is recognised and finished by the
+  next run. Each reservation saves the file it will use and a random Rekordbox
+  row UUID before the first write. Only a row with that UUID, the reserved path
+  and date, and a file that still matches the worker's record is accepted. A
+  foreign row, changed bytes, or a second row with the same name (ignoring case)
+  or date is `refused`.
+- Once an import has been tried, its Like keeps that exact file. If the worker
+  later records different bytes or another path, the Like is `refused`.
+- Planning reads a temporary copy of `master.db` and its WAL. If Rekordbox keeps
+  writing while the copy is made, run the command again.
+- The command exits with the partial-success code if a Like was refused
+  or not reserved.
+
+Reservations are kept in a private `<state-file>.slots-<id>.json` file, tied to
+this source, music folder and Rekordbox library. Do not edit or delete it. If it
+is lost, pending dates cannot be recovered. If you restore a Rekordbox backup
+taken before an import, pending Likes in the affected batches are refused.
+
+The checks detect damaged or mismatched data. They cannot detect a deliberate
+forgery by someone who can write to your private state folder. Unliking or
+liking a track again can change the worker's order; a pending Like whose order
+relative to its batch changed is refused. A refused Like keeps its reservation,
+so `import-source` will not add it either.
+
+Rekordbox sorts by the full timestamp. RBxport sorts by day and then by database
+row order, so a late track can appear out of order there.
 
 ### Audit Spotify downloads
 

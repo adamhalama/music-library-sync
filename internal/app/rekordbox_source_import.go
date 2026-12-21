@@ -90,6 +90,11 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 	if req.DryRun || !plan.HasChanges() {
 		return result, nil
 	}
+	release, err := lockReservations(req.Config, plan)
+	if err != nil {
+		return result, err
+	}
+	defer release()
 	if err := u.checkImportClosed(ctx, plan.DBDir, req.AllowRunningOnCopy); err != nil {
 		return result, err
 	}
@@ -275,6 +280,13 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 		newOnly = *source.RekordboxImport.NewOnly
 		modeReason = fmt.Sprintf("rekordbox_import.new_only=%t", newOnly)
 	}
+	ledger, err := sourceReservations(source, statePath, dbDir)
+	if err != nil {
+		return sourceimport.Plan{}, nil, err
+	}
+	if !newOnly && len(ledger.Held()) > 0 {
+		return sourceimport.Plan{}, nil, errReservedReorder
+	}
 	plan, err := sourceimport.BuildPlan(ctx, sourceimport.Input{
 		SourceID:       source.ID,
 		SourceType:     string(source.Type),
@@ -286,12 +298,13 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 		BackupDir:      backupDir,
 		Tracks:         tracks,
 		Contents:       contents,
-		ImportTime:     u.now(),
-		Step:           step,
-		Location:       u.Location,
-		GenreOverride:  req.GenreOverride,
-		FileExists:     u.fileExists(),
-		TagReader:      u.tagReader(),
+		Reserved:       ledger.Held(), ReservedThrough: ledger.Newest(),
+		ImportTime:    u.now(),
+		Step:          step,
+		Location:      u.Location,
+		GenreOverride: req.GenreOverride,
+		FileExists:    u.fileExists(),
+		TagReader:     u.tagReader(),
 	})
 	if err != nil {
 		return sourceimport.Plan{}, nil, err

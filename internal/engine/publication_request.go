@@ -20,6 +20,7 @@ var ErrDiscoveryChanged = errors.New("discovery changed, fetch again")
 type PublicationRequest struct {
 	Discover      bool
 	RetryPlayback bool
+	SaveApproval  bool // Record the approved Likes beside the worker state before transferring.
 	source        string
 	revision      string
 	selected      map[string]bool

@@ -367,3 +367,47 @@ their prior relative order, while legacy recorded IDs that have never been
 observed in a verified listing stay omitted from `order` until observed.
 Discovery, playback retries, stale selections and invalid listings never write
 the record, and malformed `order` values are rejected.
+
+### Save approved Likes for a Rekordbox import
+
+Add `--save-approval` to a SoundCloud Likes selection to keep a private record
+of what was approved:
+
+```sh
+udl --config /absolute/config.yaml library publish soundcloud-likes --selection-stdin --save-approval
+```
+
+After the selection matches the complete verified listing, and before any
+transfer, the worker writes
+`<state-file>.<digest>.approval.json` in the state directory. It holds the
+source URL, library root, revision, the whole feed in its original order, and
+the approved IDs with their positions. IDs that later fail to download are
+included. The worker emits
+`{"digest":"...","sourceId":"soundcloud-likes","type":"approval"}` on stderr
+before the progress events. The stdout result does not change.
+
+The file has mode `0600` and its name contains its digest. The worker reuses an
+identical file and refuses any other entry at that path, including a symlink.
+If it cannot save the approval, it transfers nothing. Without the flag no
+approval is written, and a later selection cannot recreate an earlier one.
+
+Copy three files to the machine that runs Rekordbox, over a connection you
+trust such as SSH:
+
+1. The approval, to any private folder outside the music library.
+2. The worker's `.scdl` state file, to the `state_file` path of the
+   `soundcloud-likes` source there.
+3. The `.verified.json` file beside it, to the same folder. Copy it after the
+   `.scdl` file so that it covers every committed row.
+
+Use a dedicated configuration there, with its own `state_dir` and the folder that
+receives the worker's files as `target_dir`. Do not copy over the state of a
+source that this machine downloads itself, because that would lose its download
+history.
+
+Copy files 2 and 3 again whenever new tracks arrive. Then follow
+[Import approved Likes at reserved dates](../readme.md#import-approved-likes-at-reserved-dates).
+
+The digest identifies a batch and detects damage. It does not prove who made the
+file: anyone who can write to these private folders can create a valid one.
+Protecting the copy is the job of the connection and the folder permissions.

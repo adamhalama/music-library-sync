@@ -138,6 +138,11 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 				return LikesResult{}, err
 			}
 		}
+		if j.request != nil && j.request.SaveApproval {
+			if err := j.publication.saveApproval(ctx, j.request); err != nil {
+				return LikesResult{}, err
+			}
+		}
 	}
 	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, 0, len(tracks))}
 	positions := make(map[string]int, len(tracks))

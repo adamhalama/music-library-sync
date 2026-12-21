@@ -39,6 +39,10 @@ func TestLikesPublicationHelper(t *testing.T) {
 		input = strings.TrimPrefix(input, "retry:")
 	} else if input != "" {
 		args = append(args, "--selection-stdin")
+		if strings.HasPrefix(input, "approve:") {
+			args = append(args, "--save-approval")
+			input = strings.TrimPrefix(input, "approve:")
+		}
 	}
 	code, out, progress, err := runLibraryCLI(os.Getenv("LIKES_CONFIG"), input, args...)
 	fmt.Fprint(os.Stderr, progress)
@@ -147,6 +151,7 @@ case "$1" in --version) echo 3.0.9; exit;; -h) echo --yt-dlp-args; exit;; esac
 id=${2##*/}
 case "$PWD" in "$HOME"/scratch/.udl-stage-*) ;; *) exit 1;; esac
 echo "$id" >> "$HOME/calls"
+ls "$HOME"/state/*.approval.json > "$HOME/approval-before-transfer" 2>/dev/null
 [ "$id" != 2 ] || [ -f "$HOME/retry" ] || exit 1
 ext=mp3
 [ "$id" != 1 ] || ext=flac
@@ -319,7 +324,39 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	partial := "soundcloud 1 1.flac\n"
 	write("state/likes.scdl", partial)
 	interrupted := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "present"})
-	selection(selectionJSON(interrupted, "2"), true)
+	approvals := func() []string {
+		t.Helper()
+		paths, err := filepath.Glob(filepath.Join(root, "state/*.approval.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	// Neither an ordinary selection nor a rejected one leaves an approval.
+	selection("approve:"+selectionJSON(rev, "2"), false)
+	selection("approve:"+selectionJSON(interrupted, "2", "3"), false)
+	if found := approvals(); len(found) != 0 || read("calls") != "1\n2\n"+newest+"\n" {
+		t.Fatal("unexpected approval", found)
+	}
+	selection("approve:"+selectionJSON(interrupted, "2"), true)
+	saved := approvals()
+	if len(saved) != 1 || read("approval-before-transfer") != saved[0]+"\n" {
+		t.Fatal("approval was not saved before the failed transfer", saved)
+	}
+	approval, err := engine.ReadLikesApproval(saved[0])
+	if err != nil || approval.URL != "https://soundcloud.com/listener/likes" || approval.Library != filepath.Join(root, "music") || approval.Revision != interrupted ||
+		!slices.Equal(approval.Feed, ids) || !slices.Equal(approval.Tracks, []engine.ApprovedLike{{SoundCloudID: "2", Position: 3}}) {
+		t.Fatalf("wrong approval %+v %v", approval, err)
+	}
+	if info, err := os.Lstat(saved[0]); err != nil || info.Mode() != 0o600 {
+		t.Fatal("approval is not a private regular file", info, err)
+	}
+	event, transfer, _ := strings.Cut(progress.String(), "\n")
+	if event != `{"digest":"`+approval.Digest+`","sourceId":"soundcloud-likes","type":"approval"}` {
+		t.Fatal("wrong approval event", event)
+	}
+	progress.Reset()
+	progress.WriteString(transfer)
 	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "2", "failed", 0)
 	if read("state/likes.scdl") != partial || read("state/likes.scdl.verified.json") != record {
 		t.Fatal("unselected intent changed")
