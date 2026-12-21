@@ -126,7 +126,7 @@ func TestWatchStageGrowthAmbiguousAndUnsafe(t *testing.T) {
 			if err := os.Symlink(outside, link); err != nil {
 				t.Fatal(err)
 			}
-			return link + "/"
+			return link
 		}},
 		{"fifo", func(t *testing.T, dir string) string {
 			if err := syscall.Mkfifo(filepath.Join(dir, "pipe.mp3"), 0o600); err != nil {

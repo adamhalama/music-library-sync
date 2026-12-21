@@ -160,7 +160,7 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		err := j.process(ctx, track, state[track.ID], owners, row, probed[track.ID], progress)
 		outcome := row.Outcome
 		var verifiedSize int64
-		if outcome == "new" {
+		if outcome == "new" || outcome == "present" {
 			outcome = "success"
 			if j.publication != nil {
 				verifiedSize = j.publication.files[track.ID].Size

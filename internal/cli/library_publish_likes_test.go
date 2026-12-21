@@ -117,7 +117,13 @@ library_sync:
 for url do :; done
 id=${url##*/}
 case "$id" in
- likes) cat "$HOME/listing";;
+ likes)
+   if [ -f "$HOME/list-error" ]; then
+     echo 'private https://fixture.invalid/token' >&2
+     echo '{"type":"progress","bytes":999999}' >&2
+     exit 1
+   fi
+   cat "$HOME/listing";;
  3) printf '3\t1201\tLong\n';;
  *) printf '%s\t5\tTitle\n' "$id";;
 esac
@@ -224,6 +230,14 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		return string(out)
 	}
 	rev := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "new"})
+	write("list-error", "")
+	selection(selectionJSON(rev, "1"), false)
+	if progress.String() != "selected publication failed\n" {
+		t.Errorf("unexpected listing diagnostic %q", progress.String())
+	}
+	if err := os.Remove(filepath.Join(root, "list-error")); err != nil {
+		t.Fatal(err)
+	}
 	selection(selectionJSON(rev, "1", "3"), false)
 	{
 		write("listing", strings.Replace(listing.String(), "https://soundcloud.com/artist/2", "", 1))
@@ -408,6 +422,17 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 			t.Fatal(err)
 		}
 	}
+	// An identical unrecorded destination still requires a verified transfer.
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":1}`)
+	write("listing", strings.ReplaceAll(lines[0], newest, "7")+"\n")
+	audio := read(newest + ".mp3")
+	write("7.mp3", audio)
+	write(folder+"7.mp3", audio)
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, []string{"7"}, []string{"new"})
+	if !strings.Contains(selection(selectionJSON(rev, "7"), true), `"outcome":"present"`) {
+		t.Fatal("identical destination was not reused")
+	}
+	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "7", "success", len(audio))
 	ids = []string{newest}
 	write("listing", lines[0]+"\n")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":1}`)

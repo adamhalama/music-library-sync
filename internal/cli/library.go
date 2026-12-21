@@ -411,6 +411,11 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 			}
 			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
 			if err != nil {
+				// Provider errors can contain arbitrary lines. Keep them out of
+				// the selected transfer stream while preserving the exit code.
+				if selected {
+					return withExitCode(mapExitCode(libraryRunError(err)), errors.New("selected publication failed"))
+				}
 				return libraryRunError(err)
 			}
 			if discover {
