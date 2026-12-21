@@ -174,12 +174,19 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 			if track.Title == id {
 				track.Title = ""
 			}
-			request.Progress(id, "starting")
+			plan.progress = request.startTransfer(id)
 			track.Media, track.Skipped, err = s.prepareVerifiedTrack(ctx, cfg, source, plan, lookup, approved[id], &track.SpotifyPlaylistTrack, paths[id], owners, &record, recordPath)
 			if err != nil {
+				plan.progress.finish("failed", 0)
 				return err
 			}
-			request.Progress(id, "finished")
+			outcome := "success"
+			if track.Skipped {
+				outcome = "skipped"
+			} else if track.Media.Path == "" {
+				outcome = "failed"
+			}
+			plan.progress.finish(outcome, track.Media.Size)
 			done[id] = track
 		}
 		track.Position = i + 1

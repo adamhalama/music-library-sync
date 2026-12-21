@@ -156,14 +156,23 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 			row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
 			continue
 		}
-		j.request.Progress(track.ID, "starting")
-		if err := j.process(ctx, track, state[track.ID], owners, row, probed[track.ID]); err != nil {
+		progress := j.request.startTransfer(track.ID)
+		err := j.process(ctx, track, state[track.ID], owners, row, probed[track.ID], progress)
+		outcome := row.Outcome
+		var verifiedSize int64
+		if outcome == "new" {
+			outcome = "success"
+			if j.publication != nil {
+				verifiedSize = j.publication.files[track.ID].Size
+			}
+		}
+		progress.finish(outcome, verifiedSize)
+		if err != nil {
 			failures = append(failures, fmt.Errorf("SoundCloud Like %s: %w", track.ID, err))
 			if isLikeInterruptErr(err) {
 				break
 			}
 		}
-		j.request.Progress(track.ID, "finished")
 	}
 	return result, errors.Join(append(failures, ctx.Err())...)
 }
@@ -206,7 +215,7 @@ func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTra
 	return durations, j.request.Validate()
 }
 
-func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners map[string]string, row *LikeResult, duration float64) error {
+func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners map[string]string, row *LikeResult, duration float64, progress *transferProgress) error {
 	if len(paths) > 0 {
 		rel := paths[0]
 		sum, err := presentLike(j.Source.TargetDir, rel)
@@ -251,7 +260,11 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 		return err
 	}
 	defer os.RemoveAll(dir)
-	rel, sum, err := stageLike(ctx, dir, t, j.Download)
+	rel, sum, err := stageLike(ctx, dir, t, func(ctx context.Context, source config.Source) error {
+		stop := progress.watch(ctx, dir)
+		defer stop()
+		return j.Download(ctx, source)
+	})
 	if err != nil {
 		return err
 	}

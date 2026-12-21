@@ -326,9 +326,18 @@ After the user confirms, run
 and send one JSON object with the opaque `revision` from that event and a
 nonempty `ids` array of unique selected strings. Close stdin. The worker
 rechecks the complete listing under the source lock before transferring
-anything. Fetch again if the revision changed. Progress on stderr reports
-`starting` and `finished` for each selected track's processing. Only the
-final stdout result establishes publication and playback. It retains all
+anything. Fetch again if the revision changed.
+
+Each selected ID emits `starting` and `finished` progress events on stderr.
+Between them, `downloading` events report `bytes` as the observed size of
+a single staged audio file, including any tags already written. On macOS
+and Linux the worker samples every 250 ms for up to 2,400 ticks and once
+at downloader exit. Ambiguous files and sidecars contribute no samples.
+A stall produces no new sample. A fast transfer may have just one.
+The worker omits `totalBytes` until the verified size agrees with the
+measurement. A `finished` outcome is `success`, `failed`, `skipped` or
+`present`. Spotify finishes staging before the batch is published, so only
+the final stdout result establishes publication and playback. It retains all
 original positions for the selected IDs, including repeats.
 
 The caller keeps source-specific choices and persistent skips. Omitting an

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -209,10 +210,13 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		run()
 	}
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
+	var progress bytes.Buffer
 	selection := func(input string, success bool) string {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], "-test.run=^TestLikesPublicationHelper$")
 		cmd.Env = append(os.Environ(), "LIKES_SELECTION="+input)
+		progress.Reset()
+		cmd.Stderr = &progress
 		out, err := cmd.Output()
 		if success != (err == nil) || !success && len(out) > 0 {
 			t.Fatalf("selection %q: %v %s", input, err, out)
@@ -288,10 +292,12 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	write("state/likes.scdl", partial)
 	interrupted := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "present"})
 	selection(selectionJSON(interrupted, "2"), true)
+	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "2", "failed", 0)
 	if read("state/likes.scdl") != partial || read("state/likes.scdl.verified.json") != record {
 		t.Fatal("unselected intent changed")
 	}
 	recovered := selection(selectionJSON(interrupted, newest), true)
+	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", newest, "present", 0)
 	if !strings.Contains(recovered, `"outcome":"present"`) || read("state/likes.scdl") != snapshot || read("calls") != "1\n2\n"+newest+"\n2\n" {
 		t.Fatal("selected recovery did not reuse linked audio", recovered)
 	}
@@ -325,11 +331,15 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	selection(selectionJSON(rev, newest), false)
 	selection("retry:"+selectionJSON(rev, "2"), false)
 	retry := selection("retry:"+selectionJSON(rev, newest), true)
+	if progress.Len() != 0 {
+		t.Fatal("playback retry emitted progress", progress.String())
+	}
 	if !strings.Contains(retry, digests[newest]) || !strings.Contains(retry, `"playback":"unavailable"`) {
 		t.Fatal(retry)
 	}
 	var chosen librarysync.Publication
 	out := selection(selectionJSON(rev, "2"), true)
+	checkTransferEvents(t, progress.String(), engine.LikesSourceID, "soundcloudId", "2", "success", len(original))
 	if json.Unmarshal([]byte(out), &chosen) != nil || len(chosen.Tracks) != 1 || chosen.Tracks[0].SoundCloudID != "2" || chosen.Tracks[0].Position != 3 || chosen.Tracks[0].SHA256 != digests["2"] || chosen.Tracks[0].Outcome != "new" {
 		t.Fatal(out)
 	}

@@ -17,6 +17,7 @@ import (
 
 type spotifyDeemixExecutionPlan struct {
 	verified         *verifiedDownload
+	progress         *transferProgress
 	Source           config.Source
 	Preflight        *SoundCloudPreflight
 	PlannedTrackIDs  []string
@@ -320,7 +321,9 @@ func (s *Syncer) runSpotifyDeemix(
 		}
 
 		spec.AbortOnOutput = deemixARLPrompt
+		stopProgress := plan.progress.watch(ctx, stage.dir)
 		execResult := s.Runner.Run(ctx, spec)
+		stopProgress()
 		s.flushFlowParser(&flow, source)
 		if arlErr := deemixARLFailure(execResult); arlErr != nil {
 			sourceFailed = true

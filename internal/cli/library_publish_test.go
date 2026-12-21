@@ -70,6 +70,7 @@ func TestVerifiedPublisher(t *testing.T) {
 	t.Setenv("FIXTURES", root)
 	t.Setenv("UDL_DEEMIX_BIN", write("deemix", []byte(`#!/bin/sh
 echo "$1" >> "$FIXTURES/calls"
+echo '{"type":"progress","bytes":999999,"credential":"private"}' >&2
 case "$1" in
   https://www.deezer.com/track/1) cp "$FIXTURES/First.mp3" "$3/Generated.mp3" ;;
   https://www.deezer.com/track/3) if [ -f "$FIXTURES/alias" ]; then
@@ -169,7 +170,10 @@ library_sync:
 	})
 	run := func(outcome, playback string) {
 		t.Helper()
-		code, out, _, err := runLibraryCLI(configPath, "", "publish", "spotify-demo")
+		code, out, log, err := runLibraryCLI(configPath, "", "publish", "spotify-demo")
+		if strings.Contains(log, `"type":"progress"`) {
+			t.Fatal("unselected publication emitted progress")
+		}
 		if outcome == "" {
 			if code == 0 || out != "" {
 				t.Fatalf("expected refusal, got %d %q", code, out)
@@ -251,11 +255,19 @@ library_sync:
 		if transfers != 0 {
 			t.Fatal("discovery contacted download or playback service")
 		}
-		code, out, progress, err := runLibraryCLI(configPath, input, "publish", source, "--selection-stdin")
+		// A successful downloader exit with the wrong recording must still
+		// report failure. Its raw diagnostics must never become progress.
+		code, out, progress, err := runLibraryCLI(configPath, selectionJSON(rev, ids[2]), "publish", source, "--selection-stdin")
+		if code != 0 || err != nil || !strings.Contains(out, `"outcome":"failed"`) {
+			t.Fatal(out, err)
+		}
+		checkTransferEvents(t, progress, source, "spotifyId", ids[2], "failed", len(files["First"]))
+		code, out, progress, err = runLibraryCLI(configPath, input, "publish", source, "--selection-stdin")
 		var result librarysync.Publication
-		if err != nil || code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Tracks) != 2 || result.Tracks[0].Position != 1 || result.Tracks[1].Position != 4 || result.Tracks[0].Outcome != "new" || result.Tracks[1].Playback != "available" || strings.Count(progress, ids[0]) != 2 {
+		if err != nil || code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Tracks) != 2 || result.Tracks[0].Position != 1 || result.Tracks[1].Position != 4 || result.Tracks[0].Outcome != "new" || result.Tracks[1].Playback != "available" {
 			t.Fatalf("selected publication %v %s %s", err, out, progress)
 		}
+		checkTransferEvents(t, progress, source, "spotifyId", ids[0], "success", len(files["First"]))
 		reject(input)
 		code, out, _, err = runLibraryCLI(configPath, "", "discover", source)
 		if err != nil || code != 0 {
@@ -270,7 +282,10 @@ library_sync:
 		retry := selectionJSON(fresh, ids[0])
 		for _, status := range []string{"unavailable", "available"} {
 			failScan = status == "unavailable"
-			code, out, _, err = runLibraryCLI(configPath, retry, "retry-playback", source)
+			code, out, progress, err = runLibraryCLI(configPath, retry, "retry-playback", source)
+			if progress != "" {
+				t.Fatal("playback retry reported a transfer", progress)
+			}
 			if err != nil || code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Tracks) != 2 || result.Tracks[0].Outcome != "present" || result.Tracks[1].Position != 4 || result.Tracks[1].Playback != status {
 				t.Fatal(err, out)
 			}
@@ -281,7 +296,7 @@ library_sync:
 		}
 		write("music/spotify-demo/First.mp3", files["First"])
 		calls, _ := os.ReadFile(filepath.Join(root, "calls"))
-		if string(calls) != "https://www.deezer.com/track/1\n" {
+		if string(calls) != "https://www.deezer.com/track/3\nhttps://www.deezer.com/track/1\n" {
 			t.Fatalf("unapproved download: %s", calls)
 		}
 	})

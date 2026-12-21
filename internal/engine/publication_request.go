@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -99,15 +100,60 @@ func (r *PublicationRequest) Validate() error {
 
 func (r *PublicationRequest) Selected(id string) bool { return r == nil || r.selected[id] }
 
-func (r *PublicationRequest) Progress(id, phase string) {
-	if r == nil {
+// Each selected ID has one sequential transfer, even if the playlist repeats
+// it. The watcher stops and joins before verification or the next event.
+type transferProgress struct {
+	request   *PublicationRequest
+	id        string
+	bytes     int64
+	attempted bool
+}
+
+func (r *PublicationRequest) startTransfer(id string) *transferProgress {
+	// Keep progress lines below 64 KiB even with six-byte JSON escapes.
+	if r == nil || len(r.source)+len(id) > 8192 {
+		return nil
+	}
+	p := &transferProgress{request: r, id: id}
+	p.emit("starting", "", 0)
+	return p
+}
+
+func (p *transferProgress) watch(ctx context.Context, dir string) func() {
+	if p == nil {
+		return func() {}
+	}
+	p.attempted = true
+	return watchStageGrowth(ctx, dir, func(size int64) {
+		p.bytes = size
+		p.emit("downloading", "", 0)
+	})
+}
+
+func (p *transferProgress) finish(outcome string, verifiedSize int64) {
+	if p == nil {
 		return
 	}
-	// A closed progress stream cannot undo an already published recording.
-	_ = r.events.Encode(struct {
+	var total int64
+	if outcome == "success" && !p.attempted {
+		outcome = "present"
+	}
+	if outcome == "success" && p.bytes == verifiedSize {
+		total = verifiedSize
+	}
+	p.emit("finished", outcome, total)
+}
+
+func (p *transferProgress) emit(phase, outcome string, total int64) {
+	// Only projected fields are safe to send. A closed progress stream cannot
+	// undo a verified recording.
+	_ = p.request.events.Encode(struct {
 		Type   string `json:"type"`
 		Source string `json:"sourceId"`
 		publicationID
-		Phase string `json:"phase"`
-	}{"progress", r.source, r.identity(id), phase})
+		Phase   string `json:"phase"`
+		Outcome string `json:"outcome,omitempty"`
+		Bytes   int64  `json:"bytes,omitempty"`
+		Total   int64  `json:"totalBytes,omitempty"`
+	}{"progress", p.request.source, p.request.identity(p.id), phase, outcome, p.bytes, total})
 }

@@ -112,8 +112,10 @@ func TestLikesSelectionOrder(t *testing.T) {
 	prog := decodeLikesEvents(t, progressBuf.Bytes())
 	wantProg := []struct{ id, phase string }{
 		{"5", "starting"},
+		{"5", "downloading"},
 		{"5", "finished"},
 		{"2", "starting"},
+		{"2", "downloading"},
 		{"2", "finished"},
 	}
 	if len(prog) != len(wantProg) {
