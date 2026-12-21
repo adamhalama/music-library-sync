@@ -166,7 +166,7 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 	return nil
 }
 
-func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners idSet, row *LikeResult) (bool, error) {
+func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners map[string]string, row *LikeResult) (bool, error) {
 	p := j.publication
 	if p == nil || p.recoverFile == nil {
 		return false, nil
@@ -179,7 +179,7 @@ func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners idS
 		return false, err
 	}
 	key := likePathKey(file.Path)
-	if _, owned := owners[key]; owned {
+	if owner := owners[key]; owner != "" && owner != id {
 		return false, ErrLikeDestinationConflict
 	}
 	if err := p.recoverFile(file); err != nil {
@@ -204,7 +204,7 @@ func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners idS
 		p.fatal = err
 		return false, ErrInterrupted
 	}
-	owners[key] = struct{}{}
+	owners[key] = id
 	row.Relative, row.SHA256 = file.Path, file.SHA256
 	row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
 	return true, nil
@@ -231,6 +231,7 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 	if err != nil || file.SHA256 != sum {
 		return false, errors.New("invalid Likes audio")
 	}
+	previous, pending := p.files[id]
 	p.files[id] = file
 	if err := p.saveRecord(); err != nil {
 		p.fatal = err
@@ -242,7 +243,11 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 			p.fatal = errors.New("interrupted Likes publication")
 			return false, ErrInterrupted
 		}
-		delete(p.files, id)
+		if pending {
+			p.files[id] = previous
+		} else {
+			delete(p.files, id)
+		}
 		if saveErr := p.saveRecord(); saveErr != nil {
 			p.fatal = saveErr
 			return false, ErrInterrupted

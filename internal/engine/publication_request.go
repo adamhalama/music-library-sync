@@ -15,14 +15,15 @@ import (
 // PublicationRequest lives for one locked listing. The revision is a freshness
 // check. The caller owns approval and supplies only the IDs the user selected.
 type PublicationRequest struct {
-	Discover bool
-	source   string
-	revision string
-	selected map[string]bool
-	seen     map[string]bool
-	count    int
-	digest   hash.Hash
-	events   *json.Encoder
+	Discover      bool
+	RetryPlayback bool
+	source        string
+	revision      string
+	selected      map[string]bool
+	seen          map[string]bool
+	count         int
+	digest        hash.Hash
+	events        *json.Encoder
 }
 
 type publicationID struct {
@@ -61,7 +62,7 @@ func (r *PublicationRequest) Observe(id, title, artist string, durationMs int, s
 	if _, ok := r.seen[id]; ok {
 		status = "repeat"
 	} else {
-		r.seen[id] = status == "new"
+		r.seen[id] = (!r.RetryPlayback && status == "new") || (r.RetryPlayback && status == "present")
 	}
 	row := struct {
 		Type   string `json:"type"`

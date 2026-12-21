@@ -335,3 +335,12 @@ The caller keeps source-specific choices and persistent skips. Omitting an
 ID never deletes a recording. The separate `library publish <source-id>`
 command without the flag processes the entire source. Never use it as a
 fallback for a selection.
+
+To retry playback after an interrupted or failed scan, fetch metadata again.
+Run `udl --config /absolute/config.yaml library retry-playback <source-id>`
+with the same stdin format, selecting only `present` IDs. The worker requires
+a verified publication record and checks the exact destination bytes before
+scanning. It never downloads, tags or installs files. A track whose publication
+was interrupted before its state row committed can still appear as `new`.
+Selecting it for publication recovers a matching linked file without another
+download.

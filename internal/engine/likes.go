@@ -74,8 +74,8 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	if err != nil {
 		return LikesResult{}, err
 	}
-	owners := idSet{}
-	for _, paths := range state {
+	owners := map[string]string{}
+	for id, paths := range state {
 		if len(paths) != 1 {
 			return LikesResult{}, errors.New("ambiguous SoundCloud state")
 		}
@@ -87,7 +87,7 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		if _, ok := owners[key]; ok {
 			return LikesResult{}, errors.New("multiple SoundCloud IDs for one file")
 		}
-		owners[key] = struct{}{}
+		owners[key] = id
 		paths[0] = rel
 	}
 	// A guest listing must not pick up a local scdl sign-in.
@@ -107,16 +107,18 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	var probed map[string]float64
 	if j.request != nil {
 		for _, t := range tracks {
-			if err := validateStageLikeTrack(t); err != nil {
+			if err := validateStageLikeTrack(t); err != nil && t.URL != "" && t.URL != "NA" {
 				return LikesResult{}, err
 			}
 		}
 		if j.publication != nil {
 			// A pending intent can own a name even before its final link exists.
 			for id, file := range j.publication.files {
-				if !j.request.Selected(id) {
-					owners[likePathKey(file.Path)] = struct{}{}
+				key := likePathKey(file.Path)
+				if owner := owners[key]; owner != "" && owner != id {
+					return LikesResult{}, errors.New("ambiguous pending Likes path")
 				}
+				owners[key] = id
 			}
 		}
 		probed, err = j.observeLikes(ctx, tracks, state)
@@ -145,6 +147,15 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 			continue
 		}
 		row := &result.Tracks[positions[track.ID]]
+		if j.request != nil && j.request.RetryPlayback {
+			file := j.publication.files[track.ID]
+			if err := j.publication.recoverFile(file); err != nil {
+				return LikesResult{}, err
+			}
+			row.Relative, row.SHA256 = file.Path, file.SHA256
+			row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
+			continue
+		}
 		j.request.Progress(track.ID, "starting")
 		if err := j.process(ctx, track, state[track.ID], owners, row, probed[track.ID]); err != nil {
 			failures = append(failures, fmt.Errorf("SoundCloud Like %s: %w", track.ID, err))
@@ -165,7 +176,9 @@ func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTra
 		}
 		t := &tracks[i]
 		status, ms := "present", 0
-		if len(state[t.ID]) == 0 {
+		if t.URL == "" || t.URL == "NA" {
+			status = "unknown"
+		} else if len(state[t.ID]) == 0 {
 			seconds, title := lookupSoundCloudTrackDurationFn(ctx, *t)
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -193,7 +206,7 @@ func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTra
 	return durations, j.request.Validate()
 }
 
-func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners idSet, row *LikeResult, duration float64) error {
+func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners map[string]string, row *LikeResult, duration float64) error {
 	if len(paths) > 0 {
 		rel := paths[0]
 		sum, err := presentLike(j.Source.TargetDir, rel)
@@ -246,7 +259,7 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 		return err
 	}
 	key := likePathKey(rel)
-	if _, ok := owners[key]; ok {
+	if owner := owners[key]; owner != "" && owner != t.ID {
 		return errors.New("SoundCloud filename already belongs to another ID")
 	}
 	var added bool
@@ -264,7 +277,7 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 	}
 	row.Relative, row.SHA256 = rel, sum
 	row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
-	owners[key] = struct{}{}
+	owners[key] = t.ID
 	if added {
 		row.Outcome = "new"
 	}

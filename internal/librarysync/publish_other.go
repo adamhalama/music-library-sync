@@ -11,6 +11,6 @@ func publishTrackPlatform(context.Context, string, string, []string, []string, s
 	return false, fmt.Errorf("verified track publishing is unavailable on this operating system")
 }
 
-func recoverPublishedLike(context.Context, string, string, string) error {
+func verifyPublishedFile(context.Context, string, string, string, string) error {
 	return fmt.Errorf("verified track publishing is unavailable on this operating system")
 }

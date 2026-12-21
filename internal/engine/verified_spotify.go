@@ -78,7 +78,7 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 
 	var plan spotifyDeemixExecutionPlan
 	var creds auth.SpotifyCredentials
-	if request != nil && request.Discover {
+	if request != nil && (request.Discover || request.RetryPlayback) {
 		creds, err = resolveSpotifyCredentialsFn()
 	} else {
 		plan, err = s.prepareSpotifyDeemixExecutionPlan(ctx, cfg, source, SyncOptions{NoPreflight: true})
@@ -141,6 +141,20 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 		if err != nil || request.Discover {
 			return err
 		}
+	}
+	if request != nil && request.RetryPlayback {
+		var existing []VerifiedTrack
+		for i, id := range record.Order {
+			if !request.Selected(id) {
+				continue
+			}
+			file, ok := record.Files[id]
+			if !ok {
+				return errors.New("no verified recording for playback")
+			}
+			existing = append(existing, VerifiedTrack{SpotifyPlaylistTrack: SpotifyPlaylistTrack{ID: id, Position: i + 1, Title: file.Title, Artist: file.Artist}, Media: file})
+		}
+		return publish(existing)
 	}
 	if err := record.save(recordPath); err != nil {
 		return err

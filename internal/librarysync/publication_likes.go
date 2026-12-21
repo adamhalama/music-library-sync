@@ -21,6 +21,9 @@ func (s Scanner) publishLikes(ctx context.Context, cfg config.Config, syncer *en
 	if _, err := fs.path(source.ID); err != nil {
 		return result, err
 	}
+	recoverPublishedLike := func(ctx context.Context, root, path, sum string) error {
+		return verifyPublishedFile(ctx, root, source.ID, path, sum)
+	}
 	err := syncer.WithVerifiedLikes(ctx, cfg, source, request, PublishTrack, recoverPublishedLike, func(likes engine.LikesResult, verified map[string]engine.VerifiedMedia) error {
 		rows := map[string]PublishedTrack{}
 		files := map[string]engine.VerifiedMedia{}

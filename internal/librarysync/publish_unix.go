@@ -72,8 +72,8 @@ func publishTrackPlatform(ctx context.Context, scratch, library string, relParts
 
 // A crash can leave a visible link before its parent directory was
 // synced. Reopen through the publisher's exact, no-follow path walk.
-func recoverPublishedLike(ctx context.Context, library, relative, sum string) error {
-	parts, err := validatePublishRelative(engine.LikesSourceID, relative)
+func verifyPublishedFile(ctx context.Context, library, sourceID, relative, sum string) error {
+	parts, err := validatePublishRelative(sourceID, relative)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,7 @@ func recoverPublishedLike(ctx context.Context, library, relative, sum string) er
 		return err
 	}
 	defer root.Close()
-	destParent, closeParent, err := walkDirs(ctx, root, append([]string{engine.LikesSourceID}, parts[:len(parts)-1]...), false)
+	destParent, closeParent, err := walkDirs(ctx, root, append([]string{sourceID}, parts[:len(parts)-1]...), false)
 	if errors.Is(err, errPathAlias) {
 		return engine.ErrLikeDestinationConflict
 	}

@@ -261,7 +261,25 @@ library_sync:
 		if err != nil || code != 0 {
 			t.Fatal(err)
 		}
-		discoveryRevision(t, out, source, order, []string{"present", "present", "new", "repeat"})
+		fresh := discoveryRevision(t, out, source, order, []string{"present", "present", "new", "repeat"})
+		for _, bad := range []string{"", input, selectionJSON(fresh, ids[2]), selectionJSON(fresh, ids[1])} {
+			if code, out, _, _ := runLibraryCLI(configPath, bad, "retry-playback", source); code == 0 || out != "" {
+				t.Fatal("retried stale, new or unverified track", out)
+			}
+		}
+		retry := selectionJSON(fresh, ids[0])
+		for _, status := range []string{"unavailable", "available"} {
+			failScan = status == "unavailable"
+			code, out, _, err = runLibraryCLI(configPath, retry, "retry-playback", source)
+			if err != nil || code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Tracks) != 2 || result.Tracks[0].Outcome != "present" || result.Tracks[1].Position != 4 || result.Tracks[1].Playback != status {
+				t.Fatal(err, out)
+			}
+		}
+		write("music/spotify-demo/First.mp3", files["Third"])
+		if code, out, _, _ := runLibraryCLI(configPath, retry, "retry-playback", source); code == 0 || out != "" {
+			t.Fatal("retried changed audio", out)
+		}
+		write("music/spotify-demo/First.mp3", files["First"])
 		calls, _ := os.ReadFile(filepath.Join(root, "calls"))
 		if string(calls) != "https://www.deezer.com/track/1\n" {
 			t.Fatalf("unapproved download: %s", calls)

@@ -32,6 +32,9 @@ func TestLikesPublicationHelper(t *testing.T) {
 	input := os.Getenv("LIKES_SELECTION")
 	if input == "discover" {
 		args[0] = "discover"
+	} else if strings.HasPrefix(input, "retry:") {
+		args[0] = "retry-playback"
+		input = strings.TrimPrefix(input, "retry:")
 	} else if input != "" {
 		args = append(args, "--selection-stdin")
 	}
@@ -218,6 +221,13 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	rev := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "new"})
 	selection(selectionJSON(rev, "1", "3"), false)
+	{
+		write("listing", strings.Replace(listing.String(), "https://soundcloud.com/artist/2", "", 1))
+
+		missing := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "unknown", "new"})
+		selection(selectionJSON(missing, "2"), false)
+		write("listing", listing.String())
+	}
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":5}`)
 	selection("discover", false)
 	selection(selectionJSON(rev, "1"), false)
@@ -313,6 +323,11 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	selection(selectionJSON(rev, "2"), false)
 	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"present", "long", "new", "present"})
 	selection(selectionJSON(rev, newest), false)
+	selection("retry:"+selectionJSON(rev, "2"), false)
+	retry := selection("retry:"+selectionJSON(rev, newest), true)
+	if !strings.Contains(retry, digests[newest]) || !strings.Contains(retry, `"playback":"unavailable"`) {
+		t.Fatal(retry)
+	}
 	var chosen librarysync.Publication
 	out := selection(selectionJSON(rev, "2"), true)
 	if json.Unmarshal([]byte(out), &chosen) != nil || len(chosen.Tracks) != 1 || chosen.Tracks[0].SoundCloudID != "2" || chosen.Tracks[0].Position != 3 || chosen.Tracks[0].SHA256 != digests["2"] || chosen.Tracks[0].Outcome != "new" {
@@ -334,6 +349,25 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	intent := read("state/likes.scdl.verified.json")
 	lines := strings.Split(listing.String(), "\n")
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":2}`)
+	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
+		t.Fatal(err)
+	}
+	write("state/likes.scdl", snapshot)
+	write("listing", lines[2]+"\n"+strings.ReplaceAll(lines[0], newest, "6")+"\n")
+	write("6.mp3", read(newest+".mp3"))
+	// Both IDs are selected. The older track must not take the filename
+	// reserved by a newer interrupted publication.
+	pending := strings.Replace(intent, "2.m4a", "6.mp3", 1)
+	write("state/likes.scdl.verified.json", pending)
+	write(folder+"2.m4a", "occupied")
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, []string{"2", "6"}, []string{"new", "new"})
+	selection(selectionJSON(rev, "2", "6"), true)
+	if _, err := os.Stat(filepath.Join(root, folder, "6.mp3")); !os.IsNotExist(err) {
+		t.Error("another selected track took a pending name")
+	}
+	if read("state/likes.scdl.verified.json") != pending || read("state/likes.scdl") != snapshot {
+		t.Error("failed retry discarded previous intent")
+	}
 	if err := os.Remove(filepath.Join(root, folder, "2.m4a")); err != nil {
 		t.Fatal(err)
 	}
@@ -361,6 +395,8 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if read(folder+"1.flac") != read("1.flac") {
 		t.Fatal("removed older Like")
 	}
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"present"})
 	write(folder+newest+".mp3", "changed")
+	selection("retry:"+selectionJSON(rev, newest), false)
 	run("failed")
 }

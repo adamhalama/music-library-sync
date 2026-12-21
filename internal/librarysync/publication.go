@@ -58,7 +58,15 @@ func PublishPlaylist(ctx context.Context, cfg config.Config, id string, syncer *
 			if track.Skipped {
 				row.Outcome = "skipped"
 			} else if file.Path != "" {
-				added, err := PublishTrack(ctx, source.TargetDir, scanner.settings.Root, id, file.Path, file.SHA256)
+				var added bool
+				var err error
+				if request != nil && request.RetryPlayback {
+					if err := verifyPublishedFile(ctx, scanner.settings.Root, id, file.Path, file.SHA256); err != nil {
+						return err
+					}
+				} else {
+					added, err = PublishTrack(ctx, source.TargetDir, scanner.settings.Root, id, file.Path, file.SHA256)
+				}
 				if added && err != nil {
 					// The link is visible but its durability is uncertain. A retry
 					// checks both files before reporting an outcome.

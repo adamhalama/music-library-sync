@@ -27,7 +27,7 @@ func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
 	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
-	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"))
+	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
 	return group
 }
 
@@ -369,6 +369,7 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 
 func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
 	discover := action == "discover"
+	retry := action == "retry-playback"
 	var selected bool
 	command := &cobra.Command{
 		Use: action + " <source-id>", Short: "Publish verified downloads and report playback as JSON",
@@ -385,7 +386,7 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 			defer stop()
 			syncer := engine.NewSyncer(map[string]engine.Adapter{"deemix": deemix.New(), "scdl": scdl.New()}, engine.NewSubprocessRunner(nil, io.Discard, io.Discard), nil)
 			var request *engine.PublicationRequest
-			if discover || cmd.Flags().Changed("selection-stdin") {
+			if discover || retry || cmd.Flags().Changed("selection-stdin") {
 				if len(cfg.Sources) != 1 {
 					return withExitCode(exitcode.InvalidConfig, errors.New("expected one publication source"))
 				}
@@ -393,7 +394,7 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 				var ids []string
 				events := app.IO.Out
 				if !discover {
-					if !selected {
+					if !retry && !selected {
 						return withExitCode(exitcode.InvalidUsage, errors.New("selection cannot be disabled"))
 					}
 					events = app.IO.ErrOut
@@ -406,6 +407,7 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 				if err != nil {
 					return withExitCode(exitcode.InvalidUsage, err)
 				}
+				request.RetryPlayback = retry
 			}
 			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
 			if err != nil {
@@ -419,6 +421,8 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 	}
 	if discover {
 		command.Short = "List track metadata and eligibility as NDJSON"
+	} else if retry {
+		command.Short = "Verify playback for existing tracks selected on stdin"
 	} else {
 		command.Flags().BoolVar(&selected, "selection-stdin", false, "Read a discovery revision and selected track IDs from stdin")
 	}
