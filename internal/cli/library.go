@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,7 @@ func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
 	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
-	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublishCommand(app))
+	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"))
 	return group
 }
 
@@ -366,13 +367,15 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 	return cmd
 }
 
-func newLibraryPublishCommand(app *AppContext) *cobra.Command {
-	return &cobra.Command{
-		Use: "publish <source-id>", Short: "Publish verified downloads and report playback as JSON",
+func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
+	discover := action == "discover"
+	var selected bool
+	command := &cobra.Command{
+		Use: action + " <source-id>", Short: "Publish verified downloads and report playback as JSON",
 		Args: libraryArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if app.Opts.DryRun || !cmd.Flags().Changed("config") || !filepath.IsAbs(app.Opts.ConfigPath) {
-				return withExitCode(exitcode.InvalidUsage, errors.New("library publish requires an absolute --config and does not support --dry-run"))
+				return withExitCode(exitcode.InvalidUsage, errors.New("library "+action+" requires an absolute --config and does not support --dry-run"))
 			}
 			cfg, err := config.LoadPublicationConfig(app.Opts.ConfigPath)
 			if err != nil || cfg.Defaults.StateDir == "" {
@@ -381,11 +384,83 @@ func newLibraryPublishCommand(app *AppContext) *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
 			syncer := engine.NewSyncer(map[string]engine.Adapter{"deemix": deemix.New(), "scdl": scdl.New()}, engine.NewSubprocessRunner(nil, io.Discard, io.Discard), nil)
-			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer)
+			var request *engine.PublicationRequest
+			if discover || cmd.Flags().Changed("selection-stdin") {
+				if len(cfg.Sources) != 1 {
+					return withExitCode(exitcode.InvalidConfig, errors.New("expected one publication source"))
+				}
+				var revision string
+				var ids []string
+				events := app.IO.Out
+				if !discover {
+					if !selected {
+						return withExitCode(exitcode.InvalidUsage, errors.New("selection cannot be disabled"))
+					}
+					events = app.IO.ErrOut
+					revision, ids, err = readSelection(app.IO.In)
+					if err != nil {
+						return withExitCode(exitcode.InvalidUsage, errors.New("expected an explicit track selection"))
+					}
+				}
+				request, err = engine.NewPublicationRequest(cfg.Sources[0], revision, ids, events)
+				if err != nil {
+					return withExitCode(exitcode.InvalidUsage, err)
+				}
+			}
+			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
 			if err != nil {
 				return libraryRunError(err)
+			}
+			if discover {
+				return nil
 			}
 			return json.NewEncoder(app.IO.Out).Encode(result)
 		},
 	}
+	if discover {
+		command.Short = "List track metadata and eligibility as NDJSON"
+	} else {
+		command.Flags().BoolVar(&selected, "selection-stdin", false, "Read a discovery revision and selected track IDs from stdin")
+	}
+	return command
+}
+
+// Reject duplicate object keys as well as duplicate IDs. No partial parse can
+// authorize a transfer.
+func readSelection(in io.Reader) (string, []string, error) {
+	const limit = 1 << 20
+	invalid := errors.New("invalid selection")
+	data, err := io.ReadAll(io.LimitReader(in, limit+1))
+	if err != nil || len(data) > limit {
+		return "", nil, invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", nil, invalid
+	}
+	var revision string
+	var ids []string
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return "", nil, invalid
+		}
+		switch key {
+		case "revision":
+			if revision != "" || d.Decode(&revision) != nil || revision == "" {
+				return "", nil, invalid
+			}
+		case "ids":
+			if ids != nil || d.Decode(&ids) != nil || len(ids) == 0 {
+				return "", nil, invalid
+			}
+		default:
+			return "", nil, invalid
+		}
+	}
+	if _, err := d.Token(); err != nil || d.Decode(new(any)) != io.EOF || revision == "" || len(ids) == 0 {
+		return "", nil, invalid
+	}
+	return revision, ids, nil
 }

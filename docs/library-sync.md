@@ -305,3 +305,33 @@ launchctl bootout "gui/$(id -u)" "$plist"
 Each machine keeps its own download state. `ignoreDelete` can leave Syncthing showing an out-of-sync state after a one-sided delete until the trees converge. A delete racing with an edit can leave a conflict copy. Case-only macOS renames can need a temporary intermediate name in the regular share. Append-only paths must retain their existing names.
 
 The opt-in test `scripts/library-sync/two-folder-test.sh` downloads a pinned Syncthing release, checks its SHA-256 against the release checksum list, and uses throwaway local roots. It needs Go, Python 3, Bash, `curl`, `jq`, and `shasum`. Set `SYNCTHING_VERSION` to test another release.
+
+## Choose tracks before downloading
+
+For a dedicated Spotify playlist or SoundCloud Likes source, run
+`udl --config /absolute/config.yaml library discover <source-id>`. Each line
+of stdout is a JSON event. A `row` gives the original one-based position,
+provider ID as a string, title, artist, duration in milliseconds and status.
+Only the first `new` occurrence of an ID is selectable. The phone selection
+flow marks tracks over 20 minutes as `long` on both services. Exactly 20
+minutes is eligible. A missing duration is zero. Existing tracks are
+`present`, later occurrences are `repeat`, and unresolved tracks are
+`unknown`. Discovery reads metadata without downloading, tagging or scanning.
+SoundCloud requires a track-only listing and an independent count. A liked
+set invalidates discovery even if the total matches.
+
+Wait for a `complete` event with the matching row count and a successful exit.
+After the user confirms, run
+`udl --config /absolute/config.yaml library publish <source-id> --selection-stdin`
+and send one JSON object with the opaque `revision` from that event and a
+nonempty `ids` array of unique selected strings. Close stdin. The worker
+rechecks the complete listing under the source lock before transferring
+anything. Fetch again if the revision changed. Progress on stderr reports
+`starting` and `finished` for each selected track's processing. Only the
+final stdout result establishes publication and playback. It retains all
+original positions for the selected IDs, including repeats.
+
+The caller keeps source-specific choices and persistent skips. Omitting an
+ID never deletes a recording. The separate `library publish <source-id>`
+command without the flag processes the entire source. Never use it as a
+fallback for a selection.

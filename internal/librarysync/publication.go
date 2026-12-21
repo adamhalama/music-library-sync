@@ -33,7 +33,7 @@ type PublishedTrack struct {
 
 // PublishPlaylist accepts one dedicated server configuration. No peer, local
 // filename search, or Syncthing sequence is involved in this manual scan.
-func PublishPlaylist(ctx context.Context, cfg config.Config, id string, syncer *engine.Syncer) (Publication, error) {
+func PublishPlaylist(ctx context.Context, cfg config.Config, id string, syncer *engine.Syncer, request *engine.PublicationRequest) (Publication, error) {
 	var result Publication
 	scanner, err := publicationScanner(cfg, id)
 	if err != nil {
@@ -41,9 +41,9 @@ func PublishPlaylist(ctx context.Context, cfg config.Config, id string, syncer *
 	}
 	source := cfg.Sources[0]
 	if id == engine.LikesSourceID {
-		return scanner.publishLikes(ctx, cfg, syncer)
+		return scanner.publishLikes(ctx, cfg, syncer, request)
 	}
-	err = syncer.WithVerifiedSpotify(ctx, cfg, source, func(tracks []engine.VerifiedTrack) error {
+	err = syncer.WithVerifiedSpotify(ctx, cfg, source, request, func(tracks []engine.VerifiedTrack) error {
 		files := map[string]engine.VerifiedMedia{}
 		results := map[string]PublishedTrack{}
 		for _, track := range tracks {

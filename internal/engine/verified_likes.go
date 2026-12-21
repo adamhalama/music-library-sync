@@ -21,6 +21,7 @@ type likesPublication struct {
 	library, path, url string
 	files              map[string]VerifiedMedia
 	state              []byte
+	recoverFile        func(context.Context, VerifiedMedia) error
 	fatal              error
 	recovered          bool
 }
@@ -33,7 +34,7 @@ type likesRecord struct {
 
 // WithVerifiedLikes holds the normal scdl lock through the scan. The configured
 // target is private scratch. State paths are relative to the published source.
-func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, source config.Source,
+func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, source config.Source, request *PublicationRequest,
 	publish func(context.Context, string, string, string, string, string) (bool, error),
 	recoverFile func(context.Context, string, string, string) error, finish func(LikesResult, map[string]VerifiedMedia) error) error {
 	if cfg.LibrarySync == nil || cfg.LibrarySync.Root == "" || recoverFile == nil || source.ID != LikesSourceID || cfg.LibrarySync.PublishSource != source.ID {
@@ -60,9 +61,15 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 		ctx = context.WithValue(ctx, sourceLockContextKey{}, lock.inherited)
 	}
 	p := &likesPublication{library: library, path: path, url: effectiveSoundCloudListURL(source), files: map[string]VerifiedMedia{}}
-	job := LikesJob{Source: source, Scratch: source.TargetDir, PublishTrack: publish, publication: p}
+	job := LikesJob{Source: source, Scratch: source.TargetDir, PublishTrack: publish, publication: p, request: request}
 	job.Source.TargetDir = filepath.Join(library, source.ID)
-	if err := p.load(func(file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }); err != nil {
+	var loadRecover func(VerifiedMedia) error
+	if request == nil {
+		loadRecover = func(file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }
+	} else {
+		p.recoverFile = func(ctx context.Context, file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }
+	}
+	if err := p.load(loadRecover); err != nil {
 		return err
 	}
 	job.State = p.state
@@ -137,6 +144,11 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		if id == "" || strings.Trim(id, "0123456789") != "" || !validLikesPath(file.Path) || len(file.SHA256) != 64 || strings.Trim(file.SHA256, "0123456789abcdef") != "" || file.Size <= 0 {
 			return invalid
 		}
+	}
+	if recoverFile == nil {
+		return nil
+	}
+	for id, file := range p.files {
 		if len(rows[id]) != 0 {
 			continue
 		}
@@ -153,6 +165,58 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)
 	}
 	return nil
+}
+
+func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners idSet, row *LikeResult) (bool, error) {
+	p := j.publication
+	if p == nil || p.recoverFile == nil {
+		return false, nil
+	}
+	file, ok := p.files[id]
+	if !ok {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	key := likePathKey(file.Path)
+	if _, owned := owners[key]; owned {
+		delete(p.files, id)
+		if saveErr := p.saveRecord(); saveErr != nil {
+			p.fatal = saveErr
+			return false, ErrInterrupted
+		}
+		return false, nil
+	}
+	if err := p.recoverFile(ctx, file); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrLikeDestinationConflict) {
+			delete(p.files, id)
+			if saveErr := p.saveRecord(); saveErr != nil {
+				p.fatal = saveErr
+				return false, ErrInterrupted
+			}
+			return false, nil
+		}
+		if isLikeInterruptErr(err) {
+			return false, err
+		}
+		p.fatal = err
+		return false, ErrInterrupted
+	}
+	actual, err := presentLike(j.Source.TargetDir, file.Path)
+	if err != nil || actual != file.SHA256 {
+		p.fatal = errors.New("published Like changed")
+		return false, ErrInterrupted
+	}
+	p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)
+	if err := savePublicationFile(p.path, p.state); err != nil {
+		p.fatal = err
+		return false, ErrInterrupted
+	}
+	owners[key] = struct{}{}
+	row.Relative, row.SHA256 = file.Path, file.SHA256
+	row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
+	return true, nil
 }
 
 func validLikesPath(rel string) bool {

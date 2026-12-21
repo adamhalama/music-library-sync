@@ -36,6 +36,7 @@ type LikeResult struct {
 
 type LikesJob struct {
 	publication   *likesPublication
+	request       *PublicationRequest
 	Source        config.Source
 	ExpectedCount *int // Independent Likes count. A missing count cannot establish completeness.
 	Scratch       string
@@ -43,6 +44,14 @@ type LikesJob struct {
 	Download      func(context.Context, config.Source) error
 	PublishTrack  func(ctx context.Context, scratch, library, sourceID, relative, sha256Hex string) (bool, error)
 }
+
+type likedTrackMetadata struct {
+	duration float64
+	title    string
+	probed   bool
+}
+
+var verifyLikesMembershipFn = verifySoundCloudMembership
 
 var likesURL = regexp.MustCompile(`^https://soundcloud\.com/[a-zA-Z0-9_-]+/likes/?$`)
 var likeURL = regexp.MustCompile(`^https://soundcloud\.com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/?$`)
@@ -97,38 +106,115 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		return LikesResult{}, err
 	}
 	if j.publication != nil {
-		if err := verifySoundCloudMembership(ctx, effectiveSoundCloudListURL(s), tracks); err != nil {
+		if err := verifyLikesMembershipFn(ctx, effectiveSoundCloudListURL(s), tracks); err != nil {
 			return LikesResult{}, err
 		}
 	} else if j.ExpectedCount == nil || len(tracks) != *j.ExpectedCount {
 		return LikesResult{}, errIncompleteSoundCloudList
 	}
-	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, len(tracks))}
+	var probed map[string]likedTrackMetadata
+	if j.request != nil {
+		for _, t := range tracks {
+			if err := validateStageLikeTrack(t); err != nil {
+				return LikesResult{}, err
+			}
+		}
+		probed, err = j.observeLikes(ctx, tracks, state)
+		if err != nil || j.request.Discover {
+			return LikesResult{}, err
+		}
+	}
+	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, 0, len(tracks))}
 	positions := make(map[string]int, len(tracks))
 	for i, t := range tracks {
-		positions[t.ID] = i
-		result.Tracks[i] = LikeResult{
-			SoundCloudID: t.ID, Position: i + 1, Title: t.Title, Artist: t.Artist,
-			Outcome: "failed", Publication: "unpublished", Playback: "unavailable",
+		if !j.request.Selected(t.ID) {
+			continue
 		}
+		title := t.Title
+		if meta, ok := probed[t.ID]; ok && meta.title != "" && meta.title != "NA" {
+			title = meta.title
+		}
+		positions[t.ID] = len(result.Tracks)
+		result.Tracks = append(result.Tracks, LikeResult{
+			SoundCloudID: t.ID, Position: i + 1, Title: title, Artist: t.Artist,
+			Outcome: "failed", Publication: "unpublished", Playback: "unavailable",
+		})
 	}
 	var failures []error
 	for _, track := range OrderSoundCloudTracks(s, tracks, DownloadOrderOldestFirst) {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		if !j.request.Selected(track.ID) {
+			continue
+		}
 		row := &result.Tracks[positions[track.ID]]
-		if err := j.process(ctx, track, state[track.ID], owners, row); err != nil {
+		j.request.Progress(track.ID, "starting")
+		if err := j.process(ctx, track, state[track.ID], owners, row, probed[track.ID]); err != nil {
 			failures = append(failures, fmt.Errorf("SoundCloud Like %s: %w", track.ID, err))
 			if isLikeInterruptErr(err) {
 				break
 			}
 		}
+		j.request.Progress(track.ID, "finished")
 	}
 	return result, errors.Join(append(failures, ctx.Err())...)
 }
 
-func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners idSet, row *LikeResult) error {
+func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTrack, state map[string][]string) (map[string]likedTrackMetadata, error) {
+	probed := make(map[string]likedTrackMetadata, len(tracks))
+	for _, t := range tracks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		title := t.Title
+		if len(state[t.ID]) > 0 {
+			if err := j.request.Observe(t.ID, title, t.Artist, 0, "present"); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		duration, probedTitle := lookupSoundCloudTrackDurationFn(ctx, t)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if probedTitle != "" && probedTitle != "NA" {
+			title = probedTitle
+		}
+		status, durationMs := classifyLikeDuration(duration)
+		probed[t.ID] = likedTrackMetadata{duration: duration, title: title, probed: true}
+		if err := j.request.Observe(t.ID, title, t.Artist, durationMs, status); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return probed, j.request.Validate()
+}
+
+func classifyLikeDuration(duration float64) (string, int) {
+	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
+		return "unknown", 0
+	}
+	if duration > SoundCloudMaxTrackSeconds {
+		var durationMs int
+		if duration <= float64(math.MaxInt32)/1000 {
+			durationMs = int(math.Round(duration * 1000))
+			if durationMs <= SoundCloudMaxTrackSeconds*1000 {
+				durationMs = SoundCloudMaxTrackSeconds*1000 + 1
+			}
+		}
+		return "long", durationMs
+	}
+	durationMs := int(math.Round(duration * 1000))
+	if durationMs <= 0 {
+		durationMs = 1
+	}
+	return "new", durationMs
+}
+
+func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners idSet, row *LikeResult, meta likedTrackMetadata) error {
 	if len(paths) > 0 {
 		rel := paths[0]
 		sum, err := presentLike(j.Source.TargetDir, rel)
@@ -145,16 +231,30 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 	if err := validateStageLikeTrack(t); err != nil {
 		return err
 	}
-	duration, title := lookupSoundCloudTrackDurationFn(ctx, t)
+	duration := meta.duration
+	if meta.probed {
+		if meta.title != "" && meta.title != "NA" {
+			row.Title = meta.title
+		}
+	} else {
+		var title string
+		duration, title = lookupSoundCloudTrackDurationFn(ctx, t)
+		if title != "" && title != "NA" {
+			row.Title = title
+		}
+	}
 	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return errors.New("could not verify SoundCloud duration")
-	}
-	if title != "" && title != "NA" {
-		row.Title = title
 	}
 	if duration > SoundCloudMaxTrackSeconds {
 		row.Outcome = "skipped"
 		return nil
+	}
+	if j.request != nil {
+		recovered, err := j.recoverVerifiedLike(ctx, t.ID, owners, row)
+		if err != nil || recovered {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

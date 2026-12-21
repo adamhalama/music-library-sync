@@ -28,7 +28,15 @@ func TestLikesPublicationHelper(t *testing.T) {
 		body := `{"subsonic-response":{"status":"failed"}}`
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})
-	code, out, _, err := runLibraryCLI(os.Getenv("LIKES_CONFIG"), "", "publish", engine.LikesSourceID)
+	args := []string{"publish", engine.LikesSourceID}
+	input := os.Getenv("LIKES_SELECTION")
+	if input == "discover" {
+		args[0] = "discover"
+	} else if input != "" {
+		args = append(args, "--selection-stdin")
+	}
+	code, out, progress, err := runLibraryCLI(os.Getenv("LIKES_CONFIG"), input, args...)
+	fmt.Fprint(os.Stderr, progress)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
@@ -198,9 +206,27 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		run()
 	}
 	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
+	selection := func(input string, success bool) string {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLikesPublicationHelper$")
+		cmd.Env = append(os.Environ(), "LIKES_SELECTION="+input)
+		out, err := cmd.Output()
+		if success != (err == nil) || !success && len(out) > 0 {
+			t.Fatalf("selection %q: %v %s", input, err, out)
+		}
+		return string(out)
+	}
+	rev := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "new"})
+	selection(selectionJSON(rev, "1", "3"), false)
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":5}`)
+	selection("discover", false)
+	selection(selectionJSON(rev, "1"), false)
+	t.Setenv("UDL_TEST_SC_MEMBERSHIP", `{"kind":"user","likes_count":4}`)
 	// A liked set between tracks is unsupported even when the total matches.
 	mixed := strings.Replace(listing.String(), `"webpage_url":"https://soundcloud.com/artist/3","ie_key":"Soundcloud"`, `"webpage_url":"https://soundcloud.com/artist/sets/mix","ie_key":"SoundcloudSet"`, 1)
 	write("listing", mixed)
+	selection("discover", false)
+	selection(selectionJSON(rev, "1"), false)
 	run()
 	if entries, err := os.ReadDir(filepath.Join(root, "music")); err != nil || len(entries) != 0 {
 		t.Fatal("mixed feed published media")
@@ -227,6 +253,8 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	snapshot := read("state/likes.scdl")
 	record := read("state/likes.scdl.verified.json")
 	write("listing", mixed)
+	selection("discover", false)
+	selection(selectionJSON(rev, "1"), false)
 	run()
 	if read("state/likes.scdl") != snapshot || read("state/likes.scdl.verified.json") != record || read("calls") != "1\n2\n"+newest+"\n" {
 		t.Fatal("mixed feed changed publication")
@@ -271,7 +299,15 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if err := os.Remove(filepath.Join(root, folder+"2.m4a")); err != nil {
 		t.Fatal(err)
 	}
-	run("present", "skipped", "new", "present")
+	selection(selectionJSON(rev, "2"), false)
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"present", "long", "new", "present"})
+	selection(selectionJSON(rev, newest), false)
+	var chosen librarysync.Publication
+	out := selection(selectionJSON(rev, "2"), true)
+	if json.Unmarshal([]byte(out), &chosen) != nil || len(chosen.Tracks) != 1 || chosen.Tracks[0].SoundCloudID != "2" || chosen.Tracks[0].Position != 3 || chosen.Tracks[0].SHA256 != digests["2"] || chosen.Tracks[0].Outcome != "new" {
+		t.Fatal(out)
+	}
+	selection(selectionJSON(rev, "2"), false)
 	run("present", "skipped", "present", "present")
 	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n" {
 		t.Fatal("repeated download", read("calls"))

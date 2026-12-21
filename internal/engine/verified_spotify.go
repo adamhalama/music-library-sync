@@ -55,7 +55,7 @@ func exactSpotifyID(id string) bool { return len(id) == 22 && spotifyIDPattern.M
 
 // WithVerifiedSpotify holds the normal downloader lock through publication.
 // Only a complete contents response supplies positions, including repeated IDs.
-func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, source config.Source, publish func([]VerifiedTrack) error) error {
+func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, source config.Source, request *PublicationRequest, publish func([]VerifiedTrack) error) error {
 	match := publicationURL.FindStringSubmatch(source.URL)
 	if match == nil {
 		return errors.New("publication requires a Spotify playlist URL")
@@ -76,9 +76,16 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 		ctx = context.WithValue(ctx, sourceLockContextKey{}, lock.inherited)
 	}
 
-	plan, err := s.prepareSpotifyDeemixExecutionPlan(ctx, cfg, source, SyncOptions{NoPreflight: true})
+	var plan spotifyDeemixExecutionPlan
+	var creds auth.SpotifyCredentials
+	if request != nil && request.Discover {
+		creds, err = resolveSpotifyCredentialsFn()
+	} else {
+		plan, err = s.prepareSpotifyDeemixExecutionPlan(ctx, cfg, source, SyncOptions{NoPreflight: true})
+		creds = auth.SpotifyCredentials{ClientID: plan.Source.SpotifyClientID, ClientSecret: plan.Source.SpotifyClientSecret}
+	}
 	if err != nil {
-		return errors.New("Spotify or deemix credentials unavailable")
+		return errors.New("publication credentials unavailable")
 	}
 	paths, err := publicationPaths(statePath)
 	if err != nil {
@@ -126,16 +133,26 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 		}
 		record.Order[i] = id
 	}
+	metadata := buildSpotifyTrackMetadataIndex(embed.Tracks)
+	lookup := newSpotifyDeezerLookup(creds)
+	var approved map[string]spotifyWebTrack
+	if request != nil {
+		approved, err = request.observeSpotify(ctx, lookup, cfg.LibrarySync.Root, record, paths, metadata)
+		if err != nil || request.Discover {
+			return err
+		}
+	}
 	if err := record.save(recordPath); err != nil {
 		return err
 	}
-	metadata := buildSpotifyTrackMetadataIndex(embed.Tracks)
-	lookup := newSpotifyDeezerLookup(auth.SpotifyCredentials{ClientID: plan.Source.SpotifyClientID, ClientSecret: plan.Source.SpotifyClientSecret})
 	results := make([]VerifiedTrack, 0, len(items))
 	done := map[string]VerifiedTrack{}
 	for i, id := range record.Order {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !request.Selected(id) {
+			continue
 		}
 		track, ok := done[id]
 		if !ok {
@@ -143,10 +160,12 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 			if track.Title == id {
 				track.Title = ""
 			}
-			track.Media, track.Skipped, err = s.prepareVerifiedTrack(ctx, cfg, source, plan, lookup, &track.SpotifyPlaylistTrack, paths[id], owners, &record, recordPath)
+			request.Progress(id, "starting")
+			track.Media, track.Skipped, err = s.prepareVerifiedTrack(ctx, cfg, source, plan, lookup, approved[id], &track.SpotifyPlaylistTrack, paths[id], owners, &record, recordPath)
 			if err != nil {
 				return err
 			}
+			request.Progress(id, "finished")
 			done[id] = track
 		}
 		track.Position = i + 1
@@ -156,6 +175,66 @@ func (s *Syncer) WithVerifiedSpotify(ctx context.Context, cfg config.Config, sou
 		return err
 	}
 	return publish(results)
+}
+
+// A scratch recording alone still needs publication. Only use the recorded
+// path at the library destination to classify an existing track, never a title.
+func (r *PublicationRequest) observeSpotify(ctx context.Context, lookup *spotifyDeezerLookup, root string, record verifiedPlaylist, paths map[string]string, metadata map[string]spotifyTrackMetadata) (map[string]spotifyWebTrack, error) {
+	tracks := map[string]spotifyWebTrack{}
+	for _, id := range record.Order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remote, seen := tracks[id]
+		if !seen {
+			var err error
+			remote, err = lookup.spotifyTrack(ctx, id)
+			if err != nil || remote.ID != id {
+				remote = spotifyWebTrack{}
+			}
+			tracks[id] = remote
+		}
+		title, artist := metadata[id].Title, metadata[id].Artist
+		if title == id {
+			title = ""
+		}
+		if remote.Name != "" {
+			title = remote.Name
+		}
+		if len(remote.Artists) > 0 {
+			artist = remote.Artists[0].Name
+		}
+		status := "new"
+		duration := remote.DurationMS
+		isrc := normalizeMigrationISRC(remote.ExternalIDs.ISRC)
+		if duration <= 0 || duration > 24*60*60*1000 {
+			duration = 0
+		}
+		switch {
+		case duration > SoundCloudMaxTrackSeconds*1000:
+			status = "long"
+		case duration == 0 || isrc == "" || (record.Files[id].ISRC != "" && record.Files[id].ISRC != isrc):
+			status = "unknown"
+		}
+		if path := paths[id]; path != "" {
+			exists, err := scratchPathExists(root, record.SourceID+"/"+path)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				status = "present"
+			}
+		}
+		// Bind the recording identity without exposing it in discovery output.
+		json.NewEncoder(r.digest).Encode(isrc)
+		if err := r.Observe(id, title, artist, int(duration), status); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return tracks, r.Validate()
 }
 
 func validPublicationPath(path string) bool {
@@ -217,7 +296,7 @@ func savePublicationFile(path string, data []byte) error {
 
 // A missing or unverifiable recording fails only its own rows. Losing the
 // private record is fatal because no file may be published without it.
-func (s *Syncer) prepareVerifiedTrack(ctx context.Context, cfg config.Config, source config.Source, plan spotifyDeemixExecutionPlan, lookup *spotifyDeezerLookup, track *SpotifyPlaylistTrack, path string, owners map[string]string, record *verifiedPlaylist, recordPath string) (VerifiedMedia, bool, error) {
+func (s *Syncer) prepareVerifiedTrack(ctx context.Context, cfg config.Config, source config.Source, plan spotifyDeemixExecutionPlan, lookup *spotifyDeezerLookup, remote spotifyWebTrack, track *SpotifyPlaylistTrack, path string, owners map[string]string, record *verifiedPlaylist, recordPath string) (VerifiedMedia, bool, error) {
 	var empty VerifiedMedia
 	id := track.ID
 	previous, recorded := record.Files[id]
@@ -242,7 +321,10 @@ func (s *Syncer) prepareVerifiedTrack(ctx context.Context, cfg config.Config, so
 			}
 		}
 	}
-	remote, err := lookup.spotifyTrack(ctx, id)
+	var err error
+	if remote.ID == "" {
+		remote, err = lookup.spotifyTrack(ctx, id)
+	}
 	isrc := normalizeMigrationISRC(remote.ExternalIDs.ISRC)
 	if err != nil || remote.ID != id || isrc == "" || remote.DurationMS <= 0 || remote.DurationMS > 24*60*60*1000 {
 		return empty, false, nil

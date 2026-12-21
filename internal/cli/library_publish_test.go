@@ -103,7 +103,11 @@ library_sync:
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
 	incomplete, failScan, empty := false, false, false
+	order := []string{ids[0], ids[1], ids[2], ids[0]}
 	var interrupt context.CancelFunc
+	durations := []int{5000, 5000, 5000}
+	var transfers int
+	var stream *bytes.Buffer
 	http.DefaultTransport = publicationTransport(func(r *http.Request) (*http.Response, error) {
 		if interrupt != nil && r.URL.Path == "/rest/startScan" {
 			interrupt()
@@ -116,7 +120,7 @@ library_sync:
 			body = `<script id="__NEXT_DATA__">{"props":{"pageProps":{"state":{"settings":{"session":{"accessToken":"fixture"}}}}}}</script>`
 		case "spclient.wg.spotify.com":
 			var items []map[string]string
-			for _, id := range []string{ids[0], ids[1], ids[2], ids[0]} {
+			for _, id := range order {
 				items = append(items, map[string]string{"uri": "spotify:track:" + id})
 			}
 			if incomplete {
@@ -133,10 +137,15 @@ library_sync:
 		case "api.spotify.com":
 			id := filepath.Base(r.URL.Path)
 			i := int(id[len(id)-1] - '0')
-			body = fmt.Sprintf(`{"id":%q,"name":%q,"artists":[{"name":"Demo"}],"duration_ms":5000,"external_ids":{"isrc":"USABC260000%d"}}`, id, titles[i], i)
+			if stream != nil && i == 1 && !strings.Contains(stream.String(), ids[0]) {
+				t.Error("first metadata row was buffered")
+			}
+			body = fmt.Sprintf(`{"id":%q,"name":%q,"artists":[{"name":"Demo"}],"duration_ms":%d,"external_ids":{"isrc":"USABC260000%d"}}`, id, titles[i], durations[i], i)
 		case "api.deezer.com":
+			transfers++
 			body = fmt.Sprintf(`{"id":%d}`, 1+r.URL.Path[len(r.URL.Path)-1]-'0')
 		case "fixture.invalid":
+			transfers++
 			body = `{"subsonic-response":{"status":"ok","scanStatus":{"scanning":false}}}`
 			if failScan {
 				body = `{"subsonic-response":{"status":"failed"}}`
@@ -191,7 +200,74 @@ library_sync:
 	}
 	run("", "")
 	release()
-	run("new", "available")
+	t.Run("selection", func(t *testing.T) {
+		const source = "spotify-demo"
+		discover := func(last string) string {
+			t.Helper()
+			stream = new(bytes.Buffer)
+			cmd := newRootCommand(&AppContext{IO: IOStreams{Out: stream, ErrOut: io.Discard}})
+			cmd.SetArgs([]string{"--config", configPath, "library", "discover", source})
+			err := cmd.Execute()
+			out := stream.String()
+			stream = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+			return discoveryRevision(t, out, source, append(ids, ids[0]), []string{"new", "present", last, "repeat"})
+		}
+		reject := func(input string) {
+			t.Helper()
+			if code, out, _, _ := runLibraryCLI(configPath, input, "publish", source, "--selection-stdin"); code == 0 || out != "" {
+				t.Fatalf("accepted selection %q %s", input, out)
+			}
+		}
+		durations[2] = 1200001
+		reject(selectionJSON(discover("long"), ids[2]))
+		durations[2] = 0
+		reject(selectionJSON(discover("unknown"), ids[2]))
+		durations[2] = 1200000
+		stale := discover("new")
+		durations[2] = 5000
+		reject(selectionJSON(stale, ids[0]))
+		rev := discover("new")
+		for _, input := range []string{"", selectionJSON(rev, ids[0], ids[0]), selectionJSON(rev, ids[1]), selectionJSON(rev, ids[0], "0123456789ABCDEFGHIJK8")} {
+			reject(input)
+		}
+		input := selectionJSON(rev, ids[0])
+		order[1], order[2] = order[2], order[1]
+		reject(input)
+		order[1], order[2] = order[2], order[1]
+		incomplete = true
+		reject(input)
+		incomplete = false
+		if code, _, _, _ := runLibraryCLI(configPath, input, "publish", source, "--selection-stdin=false"); code == 0 {
+			t.Fatal("disabled selection fell back to publish all")
+		}
+		for _, path := range []string{state + ".verified.json", filepath.Join(root, "calls")} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("discovery or refusal wrote publication state")
+			}
+		}
+		if transfers != 0 {
+			t.Fatal("discovery contacted download or playback service")
+		}
+		code, out, progress, err := runLibraryCLI(configPath, input, "publish", source, "--selection-stdin")
+		var result librarysync.Publication
+		if err != nil || code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Tracks) != 2 || result.Tracks[0].Position != 1 || result.Tracks[1].Position != 4 || result.Tracks[0].Outcome != "new" || result.Tracks[1].Playback != "available" || strings.Count(progress, ids[0]) != 2 {
+			t.Fatalf("selected publication %v %s %s", err, out, progress)
+		}
+		reject(input)
+		code, out, _, err = runLibraryCLI(configPath, "", "discover", source)
+		if err != nil || code != 0 {
+			t.Fatal(err)
+		}
+		discoveryRevision(t, out, source, order, []string{"present", "present", "new", "repeat"})
+		calls, _ := os.ReadFile(filepath.Join(root, "calls"))
+		if string(calls) != "https://www.deezer.com/track/1\n" {
+			t.Fatalf("unapproved download: %s", calls)
+		}
+	})
+	run("present", "available")
 	// Recreate the crash window after the private record commits and before
 	// the link into scratch. A retry must reuse the pinned bytes.
 	pin := fmt.Sprintf(".udl-verified-%s-%x.tmp", ids[0], sha256.Sum256(files["First"]))
