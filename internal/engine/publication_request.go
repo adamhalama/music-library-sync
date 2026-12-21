@@ -13,6 +13,8 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
+var ErrDiscoveryChanged = errors.New("discovery changed, fetch again")
+
 // PublicationRequest lives for one locked listing. The revision is a freshness
 // check. The caller owns approval and supplies only the IDs the user selected.
 type PublicationRequest struct {
@@ -88,7 +90,7 @@ func (r *PublicationRequest) Validate() error {
 		return r.events.Encode(map[string]any{"type": "complete", "sourceId": r.source, "count": r.count, "revision": revision})
 	}
 	if r.revision != revision {
-		return errors.New("discovery changed, fetch again")
+		return ErrDiscoveryChanged
 	}
 	for id := range r.selected {
 		if !r.seen[id] {

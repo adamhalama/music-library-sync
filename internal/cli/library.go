@@ -414,6 +414,9 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 				// Provider errors can contain arbitrary lines. Keep them out of
 				// the selected transfer stream while preserving the exit code.
 				if selected {
+					if errors.Is(err, engine.ErrDiscoveryChanged) {
+						return engine.ErrDiscoveryChanged
+					}
 					return withExitCode(mapExitCode(libraryRunError(err)), errors.New("selected publication failed"))
 				}
 				return libraryRunError(err)

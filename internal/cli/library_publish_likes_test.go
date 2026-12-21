@@ -358,6 +358,9 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 		t.Fatal(out)
 	}
 	selection(selectionJSON(rev, "2"), false)
+	if progress.String() != "discovery changed, fetch again\n" {
+		t.Fatal("missing stale selection diagnostic", progress.String())
+	}
 	run("present", "skipped", "present", "present")
 	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n2\n" {
 		t.Fatal("repeated download", read("calls"))
