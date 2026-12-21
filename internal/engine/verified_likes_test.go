@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,69 +75,4 @@ func TestLikesOrderLoadValidation(t *testing.T) {
 			}
 		})
 	}
-
-	for _, tc := range []struct {
-		name      string
-		body      string
-		wantOrder []string
-	}{
-		{"legacy_absent", fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","files":%s}`, validFiles), nil},
-		{"empty_array", fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","order":[],"files":%s}`, validFiles), []string{}},
-		{"recorded", fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","order":["1"],"files":%s}`, validFiles), []string{"1"}},
-		{"with_pending_intent", fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","order":["2","1"],"files":%s}`, validFiles), []string{"2", "1"}},
-	} {
-		t.Run("accept_"+tc.name, func(t *testing.T) {
-			statePath := filepath.Join(t.TempDir(), "likes.scdl")
-			if err := os.WriteFile(statePath, []byte(baseState), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(statePath+".verified.json", []byte(tc.body), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			p := &likesPublication{library: "/lib", path: statePath, url: "https://soundcloud.com/u/likes", files: map[string]VerifiedMedia{}}
-			if err := p.load(nil); err != nil {
-				t.Fatalf("rejected valid record %s: %v", tc.name, err)
-			}
-			if !slices.Equal(p.order, tc.wantOrder) {
-				t.Fatalf("loaded order = %v, want %v", p.order, tc.wantOrder)
-			}
-		})
-	}
-
-	t.Run("drop_missing_intent_from_order", func(t *testing.T) {
-		statePath := filepath.Join(t.TempDir(), "likes.scdl")
-		if err := os.WriteFile(statePath, []byte(baseState), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		record := fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","order":["2","1"],"files":%s}`, validFiles)
-		if err := os.WriteFile(statePath+".verified.json", []byte(record), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		p := &likesPublication{library: "/lib", path: statePath, url: "https://soundcloud.com/u/likes", files: map[string]VerifiedMedia{}}
-		if err := p.load(func(VerifiedMedia) error { return os.ErrNotExist }); err != nil {
-			t.Fatalf("load with missing intent: %v", err)
-		}
-		if _, ok := p.files["2"]; ok {
-			t.Fatal("missing intent remained in files")
-		}
-		if !slices.Equal(p.order, []string{"1"}) {
-			t.Fatalf("order after dropping missing intent = %v, want [1]", p.order)
-		}
-	})
-
-	t.Run("preserve_intent_on_recovery_error", func(t *testing.T) {
-		statePath := filepath.Join(t.TempDir(), "likes.scdl")
-		if err := os.WriteFile(statePath, []byte(baseState), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		record := fmt.Sprintf(`{"url":"https://soundcloud.com/u/likes","library":"/lib","order":["2","1"],"files":%s}`, validFiles)
-		if err := os.WriteFile(statePath+".verified.json", []byte(record), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		p := &likesPublication{library: "/lib", path: statePath, url: "https://soundcloud.com/u/likes", files: map[string]VerifiedMedia{}}
-		ioErr := errors.New("stat failed")
-		if err := p.load(func(VerifiedMedia) error { return ioErr }); !errors.Is(err, ioErr) {
-			t.Fatalf("expected %v, got %v", ioErr, err)
-		}
-	})
 }

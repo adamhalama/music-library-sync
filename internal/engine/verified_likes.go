@@ -28,6 +28,7 @@ type likesPublication struct {
 	recoverFile        func(VerifiedMedia) error
 	fatal              error
 	recovered          bool
+	cleaned            bool
 }
 
 type likesRecord struct {
@@ -101,22 +102,6 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 	}
 	if result.SourceID == "" || isLikeInterruptErr(err) {
 		return err
-	}
-	// A complete listing has a row for each individual failure.
-	if request == nil || !request.RetryPlayback {
-		if p.recovered {
-			if err := savePublicationFile(p.path, p.state); err != nil {
-				return err
-			}
-		}
-		if request == nil || p.recovered || hasRecordedLikeOutcome(result) {
-			if next := p.nextOrder(); !slices.Equal(next, p.order) {
-				p.order = next
-				if err := p.saveRecord(); err != nil {
-					return err
-				}
-			}
-		}
 	}
 	return finish(result, p.files)
 }
@@ -200,6 +185,7 @@ func (p *likesPublication) load(recoverFile func(VerifiedMedia) error) error {
 		if err := recoverFile(file); err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrLikeDestinationConflict) {
 				delete(p.files, id)
+				p.cleaned = true
 				continue
 			}
 			return err
@@ -246,18 +232,21 @@ func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners map
 		p.fatal = errors.New("published Like changed")
 		return false, ErrInterrupted
 	}
-	p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)
-	if err := savePublicationFile(p.path, p.state); err != nil {
-		p.fatal = err
-		return false, ErrInterrupted
-	}
 	if next := p.nextOrder(); !slices.Equal(next, p.order) {
+		prevOrder := p.order
 		p.order = next
 		if err := p.saveRecord(); err != nil {
+			p.order = prevOrder
 			p.fatal = err
 			return false, ErrInterrupted
 		}
 	}
+	nextState := fmt.Appendf(p.state, "soundcloud %s %s\n", id, file.Path)
+	if err := savePublicationFile(p.path, nextState); err != nil {
+		p.fatal = err
+		return false, ErrInterrupted
+	}
+	p.state = nextState
 	owners[key] = id
 	row.Relative, row.SHA256 = file.Path, file.SHA256
 	row.Outcome, row.Publication, row.Playback = "present", "published", "pending"
@@ -290,6 +279,12 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 	p.files[id] = file
 	p.order = p.nextOrder()
 	if err := p.saveRecord(); err != nil {
+		if pending {
+			p.files[id] = previous
+		} else {
+			delete(p.files, id)
+		}
+		p.order = prevOrder
 		p.fatal = err
 		return false, ErrInterrupted
 	}
@@ -311,12 +306,12 @@ func (j LikesJob) publishVerifiedLike(ctx context.Context, id, dir, rel, sum str
 		}
 		return false, err
 	}
-	p.state = fmt.Appendf(p.state, "soundcloud %s %s\n", id, rel)
-	if err := savePublicationFile(p.path, p.state); err != nil {
+	nextState := fmt.Appendf(p.state, "soundcloud %s %s\n", id, rel)
+	if err := savePublicationFile(p.path, nextState); err != nil {
 		p.fatal = err
 		return false, ErrInterrupted
 	}
-	p.recovered = false
+	p.state = nextState
 	return added, nil
 }
 
@@ -324,13 +319,24 @@ func validLikeID(id string) bool {
 	return id != "" && strings.Trim(id, "0123456789") == ""
 }
 
-func hasRecordedLikeOutcome(result LikesResult) bool {
-	for _, track := range result.Tracks {
-		if track.Outcome == "new" || track.Outcome == "present" {
-			return true
+func (p *likesPublication) reconcileFull() error {
+	next := p.nextOrder()
+	if p.cleaned || !slices.Equal(next, p.order) {
+		prevOrder := p.order
+		p.order = next
+		if err := p.saveRecord(); err != nil {
+			p.order = prevOrder
+			return err
 		}
+		p.cleaned = false
 	}
-	return false
+	if p.recovered {
+		if err := savePublicationFile(p.path, p.state); err != nil {
+			return err
+		}
+		p.recovered = false
+	}
+	return nil
 }
 
 func (p *likesPublication) setFeedOrder(tracks []SoundCloudRemoteTrack) {

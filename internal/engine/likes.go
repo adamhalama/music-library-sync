@@ -104,13 +104,15 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	} else if j.ExpectedCount == nil || len(tracks) != *j.ExpectedCount {
 		return LikesResult{}, errIncompleteSoundCloudList
 	}
-	var probed map[string]float64
-	if j.request != nil {
+	if j.publication != nil || j.request != nil {
 		for _, t := range tracks {
 			if err := validateStageLikeTrack(t); err != nil && t.URL != "" && t.URL != "NA" {
 				return LikesResult{}, err
 			}
 		}
+	}
+	var probed map[string]float64
+	if j.request != nil {
 		if j.publication != nil {
 			// A pending intent can own a name even before its final link exists.
 			for id, file := range j.publication.files {
@@ -128,6 +130,14 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	}
 	if j.publication != nil && (j.request == nil || !j.request.RetryPlayback) {
 		j.publication.setFeedOrder(OrderSoundCloudTracks(s, tracks, DownloadOrderNewestFirst))
+		if j.request == nil {
+			if err := ctx.Err(); err != nil {
+				return LikesResult{}, err
+			}
+			if err := j.publication.reconcileFull(); err != nil {
+				return LikesResult{}, err
+			}
+		}
 	}
 	result := LikesResult{SourceID: s.ID, Tracks: make([]LikeResult, 0, len(tracks))}
 	positions := make(map[string]int, len(tracks))

@@ -489,6 +489,90 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	run("present")
 	checkOrder(newest)
+	// Invalid full-feed URL leaves pending recovery/cleanup state untouched on disk.
+	fullState := read("state/likes.scdl")
+	withoutNewest := strings.Replace(fullState, "soundcloud "+newest+" "+newest+".mp3\n", "", 1)
+	if withoutNewest == fullState {
+		t.Fatal("missing newest row in state")
+	}
+	var intentRecord struct {
+		Files map[string]json.RawMessage `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(intent), &intentRecord); err != nil {
+		t.Fatal(err)
+	}
+	var legacyFiles map[string]json.RawMessage
+	if err := json.Unmarshal(legacy["files"], &legacyFiles); err != nil {
+		t.Fatal(err)
+	}
+	legacyFiles["2"] = intentRecord.Files["2"]
+	legacyWithMissingBytes, err := json.Marshal(legacyFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyWithMissing := map[string]json.RawMessage{
+		"url":     legacy["url"],
+		"library": legacy["library"],
+		"files":   legacyWithMissingBytes,
+	}
+	legacyWithMissingJSON, err := json.Marshal(legacyWithMissing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("state/likes.scdl", withoutNewest)
+	write("state/likes.scdl.verified.json", string(legacyWithMissingJSON))
+	callsBefore := read("calls")
+	write("listing", strings.Replace(lines[0], "https://soundcloud.com/artist/"+newest, "https://soundcloud.com/artist/sets/mix", 1)+"\n")
+	run()
+	if read("state/likes.scdl") != withoutNewest || read("state/likes.scdl.verified.json") != string(legacyWithMissingJSON) || read("calls") != callsBefore {
+		t.Fatal("invalid full-feed URL modified state or record")
+	}
+	write("listing", lines[0]+"\n")
+	// Legacy no-order pending intent recovery persists durable order on selected and full runs.
+	recoveredState := withoutNewest + "soundcloud " + newest + " " + newest + ".mp3\n"
+	write("state/likes.scdl.verified.json", string(legacyBytes))
+	rev = discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new"})
+	if !strings.Contains(selection(selectionJSON(rev, newest), true), `"outcome":"present"`) {
+		t.Fatal("selected recovery of legacy intent failed")
+	}
+	if read("state/likes.scdl") != recoveredState || read("calls") != callsBefore {
+		t.Fatal("selected recovery of legacy intent did not commit without redownload")
+	}
+	checkOrder(newest)
+	write("state/likes.scdl", withoutNewest)
+	write("state/likes.scdl.verified.json", string(legacyBytes))
+	run("present")
+	if read("state/likes.scdl") != recoveredState || read("calls") != callsBefore {
+		t.Fatal("full recovery of legacy intent did not commit without redownload")
+	}
+	checkOrder(newest)
+	// Full publication flushes pruned missing intents to disk even when nothing publishes,
+	// both when order is unchanged and for legacy no-order records.
+	orderedWithMissing := map[string]json.RawMessage{
+		"url":     legacy["url"],
+		"library": legacy["library"],
+		"order":   json.RawMessage(`["2","` + newest + `"]`),
+		"files":   legacyWithMissingBytes,
+	}
+	orderedWithMissingJSON, err := json.Marshal(orderedWithMissing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("state/likes.scdl.verified.json", string(orderedWithMissingJSON))
+	run("present")
+	if strings.Contains(read("state/likes.scdl.verified.json"), "2.m4a") {
+		t.Fatal("full run did not persist pruned ordered intent")
+	}
+	checkOrder(newest)
+	write("state/likes.scdl.verified.json", string(legacyWithMissingJSON))
+	ids = []string{"3"}
+	write("listing", lines[1]+"\n")
+	run("skipped")
+	if cleanedRecord := read("state/likes.scdl.verified.json"); strings.Contains(cleanedRecord, "2.m4a") || strings.Contains(cleanedRecord, `"order"`) {
+		t.Fatalf("full run did not persist pruned legacy intent cleanly: %s", cleanedRecord)
+	}
+	ids = []string{newest}
+	write("listing", lines[0]+"\n")
 	// Reject malformed order in verified record.
 	legacy["order"] = json.RawMessage(`null`)
 	malformedBytes, err := json.Marshal(legacy)
