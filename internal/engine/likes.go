@@ -45,14 +45,6 @@ type LikesJob struct {
 	PublishTrack  func(ctx context.Context, scratch, library, sourceID, relative, sha256Hex string) (bool, error)
 }
 
-type likedTrackMetadata struct {
-	duration float64
-	title    string
-	probed   bool
-}
-
-var verifyLikesMembershipFn = verifySoundCloudMembership
-
 var likesURL = regexp.MustCompile(`^https://soundcloud\.com/[a-zA-Z0-9_-]+/likes/?$`)
 var likeURL = regexp.MustCompile(`^https://soundcloud\.com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/?$`)
 
@@ -106,17 +98,25 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		return LikesResult{}, err
 	}
 	if j.publication != nil {
-		if err := verifyLikesMembershipFn(ctx, effectiveSoundCloudListURL(s), tracks); err != nil {
+		if err := verifySoundCloudMembership(ctx, effectiveSoundCloudListURL(s), tracks); err != nil {
 			return LikesResult{}, err
 		}
 	} else if j.ExpectedCount == nil || len(tracks) != *j.ExpectedCount {
 		return LikesResult{}, errIncompleteSoundCloudList
 	}
-	var probed map[string]likedTrackMetadata
+	var probed map[string]float64
 	if j.request != nil {
 		for _, t := range tracks {
 			if err := validateStageLikeTrack(t); err != nil {
 				return LikesResult{}, err
+			}
+		}
+		if j.publication != nil {
+			// A pending intent can own a name even before its final link exists.
+			for id, file := range j.publication.files {
+				if !j.request.Selected(id) {
+					owners[likePathKey(file.Path)] = struct{}{}
+				}
 			}
 		}
 		probed, err = j.observeLikes(ctx, tracks, state)
@@ -130,13 +130,9 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 		if !j.request.Selected(t.ID) {
 			continue
 		}
-		title := t.Title
-		if meta, ok := probed[t.ID]; ok && meta.title != "" && meta.title != "NA" {
-			title = meta.title
-		}
 		positions[t.ID] = len(result.Tracks)
 		result.Tracks = append(result.Tracks, LikeResult{
-			SoundCloudID: t.ID, Position: i + 1, Title: title, Artist: t.Artist,
+			SoundCloudID: t.ID, Position: i + 1, Title: t.Title, Artist: t.Artist,
 			Outcome: "failed", Publication: "unpublished", Playback: "unavailable",
 		})
 	}
@@ -161,60 +157,43 @@ func (j LikesJob) Run(ctx context.Context) (LikesResult, error) {
 	return result, errors.Join(append(failures, ctx.Err())...)
 }
 
-func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTrack, state map[string][]string) (map[string]likedTrackMetadata, error) {
-	probed := make(map[string]likedTrackMetadata, len(tracks))
-	for _, t := range tracks {
+func (j LikesJob) observeLikes(ctx context.Context, tracks []SoundCloudRemoteTrack, state map[string][]string) (map[string]float64, error) {
+	durations := make(map[string]float64, len(tracks))
+	for i := range tracks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		title := t.Title
-		if len(state[t.ID]) > 0 {
-			if err := j.request.Observe(t.ID, title, t.Artist, 0, "present"); err != nil {
+		t := &tracks[i]
+		status, ms := "present", 0
+		if len(state[t.ID]) == 0 {
+			seconds, title := lookupSoundCloudTrackDurationFn(ctx, *t)
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			continue
+			if title != "" && title != "NA" {
+				t.Title = title
+			}
+			status = "unknown"
+			if seconds > 0 && seconds <= float64(math.MaxInt32)/1000 {
+				ms = int(math.Ceil(seconds * 1000))
+				status = "new"
+				if seconds > SoundCloudMaxTrackSeconds {
+					status = "long"
+				}
+			}
+			durations[t.ID] = seconds
 		}
-		duration, probedTitle := lookupSoundCloudTrackDurationFn(ctx, t)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if probedTitle != "" && probedTitle != "NA" {
-			title = probedTitle
-		}
-		status, durationMs := classifyLikeDuration(duration)
-		probed[t.ID] = likedTrackMetadata{duration: duration, title: title, probed: true}
-		if err := j.request.Observe(t.ID, title, t.Artist, durationMs, status); err != nil {
+		if err := j.request.Observe(t.ID, t.Title, t.Artist, ms, status); err != nil {
 			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return probed, j.request.Validate()
+	return durations, j.request.Validate()
 }
 
-func classifyLikeDuration(duration float64) (string, int) {
-	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
-		return "unknown", 0
-	}
-	if duration > SoundCloudMaxTrackSeconds {
-		var durationMs int
-		if duration <= float64(math.MaxInt32)/1000 {
-			durationMs = int(math.Round(duration * 1000))
-			if durationMs <= SoundCloudMaxTrackSeconds*1000 {
-				durationMs = SoundCloudMaxTrackSeconds*1000 + 1
-			}
-		}
-		return "long", durationMs
-	}
-	durationMs := int(math.Round(duration * 1000))
-	if durationMs <= 0 {
-		durationMs = 1
-	}
-	return "new", durationMs
-}
-
-func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners idSet, row *LikeResult, meta likedTrackMetadata) error {
+func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []string, owners idSet, row *LikeResult, duration float64) error {
 	if len(paths) > 0 {
 		rel := paths[0]
 		sum, err := presentLike(j.Source.TargetDir, rel)
@@ -231,12 +210,7 @@ func (j LikesJob) process(ctx context.Context, t SoundCloudRemoteTrack, paths []
 	if err := validateStageLikeTrack(t); err != nil {
 		return err
 	}
-	duration := meta.duration
-	if meta.probed {
-		if meta.title != "" && meta.title != "NA" {
-			row.Title = meta.title
-		}
-	} else {
+	if j.request == nil {
 		var title string
 		duration, title = lookupSoundCloudTrackDurationFn(ctx, t)
 		if title != "" && title != "NA" {

@@ -274,7 +274,18 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	write("config.yaml", cfg)
 	// Simulate exit after the final link and before its sync row was committed.
-	write("state/likes.scdl", "soundcloud 1 1.flac\n")
+	partial := "soundcloud 1 1.flac\n"
+	write("state/likes.scdl", partial)
+	interrupted := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "present"})
+	selection(selectionJSON(interrupted, "2"), true)
+	if read("state/likes.scdl") != partial || read("state/likes.scdl.verified.json") != record {
+		t.Fatal("unselected intent changed")
+	}
+	recovered := selection(selectionJSON(interrupted, newest), true)
+	if !strings.Contains(recovered, `"outcome":"present"`) || read("state/likes.scdl") != snapshot || read("calls") != "1\n2\n"+newest+"\n2\n" {
+		t.Fatal("selected recovery did not reuse linked audio", recovered)
+	}
+	write("state/likes.scdl", partial)
 	write("retry", "")
 	original := read("2.m4a")
 	for _, bad := range []string{read(newest + ".mp3"), original[:len(original)-50]} {
@@ -309,7 +320,7 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	}
 	selection(selectionJSON(rev, "2"), false)
 	run("present", "skipped", "present", "present")
-	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n" {
+	if read("calls") != "1\n2\n"+newest+"\n2\n2\n2\n2\n2\n" {
 		t.Fatal("repeated download", read("calls"))
 	}
 	if read(folder+"2.m4a") != original {

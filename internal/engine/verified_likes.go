@@ -21,7 +21,7 @@ type likesPublication struct {
 	library, path, url string
 	files              map[string]VerifiedMedia
 	state              []byte
-	recoverFile        func(context.Context, VerifiedMedia) error
+	recoverFile        func(VerifiedMedia) error
 	fatal              error
 	recovered          bool
 }
@@ -63,11 +63,10 @@ func (s *Syncer) WithVerifiedLikes(ctx context.Context, cfg config.Config, sourc
 	p := &likesPublication{library: library, path: path, url: effectiveSoundCloudListURL(source), files: map[string]VerifiedMedia{}}
 	job := LikesJob{Source: source, Scratch: source.TargetDir, PublishTrack: publish, publication: p, request: request}
 	job.Source.TargetDir = filepath.Join(library, source.ID)
-	var loadRecover func(VerifiedMedia) error
-	if request == nil {
-		loadRecover = func(file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }
-	} else {
-		p.recoverFile = func(ctx context.Context, file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }
+	loadRecover := func(file VerifiedMedia) error { return recoverFile(ctx, library, file.Path, file.SHA256) }
+	// Discovery and stale submissions must leave outstanding intents untouched.
+	if request != nil {
+		p.recoverFile, loadRecover = loadRecover, nil
 	}
 	if err := p.load(loadRecover); err != nil {
 		return err
@@ -181,20 +180,12 @@ func (j LikesJob) recoverVerifiedLike(ctx context.Context, id string, owners idS
 	}
 	key := likePathKey(file.Path)
 	if _, owned := owners[key]; owned {
-		delete(p.files, id)
-		if saveErr := p.saveRecord(); saveErr != nil {
-			p.fatal = saveErr
-			return false, ErrInterrupted
-		}
-		return false, nil
+		return false, ErrLikeDestinationConflict
 	}
-	if err := p.recoverFile(ctx, file); err != nil {
+	if err := p.recoverFile(file); err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrLikeDestinationConflict) {
-			delete(p.files, id)
-			if saveErr := p.saveRecord(); saveErr != nil {
-				p.fatal = saveErr
-				return false, ErrInterrupted
-			}
+			// Keep the intent until a replacement is verified. A failed transfer
+			// must not change the durable state.
 			return false, nil
 		}
 		if isLikeInterruptErr(err) {
