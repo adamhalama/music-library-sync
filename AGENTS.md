@@ -78,4 +78,7 @@ We are building this together. When you learn something non-obvious, add it here
 - pyrekordbox returns stored timestamps as naive local time, so an instant in the repeated hour of a clock change reads back one hour early. Do not reserve or verify exact Date Added values that fall in that hour.
 - `udl rekordbox import-likes` is the only path that may add a row before an existing one. Keep it separate from `source_import_apply`, whose append-only guard has no exception, and keep ordinary Likes imports after the newest reserved date under the same ledger lock.
 - A path and Date Added cannot prove who added a Rekordbox row. A reserved import saves the file and a random `djmdContent.UUID` in its ledger before the first insert, and recovers only a row with that UUID. Keep both fixed on retries.
+- Reservation ledgers are named by a hash of the folder that holds `master.db`. Always derive it with `reservationPath`: `EvalSymlinks` alone keeps relative paths and the caller's letter case, and a second spelling hides pending dates.
+- macOS `F_GETPATH` returns a path's stored spelling, but can report another name for a hard-linked file. Use it on directories only.
+- A Rekordbox helper outlives a killed `udl`. Pass the context from `engine.LockSourceState` to the bridge call that writes, so the helper inherits the lock.
 - SQLite keeps the WAL beside the resolved `master.db`, so a snapshot of a symlinked library must copy the WAL from the target's folder.

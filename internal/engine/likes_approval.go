@@ -18,6 +18,8 @@ import (
 
 const likesApprovalVersion = 1
 
+var syncExistingFn = fileops.SyncExisting
+
 // LikesApproval freezes one validated worker selection before its first
 // transfer. It keeps the complete feed, so a selected Like that fails to
 // download still has a known position. Digest identifies the batch and detects
@@ -132,11 +134,40 @@ func (p *likesPublication) saveApproval(ctx context.Context, r *PublicationReque
 		if saved, err := ReadLikesApproval(path); err != nil || saved.Digest != a.Digest {
 			return errors.New("Likes approval path is occupied")
 		}
+		if err := syncExistingFn(path); err != nil {
+			return err
+		}
 	} else if err != nil {
+		return err
+	}
+	if err := p.initializeRecord(); err != nil {
 		return err
 	}
 	// The file is authoritative. As with progress, a closed stream is harmless.
 	_ = r.events.Encode(map[string]string{"type": "approval", "sourceId": LikesSourceID, "digest": a.Digest})
+	return nil
+}
+
+// initializeRecord gives a first approval the two files its import needs, even
+// when every transfer then fails. It never changes an existing file.
+func (p *likesPublication) initializeRecord() error {
+	record, err := json.Marshal(likesRecord{URL: p.url, Library: p.library, Files: map[string]VerifiedMedia{}})
+	if err != nil {
+		return err
+	}
+	for _, file := range []struct {
+		path string
+		data []byte
+	}{{p.path + ".verified.json", record}, {p.path, nil}} {
+		err := fileops.CreateDurable(file.path, file.data)
+		if errors.Is(err, os.ErrExist) {
+			// load already checked the contents. A dangling link fails here.
+			err = syncExistingFn(file.path)
+		}
+		if err != nil {
+			return fmt.Errorf("prepare the Likes publication record: %w", err)
+		}
+	}
 	return nil
 }
 

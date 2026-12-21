@@ -83,8 +83,9 @@ type RekordboxLikesImportResult struct {
 }
 
 type likesImportPaths struct {
-	source                                          config.Source
-	url, target, state, ledger, dbDir, backupFolder string
+	source                              config.Source
+	url, target, state, ledger, library string
+	dbDir, backupFolder                 string
 }
 
 func resolveLikesImport(cfg config.Config) (likesImportPaths, error) {
@@ -100,29 +101,35 @@ func resolveLikesImport(cfg config.Config) (likesImportPaths, error) {
 	if source.Sync.AppendOnly {
 		return p, fmt.Errorf("source %q is append-only and cannot use reserved dates", source.ID)
 	}
-	if p.target, err = config.ResolveTargetDir(source.TargetDir); err != nil {
+	if p.target, err = absoluteTarget(source); err != nil {
 		return p, err
+	}
+	if p.state, err = config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile); err != nil {
+		return p, err
+	}
+	if !filepath.IsAbs(p.state) {
+		return p, errors.New("reserved dates need an absolute state_file or state_dir")
+	}
+	if p.state, err = canonicalFile(p.state); err != nil {
+		return p, err
+	}
+	if within(p.target, p.state) {
+		return p, errors.New("reserved dates need a state_file outside the music folder")
 	}
 	for _, other := range cfg.Sources {
 		if !other.Sync.AppendOnly {
 			continue
 		}
-		dir, err := config.ResolveTargetDir(other.TargetDir)
+		dir, err := absoluteTarget(other)
 		if err != nil {
 			return p, err
 		}
 		if within(p.target, dir) || within(dir, p.target) {
 			return p, fmt.Errorf("source %q shares a folder with append-only source %q", source.ID, other.ID)
 		}
-	}
-	if p.state, err = config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile); err != nil {
-		return p, err
-	}
-	if p.state, err = fileops.ResolveSymlinks(p.state); err != nil {
-		return p, err
-	}
-	if within(p.target, p.state) {
-		return p, errors.New("reserved dates need a state_file outside the music folder")
+		if within(dir, p.state) {
+			return p, fmt.Errorf("state_file of source %q is inside append-only source %q", source.ID, other.ID)
+		}
 	}
 	resolved, err := playlistsync.ResolveOptions(cfg, playlistsync.Options{})
 	if err != nil {
@@ -131,14 +138,38 @@ func resolveLikesImport(cfg config.Config) (likesImportPaths, error) {
 	if p.dbDir, err = config.ExpandPath(resolved.RekordboxDBDir); err != nil {
 		return p, err
 	}
-	if p.dbDir, err = fileops.ResolveSymlinks(p.dbDir); err != nil {
+	if p.dbDir, err = fileops.CanonicalDir(p.dbDir); err != nil {
 		return p, err
 	}
 	if p.backupFolder, err = config.ExpandPath(resolved.BackupDir); err != nil {
 		return p, err
 	}
-	p.ledger = sourceimport.SlotLedgerPath(p.state, p.dbDir)
-	return p, nil
+	p.ledger, p.library, err = reservationPath(p.state, p.dbDir)
+	return p, err
+}
+
+// absoluteTarget refuses a relative folder. Its meaning depends on where udl
+// runs, so an overlap check could miss it.
+func absoluteTarget(source config.Source) (string, error) {
+	dir, err := config.ExpandPath(source.TargetDir)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("reserved dates need an absolute target_dir for source %q", source.ID)
+	}
+	return fileops.CanonicalDir(dir)
+}
+
+// canonicalFile resolves links but keeps the final name, because the volume can
+// report another name for a file that was hard-linked into place.
+func canonicalFile(path string) (string, error) {
+	path, err := fileops.ResolveRecordPath(path)
+	if err != nil {
+		return "", err
+	}
+	dir, err := fileops.CanonicalDir(filepath.Dir(path))
+	return filepath.Join(dir, filepath.Base(path)), err
 }
 
 func within(root, path string) bool {
@@ -160,7 +191,7 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 		return RekordboxLikesImportPlan{}, err
 	}
 	plan := RekordboxLikesImportPlan{SourceID: paths.source.ID, TargetDir: paths.target, DBDir: paths.dbDir, BackupDir: paths.backupFolder, now: now}
-	ledger, err := sourceimport.ReadSlotLedger(paths.ledger, paths.dbDir)
+	ledger, err := sourceimport.ReadSlotLedger(paths.ledger, paths.library)
 	if err != nil {
 		return plan, err
 	}
@@ -189,7 +220,7 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 		collection.Rows = append(collection.Rows, sourceimport.CollectionRow{ContentID: row.ID, UUID: row.UUID, Path: row.FolderPath, CreatedAt: row.CreatedAt, StockDate: row.StockDate})
 	}
 	if ledger == nil {
-		ledger = &sourceimport.SlotLedger{Version: 1, SourceID: paths.source.ID, URL: approval.URL, Library: approval.Library, TargetDir: paths.target, DBDir: paths.dbDir, LibraryID: collection.LibraryID}
+		ledger = &sourceimport.SlotLedger{Version: 1, SourceID: paths.source.ID, URL: approval.URL, Library: approval.Library, TargetDir: paths.target, DBDir: paths.library, LibraryID: collection.LibraryID}
 	}
 	if ledger.URL != paths.url || ledger.TargetDir != paths.target || ledger.LibraryID != collection.LibraryID {
 		return plan, errors.New("reserved dates belong to another source, music folder or Rekordbox library")
@@ -247,7 +278,7 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	if err != nil {
 		return result, err
 	}
-	release, err := lockLedger(paths.ledger)
+	locked, release, err := lockLedger(ctx, paths.ledger)
 	if err != nil {
 		return result, err
 	}
@@ -291,6 +322,9 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 			apply.Rows = append(apply.Rows, bridge.ReservedImportRow{Key: row.SoundCloudID, UUID: slot.RowUUID, Path: row.Path, SHA256: row.File.SHA256, Size: row.File.Size, CreatedAt: row.CreatedAt, StockDate: row.StockDate, Tags: bridgeTags(row.Tags)})
 		}
 	}
+	if err := checkLibraryLinks(paths.dbDir); err != nil {
+		return result, err
+	}
 	if err := ledger.Save(paths.ledger); err != nil {
 		return result, fmt.Errorf("save reserved dates: %w", err)
 	}
@@ -307,7 +341,10 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	if err := u.checkImportClosed(ctx, paths.dbDir, false); err != nil {
 		return result, err
 	}
-	resp, err := client.ReservedImportApply(ctx, apply)
+	if err := checkLibraryLinks(paths.dbDir); err != nil {
+		return result, err
+	}
+	resp, err := client.ReservedImportApply(locked, apply)
 	if err != nil {
 		return result, fmt.Errorf("apply reserved import: %w", err)
 	}
@@ -344,13 +381,13 @@ func (u RekordboxLikesImportUseCase) SetSkipped(cfg config.Config, id string, sk
 		return err
 	}
 	if !dryRun {
-		release, err := lockLedger(paths.ledger)
+		_, release, err := lockLedger(context.Background(), paths.ledger)
 		if err != nil {
 			return err
 		}
 		defer release()
 	}
-	ledger, err := sourceimport.ReadSlotLedger(paths.ledger, paths.dbDir)
+	ledger, err := sourceimport.ReadSlotLedger(paths.ledger, paths.library)
 	if err != nil {
 		return err
 	}
@@ -393,12 +430,14 @@ func (u RekordboxLikesImportUseCase) likesBridge(ctx context.Context, cfg config
 	return likes, nil
 }
 
-func lockLedger(path string) (func(), error) {
-	release, busy, err := engine.TryLockSourceState(path)
+// lockLedger returns a context that hands the lock to the Rekordbox writer. If
+// udl is killed, the lock lasts until that writer exits.
+func lockLedger(ctx context.Context, path string) (context.Context, func(), error) {
+	locked, release, busy, err := engine.LockSourceState(ctx, path)
 	if busy {
-		return nil, errors.New("another import is using this source's reserved dates")
+		return ctx, nil, errors.New("another import is using this source's reserved dates")
 	}
-	return release, err
+	return locked, release, err
 }
 
 // sourceReservations returns nil for every source except the Likes source.
@@ -413,36 +452,39 @@ func sourceReservations(source config.Source, statePath, dbDir string) (*sourcei
 	return sourceimport.ReadSlotLedger(path, dir)
 }
 
+// reservationPath names the ledger by the folder that really holds master.db, so
+// no alias of the state or library can hide a pending reservation.
 func reservationPath(statePath, dbDir string) (string, string, error) {
-	state, err := fileops.ResolveSymlinks(statePath)
+	state, err := canonicalFile(statePath)
 	if err != nil {
 		return "", "", err
 	}
-	dir, err := fileops.ResolveSymlinks(dbDir)
-	return sourceimport.SlotLedgerPath(state, dir), dir, err
+	master, err := canonicalFile(filepath.Join(dbDir, "master.db"))
+	library := filepath.Dir(master)
+	return sourceimport.SlotLedgerPath(state, library), library, err
 }
 
 // lockReservations keeps an ordinary Likes import and a reserved one apart, and
 // checks that no slot was reserved after the ordinary plan was made.
-func lockReservations(cfg config.Config, plan sourceimport.Plan) (func(), error) {
+func lockReservations(ctx context.Context, cfg config.Config, plan sourceimport.Plan) (context.Context, func(), error) {
 	if plan.SourceID != engine.LikesSourceID || plan.SourceType != string(config.SourceTypeSoundCloud) {
-		return func() {}, nil
+		return ctx, func() {}, nil
 	}
 	source, err := findImportSource(cfg, plan.SourceID)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	statePath, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	path, _, err := reservationPath(statePath, plan.DBDir)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
-	release, err := lockLedger(path)
+	locked, release, err := lockLedger(ctx, path)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	err = func() error {
 		ledger, err := sourceReservations(source, statePath, plan.DBDir)
@@ -469,7 +511,7 @@ func lockReservations(cfg config.Config, plan sourceimport.Plan) (func(), error)
 	}()
 	if err != nil {
 		release()
-		return nil, err
+		return ctx, nil, err
 	}
-	return release, nil
+	return locked, release, nil
 }

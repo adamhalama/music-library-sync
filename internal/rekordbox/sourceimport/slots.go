@@ -99,7 +99,7 @@ type SlotLedger struct {
 }
 
 // SlotLedgerPath names the ledger beside the source state. dbDir must be
-// resolved, so a copy of a library never shares reservations with the original.
+// canonical, so a copy of a library never shares reservations with the original.
 func SlotLedgerPath(statePath, dbDir string) string {
 	return fmt.Sprintf("%s.slots-%x.json", statePath, sha256.Sum256([]byte(dbDir)))
 }
@@ -384,7 +384,7 @@ type SlotResult struct {
 }
 
 // SlotWindow is the Date Added range one batch owns. After is exclusive and
-// empty when the source folder had no rows; Through is inclusive.
+// empty when nothing precedes the batch; Through is inclusive.
 type SlotWindow struct{ After, Through string }
 
 // SlotPlan is the outcome of checking every slot against the collection.
@@ -434,10 +434,13 @@ func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.Ve
 	for id := range ours {
 		plan.Expected = append(plan.Expected, byID[id])
 	}
+	reservedEnd := ""
 	for _, batch := range l.Batches {
-		window, stale := SlotWindow{}, ""
+		// The anchor can precede slots an earlier batch still holds. Those dates
+		// belong to that batch alone.
+		window, stale := SlotWindow{After: reservedEnd}, ""
 		if batch.Anchor != nil {
-			window.After = batch.Anchor.CreatedAt
+			window.After = max(window.After, batch.Anchor.CreatedAt)
 			if byID[batch.Anchor.ContentID] != *batch.Anchor || ids[batch.Anchor.ContentID] != 1 {
 				stale = "the track before this batch changed or left the collection"
 			}
@@ -447,6 +450,7 @@ func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.Ve
 				continue
 			}
 			window.Through = slot.CreatedAt
+			reservedEnd = slot.CreatedAt
 			if owned[slot.SoundCloudID] == "" && (slot.State == SlotImported || slot.File != nil && uuids[slot.RowUUID] > 0) {
 				stale = "an imported track of this batch changed or left the collection"
 			}

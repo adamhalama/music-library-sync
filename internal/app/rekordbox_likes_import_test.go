@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -40,13 +41,29 @@ type likesLab struct {
 
 func newLikesLab(t *testing.T) *likesLab {
 	t.Helper()
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3")
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
+	}
+	lab := openLikesLab(t, root)
+	for _, dir := range []string{lab.music, filepath.Dir(lab.state), filepath.Dir(lab.db), filepath.Join(root, "home")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab.saveDB("library-1", nil)
+	lab.addRow("1", filepath.Join(lab.music, "Old.mp3"), "2026-01-02T10:00:00.900Z")
+	lab.addRow("2", "/elsewhere/Other.mp3", "2026-02-02T10:00:00.900Z")
+	lab.saveRecord()
+	return lab
+}
+
+// openLikesLab uses a lab's files without creating or changing any.
+func openLikesLab(t *testing.T, root string) *likesLab {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3")
 	}
 	stub, err := filepath.Abs("testdata/fakerekordbox")
 	if err != nil {
@@ -56,14 +73,6 @@ func newLikesLab(t *testing.T) *likesLab {
 	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")
 	lab := &likesLab{T: t, root: root, music: filepath.Join(root, "music"), state: filepath.Join(root, "state", "likes.scdl"),
 		db: filepath.Join(root, "rb", "master.db"), clock: time.Date(2026, 11, 21, 0, 30, 0, 0, time.UTC), files: map[string]engine.VerifiedMedia{}}
-	for _, dir := range []string{lab.music, filepath.Dir(lab.state), filepath.Dir(lab.db), filepath.Join(root, "home")} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lab.saveDB("library-1", nil)
-	lab.addRow("1", filepath.Join(lab.music, "Old.mp3"), "2026-01-02T10:00:00.900Z")
-	lab.addRow("2", "/elsewhere/Other.mp3", "2026-02-02T10:00:00.900Z")
 	client := bridge.Client{PythonBin: python, PythonPath: stub}
 	lab.use = RekordboxLikesImportUseCase{LikesBridge: client, RekordboxSourceImportUseCase: RekordboxSourceImportUseCase{
 		Bridge: client, TagReader: stubTags{}, Location: time.UTC,
@@ -87,7 +96,6 @@ func newLikesLab(t *testing.T) *likesLab {
 		Sources: []config.Source{{ID: engine.LikesSourceID, Type: config.SourceTypeSoundCloud, Enabled: true, URL: likesTestURL, TargetDir: lab.music,
 			StateFile: "likes.scdl", Adapter: config.AdapterSpec{Kind: "scdl"}}},
 	}
-	lab.saveRecord()
 	return lab
 }
 
@@ -756,6 +764,28 @@ func TestLikesImportRejectsForeignInputs(t *testing.T) {
 		"append-only folder alias": func(l *likesLab, _ *string) {
 			l.cfg.Sources = append(l.cfg.Sources, config.Source{ID: "protected", TargetDir: filepath.Join(l.root, "MUSIC", "protected"), Sync: config.SyncPolicy{AppendOnly: true}})
 		},
+		"append-only folder, relative": func(l *likesLab, _ *string) {
+			l.chdir(l.root)
+			l.cfg.Sources = append(l.cfg.Sources, config.Source{ID: "protected", TargetDir: "music/protected", Sync: config.SyncPolicy{AppendOnly: true}})
+		},
+		"append-only folder behind a dangling link": func(l *likesLab, _ *string) {
+			link := filepath.Join(l.root, "protected")
+			if err := os.Symlink(filepath.Join(l.music, "later"), link); err != nil {
+				l.Fatal(err)
+			}
+			l.cfg.Sources = append(l.cfg.Sources, config.Source{ID: "protected", TargetDir: link, Sync: config.SyncPolicy{AppendOnly: true}})
+		},
+		"state in an append-only folder": func(l *likesLab, _ *string) {
+			l.cfg.Sources = append(l.cfg.Sources, config.Source{ID: "protected", TargetDir: filepath.Dir(l.state), Sync: config.SyncPolicy{AppendOnly: true}})
+		},
+		"relative music folder": func(l *likesLab, _ *string) {
+			l.chdir(l.root)
+			l.cfg.Sources[0].TargetDir = "music"
+		},
+		"relative state": func(l *likesLab, _ *string) {
+			l.chdir(l.root)
+			l.cfg.Defaults.StateDir = "state"
+		},
 		"missing record": func(l *likesLab, _ *string) {
 			if err := os.Remove(l.state + ".verified.json"); err != nil {
 				l.Fatal(err)
@@ -843,5 +873,249 @@ func TestLikesImportPlansAndConcurrentWriters(t *testing.T) {
 	}
 	if _, err := l.ordinary(false); !errors.Is(err, errReservedReorder) {
 		t.Fatalf("reordered around a pending slot: %v", err)
+	}
+}
+
+func (l *likesLab) chdir(dir string) {
+	l.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		l.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		l.Fatal(err)
+	}
+	l.Cleanup(func() { _ = os.Chdir(cwd) })
+}
+
+func TestLikesReservationsFollowEveryNameOfTheLibrary(t *testing.T) {
+	link := func(l *likesLab, target, name string) string {
+		path := filepath.Join(l.root, name)
+		if err := os.Symlink(target, path); err != nil {
+			l.Fatal(err)
+		}
+		return path
+	}
+	for name, alias := range map[string]func(*likesLab) (db, state string){
+		"working folder": func(l *likesLab) (string, string) { l.chdir(filepath.Dir(l.db)); return ".", "" },
+		"relative":       func(l *likesLab) (string, string) { l.chdir(l.root); return "rb", "" },
+		"symlink":        func(l *likesLab) (string, string) { return link(l, filepath.Dir(l.db), "rb-link"), "" },
+		"letter case":    func(l *likesLab) (string, string) { return filepath.Join(l.root, "RB"), "" },
+		"state symlink":  func(l *likesLab) (string, string) { return "", link(l, filepath.Dir(l.state), "state-link") },
+		"state case":     func(l *likesLab) (string, string) { return "", filepath.Join(l.root, "STATE") },
+	} {
+		for _, reserveByAlias := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reserved by alias %t", name, reserveByAlias), func(t *testing.T) {
+				l := newLikesLab(t)
+				l.feed = []string{"12", "11"}
+				l.arrive("11")
+				db, state := alias(l)
+				rb := *l.cfg.Rekordbox
+				real, other := l.cfg, l.cfg
+				if db != "" {
+					rb.DBDir = db
+				}
+				if state != "" {
+					other.Defaults.StateDir = state
+				}
+				other.Rekordbox = &rb
+				for _, dir := range []string{rb.DBDir, other.Defaults.StateDir} {
+					if _, err := os.Stat(dir); err != nil {
+						t.Skip("case-sensitive volume")
+					}
+				}
+				first, second := real, other
+				if reserveByAlias {
+					first, second = other, real
+				}
+				l.cfg = first
+				l.run(l.approve(l.feed...), "11=import", "12=waiting")
+				l.cfg = second
+				if _, err := l.ordinary(false); !errors.Is(err, errReservedReorder) {
+					t.Fatalf("another name bypassed the pending date: %v", err)
+				}
+				l.arrive("12")
+				if plan, err := l.ordinary(true); err != nil || plan.HasChanges() {
+					t.Fatalf("another name released the pending Like: %+v %v", plan, err)
+				}
+				l.run("", "11=imported", "12=import")
+				if ledgers, err := filepath.Glob(l.state + ".slots-*.json"); err != nil || len(ledgers) != 1 {
+					t.Fatalf("one library has several ledgers: %v %v", ledgers, err)
+				}
+			})
+		}
+	}
+	t.Run("linked master.db", func(t *testing.T) {
+		l := newLikesLab(t)
+		l.feed = []string{"12", "11"}
+		l.arrive("11")
+		l.run(l.approve(l.feed...), "11=import", "12=waiting")
+		dir := filepath.Join(l.root, "other-rb")
+		if err := errors.Join(os.Mkdir(dir, 0o700), os.Symlink(l.db, filepath.Join(dir, "master.db"))); err != nil {
+			t.Fatal(err)
+		}
+		l.cfg.Rekordbox.DBDir = dir
+		if _, err := l.ordinary(false); !errors.Is(err, errReservedReorder) {
+			t.Fatalf("a linked database bypassed the pending date: %v", err)
+		}
+	})
+}
+
+func TestLikesImportRefusesLinkedLibraryFilesBeforeSaving(t *testing.T) {
+	for _, name := range []string{"master.db", "share"} {
+		t.Run(name, func(t *testing.T) {
+			l := newLikesLab(t)
+			l.feed = []string{"12", "11"}
+			l.arrive("11")
+			path := filepath.Join(filepath.Dir(l.db), name)
+			target := filepath.Join(l.root, "elsewhere-"+name)
+			if name == "share" {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := errors.Join(os.Rename(path, target), os.Symlink(target, path)); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(l.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.try(l.approve(l.feed...)); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+				t.Fatalf("accepted a linked %s: %v", name, err)
+			}
+			after, err := os.ReadFile(l.db)
+			ledgers, _ := filepath.Glob(l.state + ".slots-*.json")
+			if err != nil || string(after) != string(before) || len(ledgers) != 0 || l.backups != 0 {
+				t.Fatalf("refused run wrote something: %v %d %v", ledgers, l.backups, err)
+			}
+		})
+	}
+}
+
+func TestLaterBatchIgnoresRowsInAnEarlierPendingRange(t *testing.T) {
+	for _, anchorChanged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("anchor changed %t", anchorChanged), func(t *testing.T) {
+			l := newLikesLab(t)
+			l.feed = []string{"13", "12", "11"}
+			l.arrive("11")
+			l.run(l.approve(l.feed...), "11=import", "12=waiting", "13=waiting")
+			// 11 is the newest row, so it anchors the later batch too.
+			l.feed = append([]string{"14"}, l.feed...)
+			l.run(l.approve("14"), "11=imported", "12=waiting", "13=waiting", "14=waiting")
+			l.addRow("50", filepath.Join(l.music, "Foreign.mp3"), strings.Replace(l.slot("12").CreatedAt, ".900Z", ".950Z", 1))
+			l.arrive("12", "13", "14")
+			if anchorChanged {
+				l.editRow("11", func(row map[string]any) { row["StockDate"] = "2026-11-20" })
+				l.run("", "11=refused", "12=refused", "13=refused", "14=refused")
+				return
+			}
+			l.run("", "11=imported", "12=refused", "13=refused", "14=import")
+			l.order("14", "Foreign", "11", "Old")
+		})
+	}
+}
+
+// The worker's first approval can precede every successful transfer.
+func TestLikesImportReservesFromAnEmptyWorkerRecord(t *testing.T) {
+	l := newLikesLab(t)
+	l.feed = []string{"12", "11"}
+	l.write(l.state, "")
+	l.write(l.state+".verified.json", `{"url":"`+likesTestURL+`","library":"`+likesTestLibrary+`","files":{}}`)
+	slot := l.run(l.approve(l.feed...), "11=waiting", "12=waiting")["11"].CreatedAt
+	l.clock = l.clock.Add(time.Hour)
+	l.arrive("11", "12")
+	if row := l.run("", "11=import", "12=import")["11"]; row.CreatedAt != slot {
+		t.Fatal("slot moved")
+	}
+	l.order("12", "11", "Old")
+}
+
+// TestLikesImportCrashHelper is the udl process killed by the test below.
+func TestLikesImportCrashHelper(t *testing.T) {
+	root := os.Getenv("LIKES_CRASH_ROOT")
+	if root == "" {
+		t.Skip("helper process")
+	}
+	l := openLikesLab(t, root)
+	l.feed = []string{"11"}
+	var err error
+	if approval := os.Getenv("LIKES_CRASH_APPROVAL"); approval != "" {
+		_, err = l.try(approval)
+	} else {
+		_, err = l.ordinary(true)
+	}
+	t.Fatal("the import returned before it was killed:", err)
+}
+
+func TestLikesImportLockOutlivesAKilledParent(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("platform has no inheritable lock")
+	}
+	for _, mode := range []string{"reserved", "ordinary"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newLikesLab(t)
+			l.feed = []string{"11"}
+			l.arrive("11")
+			approval := l.approve("11")
+			hold := filepath.Join(l.root, "finish")
+			t.Cleanup(func() { _ = os.WriteFile(hold, nil, 0o600) }) // Never leave the writer waiting.
+			wait := func(what string, done func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("timed out waiting for", what)
+					}
+				}
+			}
+			parent := exec.Command(os.Args[0], "-test.run=^TestLikesImportCrashHelper$")
+			parent.Env = append(os.Environ(), "LIKES_CRASH_ROOT="+l.root, "FAKE_REKORDBOX_HOLD="+hold)
+			if mode == "reserved" {
+				parent.Env = append(parent.Env, "LIKES_CRASH_APPROVAL="+approval)
+			}
+			if err := parent.Start(); err != nil {
+				t.Fatal(err)
+			}
+			exited := make(chan struct{})
+			go func() { _ = parent.Wait(); close(exited) }()
+			t.Cleanup(func() { _ = parent.Process.Kill(); <-exited })
+			wait("the write", func() bool {
+				select {
+				case <-exited:
+					t.Fatal("the import ended before its write")
+				default:
+				}
+				_, err := os.Stat(hold + ".writing")
+				return err == nil
+			})
+			if err := parent.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-exited
+
+			if release, busy, err := engine.TryLockSourceState(l.ledger()); !busy {
+				if err == nil {
+					release()
+				}
+				t.Fatalf("lock ended with the parent while its writer was running: %v", err)
+			}
+			if _, err := l.try(approval); err == nil || !strings.Contains(err.Error(), "another import") {
+				t.Fatalf("a second import started: %v", err)
+			}
+			if err := os.WriteFile(hold, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			wait("the writer to release the lock", func() bool {
+				release, _, err := engine.TryLockSourceState(l.ledger())
+				if err == nil {
+					release()
+				}
+				return err == nil
+			})
+			l.order("11", "Old")
+			if mode == "reserved" {
+				l.run("", "11=recover")
+			}
+		})
 	}
 }

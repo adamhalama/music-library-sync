@@ -288,6 +288,34 @@ printf '"%s"\t"%s"\n' "$id" "$PWD/$id.$ext" > .udl-scdl-completed
 	if _, err := os.Stat(filepath.Join(root, "calls")); !os.IsNotExist(err) {
 		t.Fatal("downloaded before verification")
 	}
+	{
+		// Nothing above may prepare a record: discovery, full and refused runs,
+		// and now a selection without the flag whose only transfer fails.
+		first := discoveryRevision(t, selection("discover", true), engine.LikesSourceID, ids, []string{"new", "long", "new", "new"})
+		selection("approve:"+selectionJSON(strings.Repeat("a", 64), "2"), false)
+		selection("approve:"+selectionJSON(first, "2", "3"), false)
+		selection(selectionJSON(first, "2"), true)
+		owned, err := filepath.Glob(state + "*")
+		if err != nil || !slices.Equal(owned, []string{state + ".lock"}) {
+			t.Fatal("prepared a record without an approval", owned, err)
+		}
+		// The first approval stays usable when every transfer fails.
+		selection("approve:"+selectionJSON(first, "2"), true)
+		likes, err := engine.LoadVerifiedLikes(state, "https://soundcloud.com/listener/likes", filepath.Join(root, "music"))
+		if err != nil || len(likes.Files) != 0 || read("state/likes.scdl") != "" {
+			t.Fatal("no empty record for the first approval", likes, err)
+		}
+		saved, err := filepath.Glob(state + ".*.approval.json")
+		if err != nil || len(saved) != 1 {
+			t.Fatal(saved, err)
+		}
+		// The remaining checks start without a record.
+		for _, path := range []string{saved[0], state, state + ".verified.json", filepath.Join(root, "calls"), filepath.Join(root, "approval-before-transfer")} {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	run("new", "skipped", "failed", "new")
 	if read("calls") != "1\n2\n"+newest+"\n" {
 		t.Fatal("wrong download order")

@@ -37,3 +37,18 @@ func writeDurable(path string, data []byte, install func(string, string) error) 
 	}
 	return dir.Sync()
 }
+
+// SyncExisting makes an entry left by an interrupted durable write survive a
+// power loss. That write may have stopped before syncing the directory.
+func SyncExisting(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		f, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}

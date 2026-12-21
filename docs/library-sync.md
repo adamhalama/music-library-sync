@@ -387,9 +387,15 @@ included. The worker emits
 before the progress events. The stdout result does not change.
 
 The file has mode `0600` and its name contains its digest. The worker reuses an
-identical file and refuses any other entry at that path, including a symlink.
-If it cannot save the approval, it transfers nothing. Without the flag no
-approval is written, and a later selection cannot recreate an earlier one.
+identical file, syncing it to disk again, and refuses any other entry at that
+path, including a symlink. If it cannot save the approval, it transfers nothing.
+Without the flag no approval is written, and a later selection cannot recreate
+an earlier one.
+
+If the source has no `.scdl` state or `.verified.json` record yet, the worker
+also creates empty ones with the approval, tied to the same URL and library.
+Dates can then be reserved even if every transfer fails. Existing files are not
+changed.
 
 Copy three files to the machine that runs Rekordbox, over a connection you
 trust such as SSH:

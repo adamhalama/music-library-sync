@@ -6,6 +6,7 @@ of stored UTC times to naive local ones.
 import datetime
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -93,6 +94,15 @@ class Rekordbox6Database:
         crash = os.environ.get("FAKE_REKORDBOX_CRASH")
         if crash == "before_commit":
             os._exit(9)
+        hold = os.environ.get("FAKE_REKORDBOX_HOLD")
+        if hold:
+            # Stay in the middle of a write until the test lets it finish.
+            Path(hold + ".writing").touch()
+            deadline = time.monotonic() + 60
+            while not os.path.exists(hold):
+                if time.monotonic() > deadline:
+                    os._exit(9)
+                time.sleep(0.01)
         self.data["contents"] = [dict(vars(row), created_at=dump_time(row.created_at)) for row in self.rows]
         self.path.write_text(json.dumps(self.data, default=str))
         if crash == "after_commit":

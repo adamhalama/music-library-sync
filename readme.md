@@ -199,7 +199,11 @@ The [worker saves the approval](docs/library-sync.md#save-approved-likes-for-a-r
 The command works only for a source with the ID `soundcloud-likes`, a SoundCloud
 Likes URL and `adapter.kind: scdl`. It takes the music folder and Rekordbox
 library from the configuration and has no option for a date, a file or another
-library. Append-only sources, and folders shared with one, are refused.
+library. Append-only sources, and folders shared with one, are refused. So is a
+state file inside the music folder or an append-only folder. The `target_dir` of
+this source and of every append-only source must be absolute, as must the state
+file path. A library whose `master.db` or `share` is a symlink can be previewed
+but not written.
 
 - The first run saves all dates, one second apart, before importing anything.
   They follow the current time, every existing source track and every earlier
@@ -217,6 +221,9 @@ library. Append-only sources, and folders shared with one, are refused.
 - `import-source soundcloud-likes` leaves reserved Likes alone, adds newer tracks
   after the reserved dates, and refuses `--new-only=false` while a date is
   pending. Skipped Likes also keep their dates. Other sources are unaffected.
+  This holds whichever relative path, symlink or letter case names the library.
+- Only one Likes import runs at a time. If `udl` is killed during a write, the
+  next import is refused until the process writing to Rekordbox has exited.
 - A run interrupted after Rekordbox committed is recognised and finished by the
   next run. Each reservation saves the file it will use and a random Rekordbox
   row UUID before the first write. Only a row with that UUID, the reserved path

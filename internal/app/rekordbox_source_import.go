@@ -90,7 +90,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 	if req.DryRun || !plan.HasChanges() {
 		return result, nil
 	}
-	release, err := lockReservations(req.Config, plan)
+	locked, release, err := lockReservations(ctx, req.Config, plan)
 	if err != nil {
 		return result, err
 	}
@@ -107,7 +107,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			if err := req.validateAnalysisOptions(); err != nil {
 				return result, err
 			}
-			if err := checkAnalysisLibraryLinks(plan.DBDir); err != nil {
+			if err := checkLibraryLinks(plan.DBDir); err != nil {
 				return result, err
 			}
 			analyser, err := resolveAnalyser(req.Analyser)
@@ -130,7 +130,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 	if err := u.checkImportClosed(ctx, plan.DBDir, req.AllowRunningOnCopy); err != nil {
 		return result, err
 	}
-	resp, err := client.SourceImportApply(ctx, applyReq)
+	resp, err := client.SourceImportApply(locked, applyReq)
 	if err != nil {
 		return result, fmt.Errorf("apply source import: %w", err)
 	}

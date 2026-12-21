@@ -47,8 +47,14 @@ func TestLikesApprovalIsFrozenAndNeverReplaced(t *testing.T) {
 
 	elsewhere := filepath.Join(t.TempDir(), "victim")
 	for name, occupy := range map[string]func() error{
-		"different file":   func() error { return os.WriteFile(path, []byte("{}"), 0o600) },
-		"dangling symlink": func() error { return os.Symlink(elsewhere, path) },
+		"different file": func() error { return os.WriteFile(path, []byte("{}"), 0o600) },
+		"dangling symlink": func() error {
+			// The cases run in any order, and another one creates this file.
+			if err := os.RemoveAll(elsewhere); err != nil {
+				return err
+			}
+			return os.Symlink(elsewhere, path)
+		},
 		"symlink to approval": func() error {
 			if err := os.WriteFile(elsewhere, saved, 0o600); err != nil {
 				return err
@@ -159,5 +165,84 @@ func TestLoadVerifiedLikesReturnsOnlyCommittedFiles(t *testing.T) {
 	}
 	if _, err := LoadVerifiedLikes(path, "https://soundcloud.com/u/likes", "/lib"); err == nil {
 		t.Fatal("accepted a missing record")
+	}
+}
+
+func TestFirstApprovalInitializesOnlyMissingRecords(t *testing.T) {
+	p, r, _ := approvalFixture(t, "11", "13")
+	record, state := p.path+".verified.json", p.path
+	likes, err := LoadVerifiedLikes(p.path, p.url, p.library)
+	if err != nil || len(likes.Files) != 0 || len(likes.Order) != 0 {
+		t.Fatalf("no usable empty record: %+v %v", likes, err)
+	}
+	for _, path := range []string{record, state} {
+		if info, err := os.Lstat(path); err != nil || info.Mode() != 0o600 {
+			t.Fatal("not a private regular file", info, err)
+		}
+	}
+	if _, err := LoadVerifiedLikes(p.path, "https://soundcloud.com/other/likes", p.library); err == nil {
+		t.Fatal("the empty record is not bound to its source")
+	}
+
+	// Existing contents survive, whichever of the two files is present.
+	kept := map[string]string{
+		record: `{"url":"https://soundcloud.com/u/likes","library":"/lib","files":{"11":{"path":"a.mp3","sha256":"` + strings.Repeat("a", 64) + `","size":1,"isrc":""}}}`,
+		state:  "soundcloud 11 a.mp3\n",
+	}
+	for _, removed := range []string{"", state} {
+		for path, body := range kept {
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if removed != "" {
+			if err := os.Remove(removed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.saveApproval(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		for path, body := range kept {
+			if path == removed {
+				body = ""
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != body {
+				t.Fatalf("%s: %q %v", path, data, err)
+			}
+		}
+	}
+
+	elsewhere := filepath.Join(t.TempDir(), "victim")
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.saveApproval(context.Background(), r); err == nil {
+		t.Fatal("accepted a dangling record")
+	}
+	if _, err := os.Lstat(elsewhere); !os.IsNotExist(err) {
+		t.Fatal("wrote through a symlink")
+	}
+}
+
+func TestIdenticalApprovalIsSyncedAgain(t *testing.T) {
+	p, r, path := approvalFixture(t, "11")
+	var events bytes.Buffer
+	r.events = json.NewEncoder(&events)
+	original := syncExistingFn
+	t.Cleanup(func() { syncExistingFn = original })
+	var synced []string
+	syncExistingFn = func(name string) error { synced = append(synced, name); return original(name) }
+	if err := p.saveApproval(context.Background(), r); err != nil || len(synced) != 3 || synced[0] != path {
+		t.Fatalf("existing files were not synced: %v %v", synced, err)
+	}
+	// An approval that may not survive a power loss is not reported as saved.
+	events.Reset()
+	syncExistingFn = func(string) error { return io.ErrClosedPipe }
+	if err := p.saveApproval(context.Background(), r); err == nil || events.Len() != 0 {
+		t.Fatalf("reported an unsynced approval: %q %v", events.String(), err)
 	}
 }

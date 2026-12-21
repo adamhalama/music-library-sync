@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/engine"
 )
 
 //go:embed playlist_sync_helper.py
@@ -294,6 +296,7 @@ func (c Client) run(ctx context.Context, payload map[string]any, out any) error 
 	}
 	cmd.Stdin = bytes.NewReader(body)
 	cmd.Env = c.env()
+	engine.InheritSourceLock(ctx, cmd)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
