@@ -87,8 +87,9 @@ same adapter and checks that `udl` uses for a single SoundCloud Like. It needs
 `scdl` 3.0.0 or later on `PATH`, or its path in `UDL_SCDL_BIN`.
 
 A track is `new` in this mode only if SoundCloud states that it is streamable,
-public and finished, has the policy `ALLOW`, and provides a `full_duration` that
-matches `duration`. It does not need to be downloadable. All other rules, such as
+public and finished, reports `ALLOW` or `MONETIZE`, and provides a `full_duration`
+that matches `duration` within one second. The uploader can disable original-file
+downloads and still offer a full stream. All other rules, such as
 one selection, the cutoff, the 20 minute limit, the history, the lock and the
 revision, stay the same. The mode is part of the revision.
 

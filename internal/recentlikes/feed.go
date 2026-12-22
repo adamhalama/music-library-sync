@@ -66,7 +66,9 @@ func (t track) downloadable() bool {
 // streamable reports whether SoundCloud offers the full track to guests. It
 // requires every fact to be stated, because scdl can also save a preview.
 func (t track) streamable() bool {
-	return t.Streamable && t.Policy == "ALLOW" && t.Sharing == "public" && t.State == "finished" && t.FullDuration != ""
+	// SoundCloud can label the same full guest stream ALLOW or MONETIZE.
+	return t.Streamable && (t.Policy == "ALLOW" || t.Policy == "MONETIZE") &&
+		t.Sharing == "public" && t.State == "finished" && t.FullDuration != ""
 }
 
 func (j *job) offered(t track) bool {

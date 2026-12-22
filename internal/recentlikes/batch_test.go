@@ -30,6 +30,7 @@ done_with "$id" "$id.mp3"
 	writeFileMode(t, filepath.Join(fakeDir, "batch-order"), "", 0o600)
 	f.cfg = env.cfg
 	f.cfg.PriorHoldingDir = env.priorDir
+	f.likes[0].Track.Policy = "MONETIZE" // A full stream alongside ALLOW tracks.
 	prior := makeTrack(910, "Prior", 3000)
 	sum := seedCompletedHolding(t, env.priorDir, prior, testBatchRevision, transferSCDL, ".mp3", audio)
 	f.likes = append([]like{{Kind: "like", Track: &prior}}, f.likes...)
