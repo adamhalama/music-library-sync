@@ -1,0 +1,9 @@
+#!/bin/sh
+# Install root-owned. Do not accept client-supplied paths or configuration.
+set -eu
+case "$#:$1" in
+  1:manifest|1:ack|3:file) ;;
+  *) exit 2 ;;
+esac
+exec /usr/sbin/runuser -u cdj -- /usr/bin/env -i PATH=/usr/bin:/bin \
+  /opt/cdj-companion/udl-recent-likes --config /var/lib/cdj-companion/likes/worker.json handoff "$@"

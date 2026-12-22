@@ -39,6 +39,7 @@ type job struct {
 
 // listing is one validated page. rows holds only the visible tracks.
 type listing struct {
+	window       []string
 	rows         []row
 	tracks       map[string]track
 	readyDigests map[string]string
@@ -99,6 +100,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	var discover, batch bool
 	if len(args) < 2 || args[0] != "--config" {
 		return errUsage
+	}
+	if len(args) >= 4 && args[2] == "handoff" {
+		return handoff(ctx, args[1], args[3:], in, out)
 	}
 	switch strings.Join(args[2:], " ") {
 	case "library discover " + engine.LikesSourceID + " --recent-one":

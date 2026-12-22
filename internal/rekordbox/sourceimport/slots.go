@@ -76,12 +76,33 @@ func (s *Slot) Bind(file engine.VerifiedMedia) error {
 
 var errReceiptChanged = errors.New("the worker's verified record differs from the file first bound to this slot")
 
-// SlotBatch is one frozen approval. Anchor is the newest source row at the time
-// of reservation; every slot follows it.
+// SlotBatch is one frozen selection: either a worker approval or a recent
+// batch. Anchor is the newest source row at the time of reservation; every slot
+// follows it.
 type SlotBatch struct {
-	Approval engine.LikesApproval `json:"approval"`
-	Anchor   *CollectionRow       `json:"anchor,omitempty"`
-	Slots    []Slot               `json:"slots"`
+	Approval *engine.LikesApproval `json:"approval,omitempty"`
+	Recent   *engine.RecentBatch   `json:"recent,omitempty"`
+	Anchor   *CollectionRow        `json:"anchor,omitempty"`
+	Slots    []Slot                `json:"slots"`
+}
+
+// tracks returns the selected Likes, oldest first.
+func (b SlotBatch) tracks() []engine.ApprovedLike {
+	if b.Recent == nil {
+		return b.Approval.Tracks
+	}
+	tracks := slices.Clone(b.Recent.Selected)
+	slices.Reverse(tracks)
+	return tracks
+}
+
+// feed returns the newest-first order known when the batch was frozen. For a
+// recent batch it is only part of the listing.
+func (b SlotBatch) feed() []string {
+	if b.Recent == nil {
+		return b.Approval.Feed
+	}
+	return b.Recent.Order()
 }
 
 // SlotLedger holds every reservation of one Likes source in one Rekordbox
@@ -102,6 +123,21 @@ type SlotLedger struct {
 // canonical, so a copy of a library never shares reservations with the original.
 func SlotLedgerPath(statePath, dbDir string) string {
 	return fmt.Sprintf("%s.slots-%x.json", statePath, sha256.Sum256([]byte(dbDir)))
+}
+
+// Digest identifies one of the ledger's batches.
+func (l *SlotLedger) Digest(b SlotBatch) string {
+	if b.Recent == nil {
+		return b.Approval.Digest
+	}
+	return b.Recent.Digest(l.URL, l.Library)
+}
+
+func (l SlotLedger) validBatch(b SlotBatch) bool {
+	if b.Recent != nil {
+		return b.Approval == nil && b.Recent.Validate() == nil
+	}
+	return b.Approval != nil && b.Approval.Validate() == nil && b.Approval.URL == l.URL && b.Approval.Library == l.Library
 }
 
 func (l SlotLedger) Sum() string {
@@ -158,11 +194,14 @@ func (l SlotLedger) valid() bool {
 	uuids := map[string]bool{}
 	digests := map[string]bool{}
 	for _, batch := range l.Batches {
-		a := batch.Approval
-		if a.Validate() != nil || a.URL != l.URL || a.Library != l.Library || digests[a.Digest] || len(batch.Slots) != len(a.Tracks) {
+		if !l.validBatch(batch) {
 			return false
 		}
-		digests[a.Digest] = true
+		digest, tracks := l.Digest(batch), batch.tracks()
+		if digests[digest] || len(batch.Slots) != len(tracks) {
+			return false
+		}
+		digests[digest] = true
 		if batch.Anchor != nil {
 			anchor, err := ParseTimestamp(batch.Anchor.CreatedAt)
 			if err != nil {
@@ -173,7 +212,7 @@ func (l SlotLedger) valid() bool {
 			}
 		}
 		for i, slot := range batch.Slots {
-			if slot.SoundCloudID != a.Tracks[i].SoundCloudID || slot.Position != a.Tracks[i].Position {
+			if slot.SoundCloudID != tracks[i].SoundCloudID || slot.Position != tracks[i].Position {
 				return false
 			}
 			if slot.Refusal != "" {
@@ -239,17 +278,31 @@ func (l *SlotLedger) Held() map[string]bool {
 
 // Find returns the slot owned by an ID, or nil.
 func (l *SlotLedger) Find(id string) *Slot {
+	_, slot := l.owner(id)
+	return slot
+}
+
+// Owner returns the digest of the batch whose slot belongs to an ID, or "".
+func (l *SlotLedger) Owner(id string) string {
+	batch, _ := l.owner(id)
+	if batch == nil {
+		return ""
+	}
+	return l.Digest(*batch)
+}
+
+func (l *SlotLedger) owner(id string) (*SlotBatch, *Slot) {
 	if l == nil {
-		return nil
+		return nil, nil
 	}
 	for i := range l.Batches {
 		for j := range l.Batches[i].Slots {
 			if slot := &l.Batches[i].Slots[j]; slot.SoundCloudID == id && slot.Refusal == "" {
-				return slot
+				return &l.Batches[i], slot
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // Collection is a fresh reading of the Rekordbox library.
@@ -267,17 +320,57 @@ func aliasKey(path string) string { return norm.NFC.String(cases.Fold().String(p
 // Reserve appends a frozen approval. It never dates a Like older than one that
 // already has a Date Added, even if unused time remains between two rows.
 func (l *SlotLedger) Reserve(a engine.LikesApproval, c Collection, likes engine.VerifiedLikes, now time.Time, loc *time.Location) error {
-	if slices.ContainsFunc(l.Batches, func(b SlotBatch) bool { return b.Approval.Digest == a.Digest }) {
-		return nil
-	}
 	if a.URL != l.URL || a.Library != l.Library {
 		return errors.New("Likes approval belongs to another source or worker library")
+	}
+	return l.reserve(SlotBatch{Approval: &a}, c, likes, now, loc)
+}
+
+// ReserveRecent appends the batches of a recent manifest that are not reserved
+// yet, in the order they were prepared. The same rules apply as for an approval,
+// based on the part of the listing each batch observed.
+func (l *SlotLedger) ReserveRecent(m engine.RecentManifest, c Collection, now time.Time, loc *time.Location) error {
+	if m.URL != l.URL || m.Library != l.Library {
+		return errors.New("recent manifest belongs to another source or worker library")
+	}
+	reserved := map[string]int{}
+	for i, batch := range l.Batches {
+		reserved[l.Digest(batch)] = i + 1
+	}
+	// A batch dated after a later one would put its Likes in the wrong order.
+	last, added := 0, false
+	seen := map[string]bool{}
+	for _, batch := range m.Batches {
+		digest := batch.Digest(l.URL, l.Library)
+		if seen[digest] {
+			continue
+		}
+		seen[digest] = true
+		at := reserved[digest]
+		if at != 0 && (added || at < last) {
+			return errors.New("recent manifest lists its batches in another order than they were reserved")
+		}
+		if at != 0 {
+			last = at
+			continue
+		}
+		added = true
+		if err := l.reserve(SlotBatch{Recent: &batch}, c, m.Likes(), now, loc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *SlotLedger) reserve(batch SlotBatch, c Collection, likes engine.VerifiedLikes, now time.Time, loc *time.Location) error {
+	digest := l.Digest(batch)
+	if slices.ContainsFunc(l.Batches, func(b SlotBatch) bool { return l.Digest(b) == digest }) {
+		return nil
 	}
 	last := now
 	if newest := l.Newest(); newest.After(last) {
 		last = newest
 	}
-	batch := SlotBatch{Approval: a}
 	var anchored time.Time
 	inCollection := map[string]bool{}
 	for _, row := range c.Rows {
@@ -301,9 +394,9 @@ func (l *SlotLedger) Reserve(a engine.LikesApproval, c Collection, likes engine.
 			dated[id] = true
 		}
 	}
-	feeds := [][]string{a.Feed, likes.Order}
+	feeds := [][]string{batch.feed(), likes.Order}
 	for _, b := range l.Batches {
-		feeds = append(feeds, b.Approval.Feed)
+		feeds = append(feeds, b.feed())
 		for _, slot := range b.Slots {
 			if slot.Refusal == "" {
 				dated[slot.SoundCloudID] = true
@@ -326,7 +419,7 @@ func (l *SlotLedger) Reserve(a engine.LikesApproval, c Collection, likes engine.
 	if loc == nil {
 		loc = time.Local
 	}
-	for _, track := range a.Tracks {
+	for _, track := range batch.tracks() {
 		slot := Slot{SoundCloudID: track.SoundCloudID, Position: track.Position}
 		switch id := track.SoundCloudID; {
 		case l.Find(id) != nil:
@@ -397,7 +490,10 @@ type SlotPlan struct {
 
 // Evaluate checks each slot's surroundings and file. A problem affects its own
 // Like; a changed anchor or sibling stops the pending part of that batch only.
-func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.VerifiedLikes, tags TagReader) (SlotPlan, error) {
+//
+// Only batches selected by inScope can import or report anything, because likes
+// describes files from their source alone. The others still keep their dates.
+func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.VerifiedLikes, tags TagReader, inScope func(SlotBatch) bool) (SlotPlan, error) {
 	var plan SlotPlan
 	byID, byUUID := map[string]CollectionRow{}, map[string]CollectionRow{}
 	ids, aliases, dates, uuids := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
@@ -460,9 +556,12 @@ func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.Ve
 				stale = "another track occupies this batch's Date Added range"
 			}
 		}
+		if !inScope(batch) {
+			continue
+		}
 		imports := false
 		for _, slot := range batch.Slots {
-			result := SlotResult{SoundCloudID: slot.SoundCloudID, Position: slot.Position, Approval: batch.Approval.Digest,
+			result := SlotResult{SoundCloudID: slot.SoundCloudID, Position: slot.Position, Approval: l.Digest(batch),
 				CollectionRow: CollectionRow{ContentID: slot.ContentID, CreatedAt: slot.CreatedAt, StockDate: slot.StockDate}}
 			refuse := func(reason string) { result.Outcome, result.Reason = OutcomeRefused, reason }
 			file, arrived := likes.Files[slot.SoundCloudID]
@@ -546,7 +645,8 @@ func (l *SlotLedger) Evaluate(ctx context.Context, c Collection, likes engine.Ve
 func sameOrder(id string, batch SlotBatch, order []string) bool {
 	at := slices.Index(order, id)
 	if at < 0 {
-		return false
+		// A recent window can end before this Like, which proves nothing.
+		return batch.Recent != nil
 	}
 	position := map[string]int{}
 	for _, slot := range batch.Slots {

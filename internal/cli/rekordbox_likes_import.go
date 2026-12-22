@@ -15,8 +15,8 @@ import (
 )
 
 func newRekordboxImportLikesCommand(app *AppContext) *cobra.Command {
-	var approval, skip, restore string
-	var force bool
+	var approval, recent, skip, restore string
+	var force, analyse bool
 	cmd := &cobra.Command{
 		Use:   "import-likes",
 		Short: "Import approved SoundCloud Likes at Date Added values reserved for the batch",
@@ -32,14 +32,23 @@ music folder and Rekordbox library come from the configuration. The worker's
 state file and the .verified.json file beside it must be at the source's
 state_file path.
 
+--recent-manifest takes the batches and verified files recorded by the Mac
+helper instead of an approval and the worker's record. It reserves every batch,
+including Likes that failed to download, and handles those batches only. With
+--analyse it then analyses the imported tracks that have no analysis yet. Run
+the same command again after an interruption. See docs/recent-import.md.
+
 Use --dry-run to preview. A real run needs Rekordbox and RBxport closed and
 writes a full backup of the Rekordbox directory before importing.`),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			for _, name := range []string{"approval", "skip", "restore"} {
+			for _, name := range []string{"approval", "recent-manifest", "skip", "restore"} {
 				if cmd.Flags().Changed(name) && cmd.Flag(name).Value.String() == "" {
 					return withExitCode(exitcode.InvalidUsage, fmt.Errorf("--%s needs a value", name))
 				}
+			}
+			if analyse && recent == "" {
+				return withExitCode(exitcode.InvalidUsage, errors.New("--analyse needs --recent-manifest"))
 			}
 			cfg, err := loadConfig(app)
 			if err != nil {
@@ -70,14 +79,19 @@ writes a full backup of the Rekordbox directory before importing.`),
 			}
 
 			ctx := cmd.Context()
-			req := workflows.RekordboxLikesImportRequest{Config: cfg, ApprovalPath: approval}
+			req := workflows.RekordboxLikesImportRequest{Config: cfg, ApprovalPath: approval, RecentManifestPath: recent, Analyse: analyse}
 			plan, err := useCase.Plan(ctx, req)
 			if err != nil {
 				return withExitCode(exitcode.RuntimeFailure, err)
 			}
-			if app.Opts.DryRun || !plan.HasChanges() {
+			// A recent run without changes can still owe receipts or an analysis.
+			if app.Opts.DryRun || !plan.HasChanges() && recent == "" {
 				if app.Opts.JSON {
-					_ = json.NewEncoder(app.IO.Out).Encode(map[string]any{"dry_run": app.Opts.DryRun, "plan": plan})
+					payload := map[string]any{"dry_run": app.Opts.DryRun, "plan": plan}
+					if recent != "" {
+						payload["receipts"] = plan.Receipts()
+					}
+					_ = json.NewEncoder(app.IO.Out).Encode(payload)
 				} else {
 					printLikesImportPlan(app, plan)
 					if app.Opts.DryRun {
@@ -91,11 +105,15 @@ writes a full backup of the Rekordbox directory before importing.`),
 			if !app.Opts.JSON {
 				printLikesImportPlan(app, plan)
 			}
-			if !force {
+			if !force && (plan.HasChanges() || analyse) {
 				if app.Opts.NoInput || !isTTY(os.Stdin) {
 					return withExitCode(exitcode.InvalidUsage, errors.New("--force is required without an interactive terminal"))
 				}
-				ok, err := promptYesNoDefault(app, fmt.Sprintf("Save the reserved dates and write %d imports to Rekordbox?", plan.Count(sourceimport.OutcomeImport)), false)
+				question := fmt.Sprintf("Save the reserved dates and write %d imports to Rekordbox?", plan.Count(sourceimport.OutcomeImport))
+				if analyse {
+					question = fmt.Sprintf("Save the reserved dates, write %d imports to Rekordbox and analyse the tracks without an analysis?", plan.Count(sourceimport.OutcomeImport))
+				}
+				ok, err := promptYesNoDefault(app, question, false)
 				if err != nil {
 					return withExitCode(exitcode.RuntimeFailure, err)
 				}
@@ -112,22 +130,50 @@ writes a full backup of the Rekordbox directory before importing.`),
 				return withExitCode(exitcode.RuntimeFailure, err)
 			}
 			if app.Opts.JSON {
-				printRekordboxWriteJSON(app, map[string]any{"applied": true, "imported": result.Imported, "backup_path": result.BackupPath, "plan": plan}, result.BackupPrune)
+				payload := map[string]any{"applied": plan.HasChanges(), "imported": result.Imported, "backup_path": result.BackupPath, "plan": plan}
+				if recent != "" {
+					payload["receipts"] = result.Receipts
+				}
+				if result.Analysis != nil {
+					payload["analysis"] = result.Analysis
+				}
+				printRekordboxWriteJSON(app, payload, result.BackupPrune)
 			} else {
 				if result.BackupPath != "" {
 					printRekordboxBackup(app, result.BackupPath, result.BackupPrune)
 				}
 				fmt.Fprintf(app.IO.Out, "Imported %d approved Likes at their reserved dates.\n", result.Imported)
+				if result.Analysis != nil {
+					printAnalysis(app, workflows.RekordboxAnalysisResult{Tracks: result.Analysis.Tracks})
+				}
 			}
-			return likesImportOutcome(plan)
+			return errors.Join(likesAnalysisError(result.Analysis), likesImportOutcome(plan))
 		},
 	}
 	cmd.Flags().StringVar(&approval, "approval", "", "Approval file saved by the worker; reserves dates for its Likes")
+	cmd.Flags().StringVar(&recent, "recent-manifest", "", "Private JSON file from the Mac helper with prepared batches and verified files")
+	cmd.Flags().BoolVar(&analyse, "analyse", false, "Analyse this manifest's imported tracks that have no analysis yet")
 	cmd.Flags().StringVar(&skip, "skip", "", "Pause one reserved SoundCloud ID and keep its date")
 	cmd.Flags().StringVar(&restore, "restore", "", "Resume a skipped SoundCloud ID at its reserved date")
 	cmd.Flags().BoolVar(&force, "force", false, "Write without an interactive confirmation")
-	cmd.MarkFlagsMutuallyExclusive("approval", "skip", "restore")
+	cmd.MarkFlagsMutuallyExclusive("approval", "recent-manifest", "skip", "restore")
 	return cmd
+}
+
+// likesAnalysisError keeps an analysis problem distinct from a failed import,
+// except when the library itself needs its backup.
+func likesAnalysisError(outcome *workflows.LikesAnalysisOutcome) error {
+	if outcome == nil || outcome.Status == workflows.LikesAnalysisComplete {
+		return nil
+	}
+	detail := outcome.Error
+	if detail == "" {
+		detail = "some tracks failed; run the command again to retry them"
+	}
+	if outcome.Status == workflows.LikesAnalysisAborted {
+		return withExitCode(exitcode.RuntimeFailure, errors.New(detail))
+	}
+	return withExitCode(exitcode.PartialSuccess, fmt.Errorf("the import is saved, but its analysis is %s: %s", outcome.Status, detail))
 }
 
 func printLikesImportPlan(app *AppContext, plan workflows.RekordboxLikesImportPlan) {

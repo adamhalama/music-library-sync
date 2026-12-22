@@ -303,7 +303,7 @@ func (j *job) publishBatch(ctx context.Context, list listing, revision string, i
 	if err := ctx.Err(); err != nil {
 		return result{}, err
 	}
-	selRef, err := batchPrepare(j.cfg, revision, selected)
+	selRef, err := prepareWindow(j.cfg, revision, selected, list.window)
 	if err != nil {
 		return result{}, err
 	}

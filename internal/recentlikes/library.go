@@ -90,6 +90,7 @@ type frozenBatch struct {
 	ApprovalFiles   []string    `json:"approvalFiles,omitempty"`
 	PreparedAt      time.Time   `json:"preparedAt"`
 	Selected        []frozenRow `json:"selected"`
+	Window          []string    `json:"window,omitempty"`
 }
 
 type frozenBatchRef struct {
@@ -191,6 +192,9 @@ type committedRecord struct {
 
 func validateBatchConfig(cfg settings) (batchPaths, error) {
 	var p batchPaths
+	if _, err := effectiveMaxPages(cfg); err != nil {
+		return p, err
+	}
 	if !cfg.Batch {
 		return p, errors.New("batch publication is not enabled")
 	}
@@ -458,6 +462,10 @@ func batchRecoveryRevision(cfg settings, intent commitIntent, intentSHA256 strin
 // privately under holdingDir before any transfer starts, preserving failed
 // slots without touching global verified or order files.
 func batchPrepare(cfg settings, revision string, selected []row) (frozenBatchRef, error) {
+	return prepareWindow(cfg, revision, selected, nil)
+}
+
+func prepareWindow(cfg settings, revision string, selected []row, window []string) (frozenBatchRef, error) {
 	var ref frozenBatchRef
 	p, err := validateBatchConfig(cfg)
 	if err != nil {
@@ -529,7 +537,7 @@ func batchPrepare(cfg settings, revision string, selected []row) (frozenBatchRef
 		return ref, err
 	}
 
-	selDigest, err := selectionDigest(revision, frozen)
+	selDigest, err := windowDigest(revision, frozen, window)
 	if err != nil {
 		return ref, err
 	}
@@ -551,6 +559,7 @@ func batchPrepare(cfg settings, revision string, selected []row) (frozenBatchRef
 		ApprovalFiles:   slices.Clone(cfg.History.ApprovalFiles),
 		PreparedAt:      time.Now().UTC(),
 		Selected:        frozen,
+		Window:          slices.Clone(window),
 	}
 
 	if _, err := os.Lstat(path); err == nil {
@@ -1870,7 +1879,7 @@ func validateFrozenBatchForConfig(b frozenBatch, fileName string, cfg settings, 
 		seen[r.ID] = true
 		prevPos = r.Position
 	}
-	selDigest, err := selectionDigest(b.Revision, b.Selected)
+	selDigest, err := windowDigest(b.Revision, b.Selected, b.Window)
 	if err != nil {
 		return err
 	}
@@ -2008,7 +2017,7 @@ func readFrozenBatch(path string) (frozenBatch, error) {
 
 func readFrozenBatchWithHash(path string) (frozenBatch, string, error) {
 	var b frozenBatch
-	data, info, err := readCanonical(path, 1<<20)
+	data, info, err := readCanonical(path, 16<<20)
 	if err != nil {
 		return b, "", err
 	}
@@ -2036,11 +2045,18 @@ func sameFrozenBatch(a, b frozenBatch) bool {
 		a.StateFile == b.StateFile &&
 		a.ArchiveFile == b.ArchiveFile &&
 		slices.Equal(a.ApprovalFiles, b.ApprovalFiles) &&
-		slices.Equal(a.Selected, b.Selected)
+		slices.Equal(a.Window, b.Window) && slices.Equal(a.Selected, b.Selected)
 }
 
 func selectionDigest(revision string, selected []frozenRow) (string, error) {
-	data, err := json.Marshal([]any{revision, selected})
+	return windowDigest(revision, selected, nil)
+}
+func windowDigest(revision string, selected []frozenRow, window []string) (string, error) {
+	values := []any{revision, selected}
+	if len(window) > 0 {
+		values = append(values, window)
+	}
+	data, err := json.Marshal(values)
 	if err != nil {
 		return "", err
 	}

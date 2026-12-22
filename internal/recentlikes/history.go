@@ -152,6 +152,11 @@ func loadHistory(cfg settings) (history, error) {
 		}
 	}
 
+	if root := cfg.History.ExistingLibrary; root != "" {
+		if err := h.scan(cfg, root); err != nil {
+			return h, fmt.Errorf("existing library: %w", err)
+		}
+	}
 	for _, root := range cfg.History.LibraryRoots {
 		if err := h.scan(cfg, root); err != nil {
 			return h, fmt.Errorf("library: %w", err)
@@ -220,7 +225,7 @@ func (h *history) scan(cfg settings, root string) error {
 		}
 		return nil
 	})
-	if err == nil && media == 0 {
+	if err == nil && media == 0 && !(cfg.Batch && cfg.History.ExistingLibrary != "" && root == cfg.History.LibraryRoots[0]) {
 		err = fmt.Errorf("%q contains no music, check that it is available", root)
 	}
 	return err

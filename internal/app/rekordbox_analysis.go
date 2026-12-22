@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -18,6 +19,9 @@ import (
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
 	"github.com/jaa/update-downloads/internal/rekordbox/pyruntime"
 )
+
+// errAnalysisStopped means a track's previous state could not be restored.
+var errAnalysisStopped = errors.New("analysis stopped; restore the full library backup before continuing")
 
 type RekordboxAnalysisBridge interface {
 	AnalysisInspect(context.Context, bridge.AnalysisInspectRequest) (bridge.AnalysisInspectResponse, error)
@@ -268,7 +272,7 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 		}
 	}
 	if applied.Aborted != "" {
-		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
+		return planned, fmt.Errorf("%w: %s", errAnalysisStopped, applied.Aborted)
 	}
 	for _, row := range planned.Tracks {
 		if row.Status == "failed" {

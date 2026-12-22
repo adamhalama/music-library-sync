@@ -225,7 +225,7 @@ func TestFailedSCDLTransferIsNeverRepeated(t *testing.T) {
 		"half a file":    {`head -c 60000 "$dir/audio" > 909.wav; done_with 909 909.wav`, "damaged"},
 		"wrong length":   {`ffmpeg -v error -i "$dir/audio" -t 2 909.wav; done_with 909 909.wav`, "wrong length"},
 		"occupied":       {save + `echo mine > ../../soundcloud-909.wav; done_with 909 909.wav`, "save"},
-		"interrupted":    {`echo x > "$dir/env.ready"; sleep 60`, "interrupted"},
+		"interrupted":    {`echo x > "$dir/env.ready"; exec sleep 60`, "interrupted"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSCDLFixture(t, tc.behavior, nil)

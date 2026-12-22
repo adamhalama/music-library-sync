@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,8 @@ type RekordboxLikesImportBridge interface {
 type RekordboxLikesImportUseCase struct {
 	RekordboxSourceImportUseCase
 	LikesBridge RekordboxLikesImportBridge
+	// Analysis analyses recent imports. Empty seams use the import's own.
+	Analysis RekordboxAnalysisUseCase
 }
 
 type RekordboxLikesImportRequest struct {
@@ -43,6 +46,12 @@ type RekordboxLikesImportRequest struct {
 	// ApprovalPath adds a frozen batch. Empty retries the batches already
 	// reserved.
 	ApprovalPath string
+	// RecentManifestPath imports the batches and files of a recent manifest
+	// instead. The run then acts on those batches only.
+	RecentManifestPath string
+	// Analyse also analyses the manifest's imported tracks that have no
+	// analysis yet, including those left by an interrupted run.
+	Analyse bool
 }
 
 type RekordboxLikesImportPlan struct {
@@ -55,6 +64,8 @@ type RekordboxLikesImportPlan struct {
 	Rows           []sourceimport.SlotResult `json:"rows"`
 	Warnings       []string                  `json:"warnings,omitempty"`
 
+	recent   bool
+	verified []LikesImportReceipt // already in the collection, file unchanged
 	now      time.Time
 	ledger   sourceimport.SlotLedger
 	expected []sourceimport.CollectionRow
@@ -80,6 +91,9 @@ type RekordboxLikesImportResult struct {
 	BackupPath  string
 	BackupPrune *playlistsync.BackupPruneResult
 	Imported    int
+	// Receipts and Analysis are set for recent manifests only.
+	Receipts []LikesImportReceipt
+	Analysis *LikesAnalysisOutcome
 }
 
 type likesImportPaths struct {
@@ -190,13 +204,24 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 	if err != nil {
 		return RekordboxLikesImportPlan{}, err
 	}
-	plan := RekordboxLikesImportPlan{SourceID: paths.source.ID, TargetDir: paths.target, DBDir: paths.dbDir, BackupDir: paths.backupFolder, now: now}
+	if req.RecentManifestPath == "" && req.Analyse || req.RecentManifestPath != "" && req.ApprovalPath != "" {
+		return RekordboxLikesImportPlan{}, errors.New("analysis needs a recent manifest, which cannot be combined with an approval")
+	}
+	plan := RekordboxLikesImportPlan{SourceID: paths.source.ID, TargetDir: paths.target, DBDir: paths.dbDir, BackupDir: paths.backupFolder, now: now, recent: req.RecentManifestPath != ""}
 	ledger, err := sourceimport.ReadSlotLedger(paths.ledger, paths.library)
 	if err != nil {
 		return plan, err
 	}
 	var approval engine.LikesApproval
-	if req.ApprovalPath != "" {
+	var manifest engine.RecentManifest
+	if plan.recent {
+		if manifest, err = engine.ReadRecentManifest(req.RecentManifestPath); err != nil {
+			return plan, err
+		}
+		if manifest.URL != paths.url {
+			return plan, errors.New("recent manifest belongs to another source")
+		}
+	} else if req.ApprovalPath != "" {
 		if approval, err = engine.ReadLikesApproval(req.ApprovalPath); err != nil {
 			return plan, err
 		}
@@ -204,8 +229,8 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 			return plan, errors.New("Likes approval belongs to another source")
 		}
 		plan.ApprovalDigest = approval.Digest
-	} else if ledger == nil {
-		return plan, errors.New("no reserved dates for this library; provide --approval")
+	} else if ledger == nil || !slices.ContainsFunc(ledger.Batches, isApprovalBatch) {
+		return plan, errors.New("no approved reserved dates for this library; provide --approval")
 	}
 	client, err := u.likesBridge(ctx, req.Config)
 	if err != nil {
@@ -220,22 +245,40 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 		collection.Rows = append(collection.Rows, sourceimport.CollectionRow{ContentID: row.ID, UUID: row.UUID, Path: row.FolderPath, CreatedAt: row.CreatedAt, StockDate: row.StockDate})
 	}
 	if ledger == nil {
-		ledger = &sourceimport.SlotLedger{Version: 1, SourceID: paths.source.ID, URL: approval.URL, Library: approval.Library, TargetDir: paths.target, DBDir: paths.library, LibraryID: collection.LibraryID}
+		library := approval.Library
+		if plan.recent {
+			library = manifest.Library
+		}
+		ledger = &sourceimport.SlotLedger{Version: 1, SourceID: paths.source.ID, URL: paths.url, Library: library, TargetDir: paths.target, DBDir: paths.library, LibraryID: collection.LibraryID}
 	}
 	if ledger.URL != paths.url || ledger.TargetDir != paths.target || ledger.LibraryID != collection.LibraryID {
 		return plan, errors.New("reserved dates belong to another source, music folder or Rekordbox library")
 	}
-	likes, err := engine.LoadVerifiedLikes(paths.state, ledger.URL, ledger.Library)
-	if err != nil {
-		return plan, fmt.Errorf("read the worker's publication record: %w", err)
-	}
-	if req.ApprovalPath != "" {
-		batches := len(ledger.Batches)
-		if err := ledger.Reserve(approval, collection, likes, now, u.Location); err != nil {
+	var likes engine.VerifiedLikes
+	inScope := isApprovalBatch
+	batches := len(ledger.Batches)
+	if plan.recent {
+		likes = manifest.Likes()
+		if err := ledger.ReserveRecent(manifest, collection, now, u.Location); err != nil {
 			return plan, err
 		}
-		plan.NewBatch = len(ledger.Batches) > batches
+		listed := map[string]bool{}
+		for _, batch := range manifest.Batches {
+			listed[batch.Digest(manifest.URL, manifest.Library)] = true
+		}
+		inScope = func(b sourceimport.SlotBatch) bool { return b.Recent != nil && listed[ledger.Digest(b)] }
+		plan.Warnings = append(plan.Warnings, unlistedBatchWarnings(ledger, inScope)...)
+	} else {
+		if likes, err = engine.LoadVerifiedLikes(paths.state, ledger.URL, ledger.Library); err != nil {
+			return plan, fmt.Errorf("read the worker's publication record: %w", err)
+		}
+		if req.ApprovalPath != "" {
+			if err := ledger.Reserve(approval, collection, likes, now, u.Location); err != nil {
+				return plan, err
+			}
+		}
 	}
+	plan.NewBatch = len(ledger.Batches) > batches
 	if plan.NewBatch {
 		known := map[string]bool{}
 		for _, file := range likes.Files {
@@ -251,19 +294,26 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("%d existing tracks have no verified SoundCloud ID; reserved dates follow them, but their Likes order is unknown", unknown))
 		}
 	}
-	checked, err := ledger.Evaluate(ctx, collection, likes, u.tagReader())
+	checked, err := ledger.Evaluate(ctx, collection, likes, u.tagReader(), inScope)
 	if err != nil {
 		return plan, err
 	}
+	scope := map[string]bool{}
+	for _, batch := range ledger.Batches {
+		scope[ledger.Digest(batch)] = inScope(batch)
+	}
 	for _, row := range checked.Results {
-		// Report a missing slot only for the approval in hand, and not when an
-		// earlier approval already reserved one.
-		if row.Outcome == sourceimport.OutcomeNotReserved && (row.Approval != plan.ApprovalDigest || ledger.Find(row.SoundCloudID) != nil) {
+		// Report a missing slot only for the selection in hand, and not when
+		// an earlier batch this run also handles already reserved one.
+		if row.Outcome == sourceimport.OutcomeNotReserved && (!plan.recent && row.Approval != plan.ApprovalDigest || scope[ledger.Owner(row.SoundCloudID)]) {
 			continue
 		}
 		plan.Rows = append(plan.Rows, row)
 	}
 	plan.ledger, plan.expected, plan.windows = *ledger, checked.Expected, checked.Windows
+	if plan.recent {
+		return plan, plan.verifyImported(likes)
+	}
 	return plan, nil
 }
 
@@ -271,7 +321,7 @@ func (u RekordboxLikesImportUseCase) planAt(ctx context.Context, req RekordboxLi
 // changed. The ledger is durable before the first collection write.
 func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLikesImportRequest, plan RekordboxLikesImportPlan) (RekordboxLikesImportResult, error) {
 	result := RekordboxLikesImportResult{Plan: plan}
-	if !plan.HasChanges() {
+	if !plan.HasChanges() && !plan.recent {
 		return result, nil
 	}
 	paths, err := resolveLikesImport(req.Config)
@@ -283,8 +333,10 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 		return result, err
 	}
 	defer release()
-	if err := u.checkImportClosed(ctx, paths.dbDir, false); err != nil {
-		return result, err
+	if plan.HasChanges() {
+		if err := u.checkImportClosed(ctx, paths.dbDir, false); err != nil {
+			return result, err
+		}
 	}
 	current, err := u.planAt(ctx, req, plan.now)
 	if err != nil {
@@ -301,6 +353,9 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	if !bytes.Equal(before, after) || plan.ledger.Sum() != current.ledger.Sum() {
 		return result, errors.New("the collection, reserved dates or files changed since planning; run the import again")
 	}
+	if !current.HasChanges() {
+		return u.finishRecent(locked, req, paths, current, result)
+	}
 	ledger := current.ledger
 	apply := bridge.ReservedImportApplyRequest{DBDir: paths.dbDir, LibraryID: ledger.LibraryID, FolderPrefix: paths.target}
 	for _, row := range current.expected {
@@ -309,11 +364,12 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	for _, window := range current.windows {
 		apply.Windows = append(apply.Windows, bridge.ReservedImportWindow(window))
 	}
+	// Content IDs of the rows this run finds or writes, by SoundCloud ID.
+	landed := map[string]string{}
 	for _, row := range current.Rows {
 		switch row.Outcome {
 		case sourceimport.OutcomeRecover:
-			slot := ledger.Find(row.SoundCloudID)
-			slot.State, slot.ContentID = sourceimport.SlotImported, row.ContentID
+			landed[row.SoundCloudID] = row.ContentID
 		case sourceimport.OutcomeImport:
 			slot := ledger.Find(row.SoundCloudID)
 			if err := slot.Bind(*row.File); err != nil {
@@ -325,11 +381,23 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	if err := checkLibraryLinks(paths.dbDir); err != nil {
 		return result, err
 	}
+	if req.Analyse && len(apply.Rows) > 0 {
+		// Find a broken analysis setup before anything is written.
+		if err := (RekordboxSourceImportRequest{Config: req.Config}).validateAnalysisOptions(); err != nil {
+			return result, err
+		}
+		if u.Analysis.RunAnalyser == nil {
+			if _, err := resolveAnalyser(""); err != nil {
+				return result, err
+			}
+		}
+	}
 	if err := ledger.Save(paths.ledger); err != nil {
 		return result, fmt.Errorf("save reserved dates: %w", err)
 	}
+	current.ledger = ledger
 	if len(apply.Rows) == 0 {
-		return result, nil
+		return u.finishImport(locked, req, paths, current, result, landed)
 	}
 	client, err := u.likesBridge(ctx, req.Config)
 	if err != nil {
@@ -362,14 +430,47 @@ func (u RekordboxLikesImportUseCase) Apply(ctx context.Context, req RekordboxLik
 	}
 	result.Imported = len(resp.Rows)
 	for _, row := range resp.Rows {
-		slot := ledger.Find(row.Key)
-		slot.State, slot.ContentID = sourceimport.SlotImported, row.ContentID
+		landed[row.Key] = row.ContentID
 	}
-	if err := ledger.Save(paths.ledger); err != nil {
-		return result, fmt.Errorf("import committed; the next run will recover its record: %w", err)
+	if result, err = u.finishImport(locked, req, paths, current, result, landed); err != nil || !result.Analysis.keepsLibrary() {
+		return result, err // Keep every older backup.
 	}
 	prune := playlistsync.PruneBackups(paths.backupFolder, paths.dbDir, result.BackupPath)
 	result.BackupPrune = &prune
+	return result, nil
+}
+
+// finishImport records the landed rows as imported, then finishes a recent run.
+// With analysis the record waits: an aborted analysis can need the backup from
+// before the import, which removes the rows. Their slots then stay reserved with
+// their file and UUID, so the next run imports them again or recovers them.
+func (u RekordboxLikesImportUseCase) finishImport(ctx context.Context, req RekordboxLikesImportRequest, paths likesImportPaths, plan RekordboxLikesImportPlan, result RekordboxLikesImportResult, landed map[string]string) (RekordboxLikesImportResult, error) {
+	for id, contentID := range landed {
+		slot := plan.ledger.Find(id)
+		slot.State, slot.ContentID = sourceimport.SlotImported, contentID
+	}
+	save := func() error {
+		if len(landed) == 0 {
+			return nil
+		}
+		if err := plan.ledger.Save(paths.ledger); err != nil {
+			return fmt.Errorf("import committed; the next run will recover its record: %w", err)
+		}
+		return nil
+	}
+	if !req.Analyse {
+		if err := save(); err != nil {
+			return result, err
+		}
+	}
+	result, err := u.finishRecent(ctx, req, paths, plan, result)
+	if err != nil || !req.Analyse || result.Analysis.Status == LikesAnalysisAborted {
+		return result, err
+	}
+	if err := save(); err != nil {
+		result.Receipts = nil // Nothing durable backs them yet.
+		return result, err
+	}
 	return result, nil
 }
 

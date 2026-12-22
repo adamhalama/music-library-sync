@@ -16,7 +16,11 @@ import (
 	"github.com/jaa/update-downloads/internal/fileops"
 )
 
-const configVersion = 1
+const (
+	configVersion = 1
+	minMaxPages   = 1
+	maxMaxPages   = 20
+)
 
 type settings struct {
 	Version         int             `json:"version"`
@@ -27,15 +31,17 @@ type settings struct {
 	TransferMode    string          `json:"transferMode,omitempty"` // Omitted by default, which keeps old revisions valid.
 	Batch           bool            `json:"batch,omitempty"`
 	PriorHoldingDir string          `json:"priorHoldingDir,omitempty"`
+	MaxPages        int             `json:"maxPages,omitempty"` // Omitted or 0 preserves single-page behavior and revisions.
 	History         historySettings `json:"history"`
 }
 
 type historySettings struct {
-	StateFile      string   `json:"stateFile"`
-	ArchiveFile    string   `json:"archiveFile"`    // "" states that the source has none.
-	VerifiedRecord *bool    `json:"verifiedRecord"` // Whether <stateFile>.verified.json must exist.
-	ApprovalFiles  []string `json:"approvalFiles"`  // Approvals kept away from the state file.
-	LibraryRoots   []string `json:"libraryRoots"`
+	ExistingLibrary string   `json:"existingLibrary,omitempty"` // Read-only duplicate check for a separate, initially empty batch destination.
+	StateFile       string   `json:"stateFile"`
+	ArchiveFile     string   `json:"archiveFile"`    // "" states that the source has none.
+	VerifiedRecord  *bool    `json:"verifiedRecord"` // Whether <stateFile>.verified.json must exist.
+	ApprovalFiles   []string `json:"approvalFiles"`  // Approvals kept away from the state file.
+	LibraryRoots    []string `json:"libraryRoots"`
 }
 
 var (
@@ -85,12 +91,25 @@ func loadConfig(path string) (settings, error) {
 		return c, errors.New("batch mode does not support history.verifiedRecord")
 	}
 	var raw struct {
-		History map[string]json.RawMessage `json:"history"`
+		MaxPages json.RawMessage            `json:"maxPages"`
+		History  map[string]json.RawMessage `json:"history"`
 	}
 	if json.Unmarshal(data, &raw) != nil || raw.History["archiveFile"] == nil || bytes.Equal(raw.History["archiveFile"], []byte("null")) {
 		return c, errors.New("history.archiveFile is required, use \"\" if the source has no archive")
 	}
+	if bytes.Equal(bytes.TrimSpace(raw.MaxPages), []byte("null")) {
+		return c, fmt.Errorf("maxPages must be an integer between %d and %d", minMaxPages, maxMaxPages)
+	}
+	if _, err := effectiveMaxPages(c); err != nil {
+		return c, err
+	}
 	dirs := append([]string{c.HoldingDir}, h.LibraryRoots...)
+	if h.ExistingLibrary != "" {
+		if !c.Batch || within(h.ExistingLibrary, h.LibraryRoots[0]) || within(h.LibraryRoots[0], h.ExistingLibrary) {
+			return c, errors.New("existingLibrary requires a separate batch library")
+		}
+		dirs = append(dirs, h.ExistingLibrary)
+	}
 	if c.PriorHoldingDir != "" {
 		dirs = append(dirs, c.PriorHoldingDir)
 	}
@@ -110,6 +129,9 @@ func loadConfig(path string) (settings, error) {
 		}
 	}
 	separate := append([]string{filepath.Dir(h.StateFile)}, h.LibraryRoots...)
+	if h.ExistingLibrary != "" {
+		separate = append(separate, h.ExistingLibrary)
+	}
 	for _, file := range append([]string{h.ArchiveFile}, h.ApprovalFiles...) {
 		if file != "" {
 			separate = append(separate, filepath.Dir(file))
@@ -287,7 +309,7 @@ func uniqueKeys(d *json.Decoder) error {
 func readSelection(in io.Reader, batch bool) (revision string, ids []string, err error) {
 	limit := int64(4096)
 	if batch {
-		limit = 64 << 10
+		limit = 256 << 10
 	}
 	data, err := io.ReadAll(io.LimitReader(in, limit+1))
 	var s struct {

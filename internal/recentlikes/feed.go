@@ -118,10 +118,15 @@ func (j *job) status(h history, t track, claimed bool) string {
 	return "new"
 }
 
-// list validates the newest page of Likes as a whole. The revision covers
-// every entry with its real position, the configuration and the history.
+// list validates Likes pages until the configured cutoff track is found. The
+// revision covers every observed entry with its real position, the
+// configuration and the history.
 func (j *job) list(ctx context.Context) (listing, error) {
 	var out listing
+	maxPages, err := effectiveMaxPages(j.cfg)
+	if err != nil {
+		return out, err
+	}
 	h, err := loadHistory(j.cfg)
 	if err != nil {
 		return out, err
@@ -137,20 +142,7 @@ func (j *job) list(ctx context.Context) (listing, error) {
 	if err := j.openGuest(ctx); err != nil {
 		return out, err
 	}
-	var page struct {
-		Collection []like `json:"collection"`
-		Next       string `json:"next_href"`
-	}
-	query := url.Values{"limit": {strconv.Itoa(pageSize)}, "linked_partitioning": {"1"}, "offset": {"0"}}
-	if err := j.api(ctx, "/users/"+j.cfg.UserID+"/likes", query, &page); err != nil {
-		return out, fmt.Errorf("read Likes: %w", err)
-	}
-	for _, l := range page.Collection {
-		if l.Track != nil {
-			j.forMode(l.Track)
-		}
-	}
-	cutoff, err := checkPage(page.Collection, j.cfg.CutoffTrackID)
+	fetched, err := j.fetchLikesUntilCutoff(ctx, maxPages)
 	if err != nil {
 		return out, err
 	}
@@ -174,7 +166,10 @@ func (j *job) list(ctx context.Context) (listing, error) {
 		out.readyDigests[prior.id] = prior.sha256
 		readyList = append(readyList, readyDigest{ID: prior.id, SHA256: prior.sha256})
 	}
-	for _, l := range page.Collection[:cutoff] {
+	for _, l := range fetched.all[:fetched.cutoff] {
+		if l.Track != nil {
+			out.window = append(out.window, l.Track.id())
+		}
 		if l.Track == nil || h.ids[l.Track.id()] {
 			continue
 		}
@@ -195,7 +190,12 @@ func (j *job) list(ctx context.Context) (listing, error) {
 			Title: t.Title, Artist: t.User.Username, Duration: max(t.Duration, 0), Status: j.status(h, t, trackClaimed),
 		})
 	}
-	revInput := []any{j.cfg, h.digest, page.Collection, page.Next != "", out.rows}
+	var revInput []any
+	if len(fetched.pages) == 1 {
+		revInput = []any{j.cfg, h.digest, fetched.pages[0].Collection, fetched.pages[0].HasNext, out.rows}
+	} else {
+		revInput = []any{j.cfg, h.digest, fetched.pages, out.rows}
+	}
 	if len(readyList) > 0 {
 		revInput = append(revInput, readyList)
 	}
@@ -205,50 +205,6 @@ func (j *job) list(ctx context.Context) (listing, error) {
 	}
 	out.revision = fmt.Sprintf("%x", sha256.Sum256(data))
 	return out, nil
-}
-
-// checkPage returns the index of the cutoff track.
-func checkPage(likes []like, cutoff string) (int, error) {
-	if len(likes) > pageSize {
-		return 0, errors.New("the Likes page is larger than requested")
-	}
-	seen := map[uint64]bool{}
-	found := -1
-	var previous time.Time
-	for i, l := range likes {
-		at, err := time.Parse(time.RFC3339, l.CreatedAt)
-		if err != nil || i > 0 && at.After(previous) {
-			return 0, errors.New("the Likes page is not ordered newest first")
-		}
-		tied := i > 0 && at.Equal(previous)
-		previous = at
-		if l.Kind != "like" || (l.Track == nil) == (l.Playlist == nil) {
-			return 0, errors.New("the Likes page contains an unknown entry")
-		}
-		if l.Playlist != nil {
-			if l.Playlist.Kind != "playlist" {
-				return 0, errors.New("the Likes page contains an unknown entry")
-			}
-			continue
-		}
-		if err := l.Track.check(); err != nil {
-			return 0, err
-		}
-		if seen[l.Track.ID] {
-			return 0, errors.New("the Likes page repeats a track")
-		}
-		seen[l.Track.ID] = true
-		if l.Track.id() == cutoff {
-			if tied {
-				return 0, errors.New("another Like has the same time as the cutoff track")
-			}
-			found = i
-		}
-	}
-	if found < 0 {
-		return 0, errors.New("the cutoff track is not in the newest page of Likes")
-	}
-	return found, nil
 }
 
 // openGuest takes the public web client ID and checks that the configured

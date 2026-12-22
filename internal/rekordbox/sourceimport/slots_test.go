@@ -1,6 +1,7 @@
 package sourceimport
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -36,5 +37,21 @@ func TestReserveSkipsTakenDatesAndRepeatedLocalHour(t *testing.T) {
 		if err := fresh.Reserve(approval, Collection{}, engine.VerifiedLikes{}, at, loc); (err == nil) != ok || !ok && len(fresh.Batches) != 0 {
 			t.Fatalf("%s: %v", at, err)
 		}
+	}
+}
+
+// Ledgers written before recent batches existed must keep their exact bytes.
+func TestApprovalLedgerEncodingIsUnchanged(t *testing.T) {
+	a := engine.LikesApproval{Version: 1}
+	data, err := json.Marshal(SlotBatch{Approval: &a, Slots: []Slot{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"approval":{"version":1,"sourceId":"","url":"","library":"","revision":"","feed":null,"tracks":null,"digest":""},"slots":[]}`
+	if string(data) != want {
+		t.Fatalf("%s", data)
+	}
+	if (SlotLedger{}).validBatch(SlotBatch{}) || (SlotLedger{}).validBatch(SlotBatch{Approval: &a, Recent: &engine.RecentBatch{}}) {
+		t.Fatal("accepted a batch without exactly one selection")
 	}
 }

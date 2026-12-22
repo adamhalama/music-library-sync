@@ -161,6 +161,7 @@ without symlinks, and spelled as they are on disk.
 | `cutoffTrackId` | Numeric ID of a liked track, in quotes. It must appear exactly once on the newest page. Only later Likes are considered. |
 | `holdingDir` | Existing empty folder with mode `700`, separate from the library and all history folders. |
 | `transferMode` | Omit it for original files only, or use `"scdl"` for [scdl mode](#scdl-mode), which does not allow `%`, `$`, a backslash or control characters in `holdingDir`. |
+| `maxPages` | Optional integer from `1` to `20`, for batch mode with `"transferMode": "scdl"` only. Omit it or use `0` to read only the newest page of up to 100 Likes. Higher values read consecutive Likes pages for the same guest profile until `cutoffTrackId` is found or the page limit is reached. |
 | `history.stateFile` | The source's real `.scdl` file. Every ID in it counts as downloaded, even without a path or a verified record. |
 | `history.archiveFile` | The source's yt-dlp archive, or `""` if it has none. |
 | `history.verifiedRecord` | `true` if `<stateFile>.verified.json` must exist. If the file exists, it is always checked. Its pending files count as downloaded. |
@@ -189,11 +190,24 @@ udl-recent-likes --config /absolute/batch.json library discover soundcloud-likes
 udl-recent-likes --config /absolute/batch.json library publish soundcloud-likes --selection-stdin --recent-batch
 ```
 
-Discovery checks the latest page of up to 100 Likes. The configured cutoff
-must be on that page. It skips playlists and history IDs. Review the rows and
-pass the revision and the unique IDs of the chosen `new` rows on stdin.
-Publication rechecks the listing and the selected tracks under the source lock.
-A changed listing requires a fresh selection.
+By default, discovery checks the latest page of up to 100 Likes and requires
+the configured `cutoffTrackId` to appear on that page. To cover gaps larger
+than 100 Likes, set `"maxPages"` (an integer from `1` to `20`) in the batch
+configuration; omitting it or setting `0` keeps the single-page default of `1`.
+When `maxPages` is greater than `1`, discovery and publication follow
+SoundCloud's Likes pagination only for the same guest profile and user ID until
+the exact configured `cutoffTrackId` is found or `maxPages` is reached.
+Malformed, unexpected, repeated, cyclic, ambiguous or changing pages and
+missing cutoffs are refused.
+
+Discovery skips playlists and history IDs, numbers the visible rows densely
+from 1 newest first across all traversed pages, and leaves skipped or
+unselected tracks available on subsequent runs without moving the cutoff.
+Review the rows and pass the revision and the unique IDs of the chosen `new`
+rows on stdin. The revision covers the configuration, history, every observed
+slot across the traversed pages and the visible rows. Publication rechecks the
+listing and the selected tracks under the source lock; a changed listing
+requires a fresh selection.
 
 The worker records the selection under `holdingDir/batch/selections` before
 transferring tracks oldest first. Each commit intent is bound to its exact
@@ -248,3 +262,30 @@ adapter and file checks without testing SoundCloud or real stream extraction.
 The build uses a Go overlay to replace `internal/recentlikes/transport.go`. Use
 the generated executable with these fixtures. The normal executable uses live
 addresses and has no option for changing them.
+
+## Deliver confirmed batches to a Mac
+
+Use a private batch history and a dedicated, initially empty library root
+outside any directory where a mirror can delete files. To check for copies in
+a previous library, set `history.existingLibrary` to that separate, populated
+directory. Keep the prior history as the starting point. The worker checks
+that library for conflicts without publishing to it.
+
+The following commands use the same source lock as publication. Run them
+as the worker account through a trusted transport. None contacts SoundCloud.
+
+```sh
+udl-recent-likes --config "$config" handoff manifest
+udl-recent-likes --config "$config" handoff catalog
+udl-recent-likes --config "$config" handoff file "$id" "$sha256" > "$new_temporary_file"
+udl-recent-likes --config "$config" handoff ack < "$receipt"
+```
+
+The manifest keeps every frozen batch, including failed selections. Only
+committed files with matching history can be read. The catalog adds track
+labels and Mac receipts for the private Studio indexer. A file request takes
+a provider ID and the expected digest. The receiver checks the size and
+digest again before placing the file. The Mac acknowledges receipt first and
+adds the imported row's UUID digest after a guarded import. See the
+[Mac helper](../../deploy/phone-likes/MAC.md) and
+[import and recovery guide](../../docs/recent-import.md).
