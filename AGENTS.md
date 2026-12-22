@@ -82,3 +82,4 @@ We are building this together. When you learn something non-obvious, add it here
 - macOS `F_GETPATH` returns a path's stored spelling, but can report another name for a hard-linked file. Use it on directories only.
 - A Rekordbox helper outlives a killed `udl`. Pass the context from `engine.LockSourceState` to the bridge call that writes, so the helper inherits the lock.
 - SQLite keeps the WAL beside the resolved `master.db`, so a snapshot of a symlinked library must copy the WAL from the target's folder.
+- The scdl adapter reads the user's `scdl.cfg`, `SCDL_CLIENT_ID` and Keychain from the `udl` process, not only from the environment it gives to scdl. To isolate a run, replace the process environment before `BuildExecSpec` and set a guest `SCDL_CLIENT_ID`, which prevents the Keychain lookup. Python also uses the macOS proxy settings unless `NO_PROXY=*` is set.
