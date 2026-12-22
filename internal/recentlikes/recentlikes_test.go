@@ -573,6 +573,16 @@ func TestPublishRefusesStaleOrIneligibleSelection(t *testing.T) {
 }
 
 func TestRefusedAddressKeepsTheTransferAvailable(t *testing.T) {
+	// Rejected addresses must reach the provider check without decoding audio.
+	// Satisfy the executable lookup even on hosts without FFmpeg installed.
+	bin := t.TempDir()
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+
 	for name, link := range map[string]string{
 		"insecure": "http://cf-media.sndcdn.com/original", "other host": "https://example.com/original",
 		"lookalike": "https://evilsndcdn.com/original", "suffix": "https://cf-media.sndcdn.com.example.com/original",
@@ -583,8 +593,9 @@ func TestRefusedAddressKeepsTheTransferAvailable(t *testing.T) {
 			f := newFixture(t)
 			f.link = link
 			_, revision := f.discover()
-			if _, _, code := f.publish(revision, "907"); code == 0 || f.transfers() != 0 || f.exists("holding/claim.json") {
-				t.Fatal("unsafe address was used")
+			_, errOut, code := f.publish(revision, "907")
+			if code == 0 || !strings.Contains(errOut, "unexpected download address") || f.transfers() != 0 || f.exists("holding/claim.json") {
+				t.Fatalf("code %d, error %s, requests %v", code, errOut, f.requests)
 			}
 		})
 	}
