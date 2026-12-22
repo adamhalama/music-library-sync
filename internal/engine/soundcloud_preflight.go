@@ -23,9 +23,10 @@ import (
 )
 
 type soundCloudRemoteTrack struct {
-	ID    string
-	Title string
-	URL   string
+	ID     string
+	Title  string
+	Artist string
+	URL    string
 }
 
 type SoundCloudLocalFile struct {
@@ -209,7 +210,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 		// JSON keeps tabs and newlines in titles from shifting the verification
 		// fields. The tab form remains the compatibility format for ordinary
 		// enumeration callers.
-		template = "%(.{id,title,webpage_url,ie_key})j"
+		template = "%(.{id,title,artist,uploader,webpage_url,ie_key})j"
 	}
 	args := []string{
 		"--ignore-config",
@@ -339,6 +340,8 @@ func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, b
 		var row struct {
 			ID           string `json:"id"`
 			Title        string `json:"title"`
+			Artist       string `json:"artist"`
+			Uploader     string `json:"uploader"`
 			URL          string `json:"webpage_url"`
 			IEKey        string `json:"ie_key"`
 			ExtractorKey string `json:"extractor_key"`
@@ -347,7 +350,10 @@ func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, b
 			complete = false
 			continue
 		}
-		tracks = append(tracks, soundCloudRemoteTrack{ID: row.ID, Title: row.Title, URL: row.URL})
+		if row.Artist == "" {
+			row.Artist = row.Uploader
+		}
+		tracks = append(tracks, soundCloudRemoteTrack{ID: row.ID, Title: row.Title, Artist: row.Artist, URL: row.URL})
 		_, duplicate := seen[row.ID]
 		id, err := strconv.ParseUint(row.ID, 10, 64)
 		if duplicate || err != nil || id == 0 || row.IEKey != "Soundcloud" && row.ExtractorKey != "Soundcloud" {

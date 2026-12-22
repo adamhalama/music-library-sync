@@ -305,3 +305,115 @@ launchctl bootout "gui/$(id -u)" "$plist"
 Each machine keeps its own download state. `ignoreDelete` can leave Syncthing showing an out-of-sync state after a one-sided delete until the trees converge. A delete racing with an edit can leave a conflict copy. Case-only macOS renames can need a temporary intermediate name in the regular share. Append-only paths must retain their existing names.
 
 The opt-in test `scripts/library-sync/two-folder-test.sh` downloads a pinned Syncthing release, checks its SHA-256 against the release checksum list, and uses throwaway local roots. It needs Go, Python 3, Bash, `curl`, `jq`, and `shasum`. Set `SYNCTHING_VERSION` to test another release.
+
+## Choose tracks before downloading
+
+For a dedicated Spotify playlist or SoundCloud Likes source, run
+`udl --config /absolute/config.yaml library discover <source-id>`. Each line
+of stdout is a JSON event. A `row` gives the original one-based position,
+provider ID as a string, title, artist, duration in milliseconds and status.
+Only the first `new` occurrence of an ID is selectable. The phone selection
+flow marks tracks over 20 minutes as `long` on both services. Exactly 20
+minutes is eligible. A missing duration is zero. Existing tracks are
+`present`, later occurrences are `repeat`, and unresolved tracks are
+`unknown`. Discovery reads metadata without downloading, tagging or scanning.
+SoundCloud requires a track-only listing and an independent count. A liked
+set invalidates discovery even if the total matches.
+
+Wait for a `complete` event with the matching row count and a successful exit.
+After the user confirms, run
+`udl --config /absolute/config.yaml library publish <source-id> --selection-stdin`
+and send one JSON object with the opaque `revision` from that event and a
+nonempty `ids` array of unique selected strings. Close stdin. The worker
+rechecks the complete listing under the source lock before transferring
+anything. Fetch again if the revision changed.
+
+Each selected ID emits `starting` and `finished` progress events on stderr.
+Between them, `downloading` events report `bytes` as the observed size of
+a single staged audio file, including any tags already written. On macOS
+and Linux the worker samples every 250 ms for up to 2,400 ticks and once
+at downloader exit. Ambiguous files and sidecars contribute no samples.
+A stall produces no new sample. A fast transfer may have just one.
+The worker omits `totalBytes` until the verified size agrees with the
+measurement. A `finished` outcome is `success`, `failed`, `skipped` or
+`present`. Spotify finishes staging before the batch is published, so only
+the final stdout result establishes publication and playback. It retains all
+original positions for the selected IDs, including repeats.
+
+The caller keeps source-specific choices and persistent skips. Omitting an
+ID never deletes a recording. The separate `library publish <source-id>`
+command without the flag processes the entire source. Never use it as a
+fallback for a selection.
+
+To retry playback after an interrupted or failed scan, fetch metadata again.
+Run `udl --config /absolute/config.yaml library retry-playback <source-id>`
+with the same stdin format, selecting only `present` IDs. The worker requires
+a verified publication record and checks the exact destination bytes before
+scanning. It never downloads, tags or installs files. A track whose publication
+was interrupted before its state row committed can still appear as `new`.
+Selecting it for publication recovers a matching linked file without another
+download.
+
+For SoundCloud Likes, the private verified publication record alongside state
+(`<state-file>.verified.json`) stores an `order` array of known SoundCloud IDs
+in newest-first feed order. The worker derives relative order only from a
+complete verified Likes listing after selection validation, never from download
+completion, `.scdl` append order, dates or numeric IDs. The `.scdl` state file
+remains authoritative for committed tracks; `order` is not evidence of success
+and may include an in-flight intent alongside `files` until it commits or is
+cleared, so readers filter `order` by `.scdl` for committed Likes. Previously
+ordered IDs absent from the current listing remain in a stable tail preserving
+their prior relative order, while legacy recorded IDs that have never been
+observed in a verified listing stay omitted from `order` until observed.
+Discovery, playback retries, stale selections and invalid listings never write
+the record, and malformed `order` values are rejected.
+
+### Save approved Likes for a Rekordbox import
+
+Add `--save-approval` to a SoundCloud Likes selection to keep a private record
+of what was approved:
+
+```sh
+udl --config /absolute/config.yaml library publish soundcloud-likes --selection-stdin --save-approval
+```
+
+After the selection matches the complete verified listing, and before any
+transfer, the worker writes
+`<state-file>.<digest>.approval.json` in the state directory. It holds the
+source URL, library root, revision, the whole feed in its original order, and
+the approved IDs with their positions. IDs that later fail to download are
+included. The worker emits
+`{"digest":"...","sourceId":"soundcloud-likes","type":"approval"}` on stderr
+before the progress events. The stdout result does not change.
+
+The file has mode `0600` and its name contains its digest. The worker reuses an
+identical file, syncing it to disk again, and refuses any other entry at that
+path, including a symlink. If it cannot save the approval, it transfers nothing.
+Without the flag no approval is written, and a later selection cannot recreate
+an earlier one.
+
+If the source has no `.scdl` state or `.verified.json` record yet, the worker
+also creates empty ones with the approval, tied to the same URL and library.
+Dates can then be reserved even if every transfer fails. Existing files are not
+changed.
+
+Copy three files to the machine that runs Rekordbox, over a connection you
+trust such as SSH:
+
+1. The approval, to any private folder outside the music library.
+2. The worker's `.scdl` state file, to the `state_file` path of the
+   `soundcloud-likes` source there.
+3. The `.verified.json` file beside it, to the same folder. Copy it after the
+   `.scdl` file so that it covers every committed row.
+
+Use a dedicated configuration there, with its own `state_dir` and the folder that
+receives the worker's files as `target_dir`. Do not copy over the state of a
+source that this machine downloads itself, because that would lose its download
+history.
+
+Copy files 2 and 3 again whenever new tracks arrive. Then follow
+[Import approved Likes at reserved dates](../readme.md#import-approved-likes-at-reserved-dates).
+
+The digest identifies a batch and detects damage. It does not prove who made the
+file: anyone who can write to these private folders can create a valid one.
+Protecting the copy is the job of the connection and the folder permissions.

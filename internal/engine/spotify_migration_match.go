@@ -29,8 +29,9 @@ type spotifyMigrationTags struct {
 }
 
 type spotifyMigrationLocal struct {
-	Path string
-	ID   string
+	Packets uint32
+	Path    string
+	ID      string
 	spotifyMigrationTags
 }
 
@@ -81,10 +82,14 @@ func scanSpotifyMigrationMedia(ctx context.Context, root string, read spotifyMig
 }
 
 func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigrationLocal, error) {
+	return probeSpotifyTags(ctx, path)
+}
+
+func probeSpotifyTags(ctx context.Context, path string, inputArgs ...string) (spotifyMigrationLocal, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(probeCtx, "ffprobe", "-v", "error", "-protocol_whitelist", "file",
-		"-show_entries", "format=duration:format_tags:stream_tags", "-of", "json", path)
+	args := append([]string{"-v", "error", "-protocol_whitelist", "file"}, inputArgs...)
+	cmd := exec.CommandContext(probeCtx, "ffprobe", append(args, "-show_entries", "format=duration:format_tags:stream_tags:stream=nb_read_packets", "-of", "json", path)...)
 	payload, err := cmd.Output()
 	if err != nil {
 		return spotifyMigrationLocal{}, fmt.Errorf("ffprobe: %w", err)
@@ -95,7 +100,8 @@ func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigratio
 			Tags     map[string]string `json:"tags"`
 		} `json:"format"`
 		Streams []struct {
-			Tags map[string]string `json:"tags"`
+			Packets uint32            `json:"nb_read_packets,string"`
+			Tags    map[string]string `json:"tags"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(payload, &probe); err != nil {
@@ -114,6 +120,9 @@ func readSpotifyMigrationTags(ctx context.Context, path string) (spotifyMigratio
 	local := spotifyMigrationLocal{spotifyMigrationTags: spotifyMigrationTags{
 		Title: tags["title"], Artist: tags["artist"], Duration: time.Duration(seconds * float64(time.Second)),
 	}}
+	if len(probe.Streams) == 1 {
+		local.Packets = probe.Streams[0].Packets
+	}
 	for _, key := range []string{"isrc", "tsrc", "----:spotdl:isrc"} {
 		if local.ISRC = normalizeMigrationISRC(tags[key]); local.ISRC != "" {
 			break

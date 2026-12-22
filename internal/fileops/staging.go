@@ -3,6 +3,9 @@ package fileops
 import (
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // IsStagingDirName identifies private udl directories that library scans skip.
@@ -19,4 +22,9 @@ func IsInStagingDir(path string) bool {
 			return false
 		}
 	}
+}
+
+// ComparisonKey detects names that collide across case and Unicode forms.
+func ComparisonKey(path string) string {
+	return norm.NFC.String(cases.Fold().String(norm.NFC.String(path)))
 }

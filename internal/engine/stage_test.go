@@ -727,7 +727,7 @@ func TestDownloadSourceLockSurvivesParentCloseWhileSubprocessRuns(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	inheritSourceLock(context.WithValue(context.Background(), sourceLockContextKey{}, lock.inherited), cmd)
+	InheritSourceLock(context.WithValue(context.Background(), sourceLockContextKey{}, lock.inherited), cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

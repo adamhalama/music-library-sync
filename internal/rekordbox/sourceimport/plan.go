@@ -30,6 +30,9 @@ const (
 	StatusFileMissing = "file_missing"
 	// StatusDuplicatePath rows point at a file an earlier row already uses.
 	StatusDuplicatePath = "duplicate_path"
+	// StatusReserved rows wait for their reserved Date Added and are not
+	// imported at a new one.
+	StatusReserved = "reserved"
 )
 
 // TimestampLayout is how created_at values travel between Go, the plan and the
@@ -69,6 +72,10 @@ type Input struct {
 	BackupDir      string
 	Tracks         []SourceTrack
 	Contents       []Content
+	// Reserved IDs keep a Date Added slot that only the reserved import may
+	// use. New-only imports also follow ReservedThrough.
+	Reserved        map[string]bool
+	ReservedThrough time.Time
 	// ImportTime anchors Date Added for new tracks after the last existing one.
 	ImportTime time.Time
 	// Step separates consecutive tracks; at least one second so the seconds
@@ -226,6 +233,8 @@ func BuildPlan(ctx context.Context, in Input) (Plan, error) {
 				row.Path = content.FolderPath
 				row.OldCreatedAt = FormatTimestamp(content.CreatedAt)
 				row.OldStockDate = content.StockDate
+			} else if in.Reserved[track.ID] {
+				row.Status = StatusReserved
 			} else {
 				row.Status = StatusImport
 				if in.TagReader == nil {
@@ -249,13 +258,26 @@ func BuildPlan(ctx context.Context, in Input) (Plan, error) {
 	}
 
 	if in.AppendOnly {
-		assignAppendOnlyTimeline(plan.Rows, in.Contents, in.ImportTime, in.Step, loc)
+		after := in.ImportTime
+		if in.ReservedThrough.After(after) {
+			after = in.ReservedThrough
+		}
+		assignAppendOnlyTimeline(plan.Rows, in.Contents, after, in.Step, loc)
 	} else {
 		assignTimeline(plan.Rows, in.Contents, in.ImportTime, in.Step, loc)
 	}
 	plan.Summary = summarize(plan.Rows)
 	plan.Summary.CollectionExisting = len(in.Contents)
 	plan.Summary.LocalNotRemote = in.LocalNotRemote
+	reserved := 0
+	for _, row := range plan.Rows {
+		if row.Status == StatusReserved {
+			reserved++
+		}
+	}
+	if reserved > 0 {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%d tracks have a reserved Date Added; import them with udl rekordbox import-likes", reserved))
+	}
 	for _, row := range plan.Rows {
 		if row.Tags != nil && row.Tags.Source == TagSourceFilename {
 			plan.Warnings = append(plan.Warnings, "new tracks get title/artist from filename fallback")

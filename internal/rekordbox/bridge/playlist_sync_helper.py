@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
+import stat
 import sys
 import unicodedata
 import uuid
@@ -261,6 +263,11 @@ def source_path_key(path: str) -> str:
     return nfc(os.path.realpath(path) if os.path.isabs(path) else path)
 
 
+def source_alias_key(path: str) -> str:
+    """Also join names that differ only in case, as the usual Mac volume does."""
+    return nfc(source_path_key(path).casefold())
+
+
 def source_folder_prefix(req: Dict[str, Any]) -> str:
     folder = str(req.get("folder_prefix") or "")
     if not folder:
@@ -306,7 +313,7 @@ def lookup_or_add(db: Rekordbox6Database, table, adder, name: str, cache: Dict[s
     return value
 
 
-def import_content(db: Rekordbox6Database, row: Dict[str, Any], cache: Dict[str, str]):
+def import_content(db: Rekordbox6Database, row: Dict[str, Any], cache: Dict[str, str], row_uuid: str = ""):
     path = Path(str(row["path"]))
     if not path.is_file():
         raise RuntimeError(f"file to import no longer exists: {path}")
@@ -338,16 +345,17 @@ def import_content(db: Rekordbox6Database, row: Dict[str, Any], cache: Dict[str,
     label_id = lookup_or_add(db, tables.DjmdLabel, db.add_label, tags.get("label"), cache)
     if label_id:
         kwargs["LabelID"] = label_id
-    return create_content(db, path, **kwargs)
+    return create_content(db, path, row_uuid, **kwargs)
 
 
-def create_content(db: Rekordbox6Database, path: Path, **kwargs: Any):
+def create_content(db: Rekordbox6Database, path: Path, row_uuid: str = "", **kwargs: Any):
     """Rekordbox6Database.add_content with text primary keys.
 
     pyrekordbox's add_content stores integer IDs while rows loaded from the
     database have text IDs; SQLAlchemy then cannot order a flush that updates
     both kinds (commit's USN bump touches every changed row). Rekordbox itself
     writes text, so the new row does too. Otherwise this matches add_content.
+    Only a reserved import supplies row_uuid.
     """
     path_string = str(path)
     file_type_name = path.suffix.lstrip(".").upper()
@@ -361,7 +369,7 @@ def create_content(db: Rekordbox6Database, path: Path, **kwargs: Any):
     today = datetime.date.today()
     content = tables.DjmdContent.create(
         ID=content_id,
-        UUID=str(uuid.uuid4()),
+        UUID=row_uuid or str(uuid.uuid4()),
         ContentLink=content_link.rb_local_usn,
         DateCreated=today,
         DeviceID=device.ID,
@@ -379,6 +387,19 @@ def create_content(db: Rekordbox6Database, path: Path, **kwargs: Any):
     db.add(content)
     db.flush()
     return content
+
+
+def read_back(db: Rekordbox6Database, row: Dict[str, Any], content_id: str) -> Dict[str, Any]:
+    stored = db.get_content(ID=content_id)
+    if stored is None:
+        raise RuntimeError(f"Rekordbox track {content_id} missing after commit")
+    return {
+        "key": str(row.get("key") or ""),
+        "content_id": str(stored.ID),
+        "path": str(stored.FolderPath or ""),
+        "created_at": format_utc(stored.created_at),
+        "stock_date": str(stored.StockDate or ""),
+    }
 
 
 def source_import_apply(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -460,21 +481,162 @@ def source_import_apply(req: Dict[str, Any]) -> Dict[str, Any]:
         db.flush()
         db.commit(autoinc=True)
 
-        results = []
-        for index, row in enumerate(rows):
-            key = str(row.get("key") or "")
-            stored = db.get_content(ID=content_ids[index])
-            if stored is None:
-                raise RuntimeError(f"Rekordbox track {content_ids[index]} missing after commit")
-            results.append(
-                {
-                    "key": key,
-                    "content_id": str(stored.ID),
-                    "path": str(stored.FolderPath or ""),
-                    "created_at": format_utc(stored.created_at),
-                    "stock_date": str(stored.StockDate or ""),
-                }
-            )
+        results = [read_back(db, row, content_ids[index]) for index, row in enumerate(rows)]
+        return {"rows": results}
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def library_state(db: Rekordbox6Database) -> Dict[str, Any]:
+    """The library ID and every track's place, read from the database itself.
+
+    Column queries bypass objects cached by the session.
+    """
+    ids = [str(value or "") for (value,) in db.query(tables.DjmdProperty.DBID).all()]
+    if len(ids) != 1 or not ids[0]:
+        raise RuntimeError("Rekordbox library has no single library ID")
+    table = tables.DjmdContent
+    contents = [
+        {
+            "id": str(content_id),
+            "uuid": str(row_uuid or ""),
+            "folder_path": str(folder or ""),
+            "created_at": format_utc(created),
+            "stock_date": str(stock or ""),
+        }
+        for content_id, row_uuid, folder, created, stock in db.query(
+            table.ID, table.UUID, table.FolderPath, table.created_at, table.StockDate
+        ).all()
+    ]
+    return {"library_id": ids[0], "contents": contents}
+
+
+def reserved_import_inspect(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Read a private copy, so planning never opens the selected library."""
+    from analysis_helper import library_copy
+
+    db_dir = Path(str(req["db_dir"])).expanduser().resolve()
+    prefix = source_alias_key(source_folder_prefix(req)).rstrip("/") + "/"
+    with library_copy(db_dir) as snapshot:
+        db = Rekordbox6Database(path=snapshot, db_dir=snapshot.parent)
+        try:
+            state = library_state(db)
+        finally:
+            db.close()
+    return {
+        "library_id": state["library_id"],
+        "contents": [row for row in state["contents"] if source_alias_key(row["folder_path"]).startswith(prefix)],
+        "taken": [row["created_at"] for row in state["contents"]],
+        "uuids": [row["uuid"] for row in state["contents"] if row["uuid"]],
+    }
+
+
+def verify_reserved_file(row: Dict[str, Any], prefix: str) -> None:
+    path = str(row["path"])
+    if not source_path_key(path).startswith(prefix) or source_path_key(path) != nfc(path):
+        raise RuntimeError(f"reserved import path is outside the source folder or a symlink: {path}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        digest = hashlib.sha256()
+        if stat.S_ISREG(info.st_mode):
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+        named = os.stat(path, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or (named.st_dev, named.st_ino, named.st_size) != (info.st_dev, info.st_ino, int(row["size"]))
+        or digest.hexdigest() != str(row["sha256"])
+    ):
+        raise RuntimeError(f"file differs from its verified size or digest: {path}")
+
+
+def check_reserved_import(db: Rekordbox6Database, req: Dict[str, Any], added: Dict[str, Dict[str, Any]]) -> None:
+    """Repeat every placement and file check. added maps this transaction's
+    content IDs to their request rows; it is empty before the first write."""
+    prefix = source_folder_prefix(req)
+    if prefix == "/":
+        raise RuntimeError("reserved source import needs a folder_prefix below the filesystem root")
+    alias_prefix = source_alias_key(prefix).rstrip("/") + "/"
+    state = library_state(db)
+    if state["library_id"] != str(req.get("library_id") or ""):
+        raise RuntimeError("reservations belong to another Rekordbox library")
+    contents = {row["id"]: row for row in state["contents"]}
+    expected = {str(row["id"]): row for row in req.get("expected") or []}
+    for content_id, row in expected.items():
+        if contents.get(content_id) != row:
+            raise RuntimeError(f"Rekordbox track {content_id} beside a reserved import changed since planning")
+    for content_id, row in added.items():
+        stored = contents.get(content_id)
+        if stored is None or any(
+            stored[key] != row[name]
+            for key, name in (("uuid", "uuid"), ("folder_path", "path"), ("created_at", "created_at"), ("stock_date", "stock_date"))
+        ):
+            raise RuntimeError(f"reserved import was not stored as planned: {row['path']}")
+
+    windows = [(str(window.get("after") or ""), str(window["through"])) for window in req["windows"]]
+    others = [row for content_id, row in contents.items() if content_id not in added]
+    for row in others:
+        created = row["created_at"]
+        if (
+            row["id"] not in expected
+            and any(after < created <= through for after, through in windows)
+            and source_alias_key(row["folder_path"]).startswith(alias_prefix)
+        ):
+            raise RuntimeError(f"Rekordbox track {row['id']} occupies a reserved Date Added range")
+    dates = {row["created_at"] for row in others}
+    paths = {source_alias_key(row["folder_path"]) for row in others}
+    uuids = {row["uuid"] for row in others}
+    for row in req["rows"]:
+        row_uuid = str(row.get("uuid") or "")
+        if not row_uuid or str(uuid.UUID(row_uuid)) != row_uuid:
+            raise RuntimeError("reserved import needs the row UUID saved with its reservation")
+        if row_uuid in uuids:
+            raise RuntimeError(f"reserved row UUID {row_uuid} is already in the Rekordbox collection")
+        uuids.add(row_uuid)
+        created = format_utc(parse_utc(row["created_at"]))
+        if created != row["created_at"] or not any(after < created <= through for after, through in windows):
+            raise RuntimeError("reserved Date Added is outside its approved batch")
+        datetime.date.fromisoformat(str(row["stock_date"]))
+        if created in dates:
+            raise RuntimeError(f"another track already has the reserved Date Added {created}")
+        path = source_alias_key(str(row["path"]))
+        if path in paths:
+            raise RuntimeError(f"{row['path']} is already in the Rekordbox collection")
+        dates.add(created)
+        paths.add(path)
+        verify_reserved_file(row, prefix)
+
+
+def reserved_import_apply(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Add approved tracks at their reserved Date Added in one transaction.
+
+    This is separate from source_import_apply, whose append-only guard stays
+    unconditional. It has no update action.
+    """
+    db_dir = Path(str(req["db_dir"])).expanduser().resolve()
+    rows = list(req.get("rows") or [])
+    db = Rekordbox6Database(path=db_dir / "master.db", db_dir=db_dir)
+    cache: Dict[str, str] = {}
+    added: Dict[str, Dict[str, Any]] = {}
+    try:
+        check_reserved_import(db, req, added)
+        for row in rows:
+            content = import_content(db, row, cache, str(row["uuid"]))
+            content.created_at = parse_utc(row["created_at"])
+            content.StockDate = str(row["stock_date"])
+            db.flush()
+            added[str(content.ID)] = row
+        # The flush holds SQLite's write lock, so nothing can change between
+        # this second check and the commit.
+        check_reserved_import(db, req, added)
+        db.commit(autoinc=True)
+        results = [read_back(db, row, content_id) for content_id, row in added.items()]
+        for result in results:
+            result["uuid"] = str(db.get_content(ID=result["content_id"]).UUID or "")
         return {"rows": results}
     except Exception:
         db.rollback()
@@ -497,6 +659,10 @@ def main() -> int:
             response = source_import_inspect(request["request"])
         elif op == "source_import_apply":
             response = source_import_apply(request["request"])
+        elif op == "reserved_import_inspect":
+            response = reserved_import_inspect(request["request"])
+        elif op == "reserved_import_apply":
+            response = reserved_import_apply(request["request"])
         elif op == "snapshot":
             from snapshot_helper import library_snapshot
             response = library_snapshot(str(request["db_dir"]), request.get("expected_schema"))

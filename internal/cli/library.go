@@ -1,15 +1,21 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/jaa/update-downloads/internal/adapters/deemix"
+	"github.com/jaa/update-downloads/internal/adapters/scdl"
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/exitcode"
 	"github.com/jaa/update-downloads/internal/librarysync"
 	"github.com/jaa/update-downloads/internal/output"
@@ -21,7 +27,7 @@ func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
 	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
-	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app))
+	group.AddCommand(newPhoneHandoffCommand(app), newPhoneLocalCommand(app, false), newPhoneLocalCommand(app, true), newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
 	return group
 }
 
@@ -359,4 +365,140 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")
 	return cmd
+}
+
+func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
+	discover := action == "discover"
+	retry := action == "retry-playback"
+	var selected, saveApproval, phone bool
+	command := &cobra.Command{
+		Use: action + " <source-id>", Short: "Publish verified downloads and report playback as JSON",
+		Args: libraryArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if app.Opts.DryRun || !cmd.Flags().Changed("config") || !filepath.IsAbs(app.Opts.ConfigPath) {
+				return withExitCode(exitcode.InvalidUsage, errors.New("library "+action+" requires an absolute --config and does not support --dry-run"))
+			}
+			if saveApproval && (!selected || args[0] != engine.LikesSourceID) {
+				return withExitCode(exitcode.InvalidUsage, errors.New("--save-approval requires --selection-stdin and the "+engine.LikesSourceID+" source"))
+			}
+			cfg, err := config.LoadPublicationConfig(app.Opts.ConfigPath)
+			if err != nil || cfg.Defaults.StateDir == "" {
+				return withExitCode(exitcode.InvalidConfig, errors.New("publication requires a dedicated configuration and state directory"))
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
+			defer stop()
+			syncer := engine.NewSyncer(map[string]engine.Adapter{"deemix": deemix.New(), "scdl": scdl.New()}, engine.NewSubprocessRunner(nil, io.Discard, io.Discard), nil)
+			var request *engine.PublicationRequest
+			if discover || retry || cmd.Flags().Changed("selection-stdin") {
+				if len(cfg.Sources) != 1 {
+					return withExitCode(exitcode.InvalidConfig, errors.New("expected one publication source"))
+				}
+				var revision string
+				var ids []string
+				events := app.IO.Out
+				if !discover {
+					if !retry && !selected {
+						return withExitCode(exitcode.InvalidUsage, errors.New("selection cannot be disabled"))
+					}
+					events = app.IO.ErrOut
+					revision, ids, err = readSelection(app.IO.In)
+					if err != nil {
+						return withExitCode(exitcode.InvalidUsage, errors.New("expected an explicit track selection"))
+					}
+				}
+				request, err = engine.NewPublicationRequest(cfg.Sources[0], revision, ids, events)
+				if err != nil {
+					return withExitCode(exitcode.InvalidUsage, err)
+				}
+				request.RetryPlayback = retry
+				request.SaveApproval = saveApproval
+			}
+			var result librarysync.Publication
+			if phone {
+				if retry || saveApproval || (!discover && !selected) || librarysync.ValidatePhoneConfig(cfg, args[0]) != nil {
+					return withExitCode(exitcode.InvalidConfig, errors.New("expected a dedicated phone source and explicit selection"))
+				}
+				release, errLock := lockPhone(cfg)
+				if errLock != nil {
+					return errLock
+				}
+				defer release()
+				if err = request.BindPhone(cfg, cfg.Sources[0]); err == nil {
+					result, err = librarysync.PublishPhone(ctx, cfg, args[0], syncer, request)
+				}
+				if err != nil && !errors.Is(err, engine.ErrDiscoveryChanged) {
+					return errors.New("phone source unavailable or history could not be verified")
+				}
+			} else {
+				result, err = librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
+			}
+			if err != nil {
+				// Provider errors can contain arbitrary lines. Keep them out of
+				// the selected transfer stream while preserving the exit code.
+				if selected {
+					if errors.Is(err, engine.ErrDiscoveryChanged) {
+						return engine.ErrDiscoveryChanged
+					}
+					return withExitCode(mapExitCode(libraryRunError(err)), errors.New("selected publication failed"))
+				}
+				return libraryRunError(err)
+			}
+			if discover {
+				return nil
+			}
+			return json.NewEncoder(app.IO.Out).Encode(result)
+		},
+	}
+	if !retry {
+		command.Flags().BoolVar(&phone, "phone", false, "Use the selected phone source and verified Mac handoff")
+	}
+	if discover {
+		command.Short = "List track metadata and eligibility as NDJSON"
+	} else if retry {
+		command.Short = "Verify playback for existing tracks selected on stdin"
+	} else {
+		command.Flags().BoolVar(&selected, "selection-stdin", false, "Read a discovery revision and selected track IDs from stdin")
+		command.Flags().BoolVar(&saveApproval, "save-approval", false, "Save the approved Likes and their feed positions in the state directory before transferring")
+	}
+	return command
+}
+
+// Reject duplicate object keys as well as duplicate IDs. No partial parse can
+// authorize a transfer.
+func readSelection(in io.Reader) (string, []string, error) {
+	const limit = 1 << 20
+	invalid := errors.New("invalid selection")
+	data, err := io.ReadAll(io.LimitReader(in, limit+1))
+	if err != nil || len(data) > limit {
+		return "", nil, invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", nil, invalid
+	}
+	var revision string
+	var ids []string
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return "", nil, invalid
+		}
+		switch key {
+		case "revision":
+			if revision != "" || d.Decode(&revision) != nil || revision == "" {
+				return "", nil, invalid
+			}
+		case "ids":
+			if ids != nil || d.Decode(&ids) != nil || len(ids) == 0 {
+				return "", nil, invalid
+			}
+		default:
+			return "", nil, invalid
+		}
+	}
+	if _, err := d.Token(); err != nil || d.Decode(new(any)) != io.EOF || revision == "" || len(ids) == 0 {
+		return "", nil, invalid
+	}
+	return revision, ids, nil
 }

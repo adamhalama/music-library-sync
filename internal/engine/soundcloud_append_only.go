@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/fileops"
 	"github.com/jaa/update-downloads/internal/output"
 )
 
@@ -36,6 +37,20 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	ctx context.Context, cfg config.Config, source config.Source, adapter Adapter,
 	sourceForExec config.Source, preflight *SoundCloudPreflight,
 	tracks []soundCloudRemoteTrack, order DownloadOrder, opts SyncOptions,
+) sourceRunOutcome {
+	return s.runCheckedSoundCloudAppendOnly(ctx, cfg, source, adapter, sourceForExec, preflight, tracks, order, opts, nil)
+}
+
+type appendOnlyChecks struct {
+	pinned bool
+	watch  func(string) func()
+	verify func(string, soundCloudSyncEntry) error
+}
+
+func (s *Syncer) runCheckedSoundCloudAppendOnly(
+	ctx context.Context, cfg config.Config, source config.Source, adapter Adapter,
+	sourceForExec config.Source, preflight *SoundCloudPreflight,
+	tracks []soundCloudRemoteTrack, order DownloadOrder, opts SyncOptions, checks *appendOnlyChecks,
 ) (result sourceRunOutcome) {
 	var skipped []SoundCloudLongTrack
 	defer func() { result.SkippedLongTracks = skipped }()
@@ -57,7 +72,13 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	if err != nil {
 		return fail(err)
 	}
-	defer s.cleanupDownloadStage(source.ID, stage, appendOnlyStageSyncFile, appendOnlyStageArchiveFile)
+	defer func() {
+		// Once a private receipt can exist, its copy must survive even a
+		// transient archive, destination link or state write failure.
+		if checks == nil || !checks.pinned {
+			s.cleanupDownloadStage(source.ID, stage, appendOnlyStageSyncFile, appendOnlyStageArchiveFile)
+		}
+	}()
 	stageTarget := filepath.Join(stage.dir, "downloads")
 	if err := os.Mkdir(stageTarget, 0o700); err != nil {
 		return fail(err)
@@ -66,14 +87,30 @@ func (s *Syncer) runSoundCloudAppendOnly(
 	if err != nil {
 		return fail(err)
 	}
-	lockPath := statePath + ".append.lock"
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fail(fmt.Errorf("cannot lock source state %s (another append-only run or a stale lock): %w", lockPath, err))
-	}
-	defer os.Remove(lockPath)
-	if err := lock.Close(); err != nil {
-		return fail(err)
+	// A phone worker already holds the inherited source flock, including
+	// across child writes. A second exclusive-create lock would outlive a crash.
+	if checks == nil {
+		// The receiver pins interrupted writes beside the resolved record.
+		// Check under the source flock before taking the legacy lock, which
+		// may be beside a symlink to that record.
+		record, err := fileops.ResolveRecordPath(statePath)
+		if err != nil {
+			return fail(err)
+		}
+		if record != statePath {
+			if _, err := os.Lstat(record + ".append.lock"); !os.IsNotExist(err) {
+				return fail(fmt.Errorf("cannot lock source state %s.append.lock: check for a pending append before retrying", record))
+			}
+		}
+		lockPath := statePath + ".append.lock"
+		lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fail(fmt.Errorf("cannot lock source state %s (another append-only run or a stale lock): %w", lockPath, err))
+		}
+		defer os.Remove(lockPath)
+		if err := lock.Close(); err != nil {
+			return fail(err)
+		}
 	}
 	archivePath, err := resolveSoundCloudArchivePath(source, cfg.Defaults)
 	if err != nil {
@@ -145,7 +182,14 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		one.PlannedDownloadCount = 1
 		originalEmitter := s.Emitter
 		s.Emitter = soundCloudAppendTrackEmitter{originalEmitter}
+		var stop func()
+		if checks != nil {
+			stop = checks.watch(stageTarget)
+		}
 		outcome := s.runGenericAdapter(ctx, cfg, source, adapter, staged, &one, tracks[i:i+1], soundCloudStateSwap{}, order, opts)
+		if stop != nil {
+			stop()
+		}
 		s.Emitter = originalEmitter
 		skipped = append(skipped, outcome.SkippedLongTracks...)
 		if outcome.Succeeded != 1 {
@@ -177,8 +221,19 @@ func (s *Syncer) runSoundCloudAppendOnly(
 		if !ok {
 			return fail(fmt.Errorf("downloaded ID differs from planned ID %s", track.ID))
 		}
+		if checks != nil {
+			if len(stagedState.Entries) != 1 {
+				return fail(fmt.Errorf("expected a single staged SoundCloud record"))
+			}
+			if err := checks.verify(stageTarget, entry); err != nil {
+				return fail(err)
+			}
+		}
 		if err := publishAppendOnlySoundCloudTrack(stageTarget, stage.target, statePath, archivePath, entry); err != nil {
 			return fail(err)
+		}
+		if checks != nil {
+			checks.pinned = false
 		}
 		downloads := downloadStage{dir: stageTarget, target: stage.target}
 		sidecars, err := downloads.stagedFiles()
@@ -186,7 +241,7 @@ func (s *Syncer) runSoundCloudAppendOnly(
 			return fail(err)
 		}
 		for _, rel := range sidecars {
-			if isDownloadSidecar(rel) {
+			if checks == nil && isDownloadSidecar(rel) {
 				if _, err := downloads.publish(rel, rel); err != nil {
 					s.stageWarning(source.ID, err)
 				}
@@ -249,10 +304,17 @@ func publishAppendOnlySoundCloudTrack(stage, target, statePath, archivePath stri
 	if err := appendSoundCloudPreservingLines(archivePath, fmt.Sprintf("soundcloud %s\n", entry.ID)); err != nil {
 		return err
 	}
-	if _, err := staged.publish(name, name); err != nil {
+	if _, err := staged.linkStaged(name, name, nil); err != nil {
 		return err
 	}
-	return appendSoundCloudPreservingLines(statePath, fmt.Sprintf("soundcloud %s %s\n", entry.ID, publishedPath))
+	if err := fileops.SyncExisting(publishedPath); err != nil {
+		return err
+	}
+	if err := appendSoundCloudPreservingLines(statePath, fmt.Sprintf("soundcloud %s %s\n", entry.ID, publishedPath)); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(stage, name))
+	return nil
 }
 
 func appendSoundCloudPreservingLines(path, line string) error {

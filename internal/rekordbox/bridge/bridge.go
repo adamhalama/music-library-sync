@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/engine"
 )
 
 //go:embed playlist_sync_helper.py
@@ -121,7 +123,9 @@ type SourceImportInspectRequest struct {
 }
 
 type SourceImportContent struct {
-	ID         string `json:"id"`
+	ID string `json:"id"`
+	// UUID is filled in for reserved imports only.
+	UUID       string `json:"uuid"`
 	FolderPath string `json:"folder_path"`
 	// CreatedAt is UTC with milliseconds, e.g. 2026-09-19T14:10:27.120Z.
 	CreatedAt string `json:"created_at"`
@@ -178,6 +182,7 @@ type SourceImportApplyRequest struct {
 type SourceImportAppliedRow struct {
 	Key       string `json:"key"`
 	ContentID string `json:"content_id"`
+	UUID      string `json:"uuid,omitempty"` // reserved imports only
 	Path      string `json:"path"`
 	CreatedAt string `json:"created_at"`
 	StockDate string `json:"stock_date"`
@@ -196,6 +201,58 @@ func (c Client) SourceImportInspect(ctx context.Context, req SourceImportInspect
 func (c Client) SourceImportApply(ctx context.Context, req SourceImportApplyRequest) (SourceImportApplyResponse, error) {
 	var resp SourceImportApplyResponse
 	err := c.run(ctx, map[string]any{"op": "source_import_apply", "request": req}, &resp)
+	return resp, err
+}
+
+// ReservedImportInspectResponse describes the source folder and every Date
+// Added and track UUID already used in the library.
+type ReservedImportInspectResponse struct {
+	LibraryID string                `json:"library_id"`
+	Contents  []SourceImportContent `json:"contents"`
+	Taken     []string              `json:"taken"`
+	UUIDs     []string              `json:"uuids"`
+}
+
+// ReservedImportWindow is a Date Added range owned by one approved batch.
+// After is exclusive, Through inclusive.
+type ReservedImportWindow struct {
+	After   string `json:"after"`
+	Through string `json:"through"`
+}
+
+// ReservedImportRow carries the UUID saved with its reservation. The new row
+// is stored with it, so an interrupted import can be recognised.
+type ReservedImportRow struct {
+	Key       string            `json:"key"`
+	UUID      string            `json:"uuid"`
+	Path      string            `json:"path"`
+	SHA256    string            `json:"sha256"`
+	Size      int64             `json:"size"`
+	CreatedAt string            `json:"created_at"`
+	StockDate string            `json:"stock_date"`
+	Tags      *SourceImportTags `json:"tags"`
+}
+
+// ReservedImportApplyRequest can only add rows. The helper repeats every
+// placement and file check before writing and again before committing.
+type ReservedImportApplyRequest struct {
+	DBDir        string                 `json:"db_dir"`
+	LibraryID    string                 `json:"library_id"`
+	FolderPrefix string                 `json:"folder_prefix"`
+	Expected     []SourceImportContent  `json:"expected"`
+	Windows      []ReservedImportWindow `json:"windows"`
+	Rows         []ReservedImportRow    `json:"rows"`
+}
+
+func (c Client) ReservedImportInspect(ctx context.Context, req SourceImportInspectRequest) (ReservedImportInspectResponse, error) {
+	var resp ReservedImportInspectResponse
+	err := c.run(ctx, map[string]any{"op": "reserved_import_inspect", "request": req}, &resp)
+	return resp, err
+}
+
+func (c Client) ReservedImportApply(ctx context.Context, req ReservedImportApplyRequest) (SourceImportApplyResponse, error) {
+	var resp SourceImportApplyResponse
+	err := c.run(ctx, map[string]any{"op": "reserved_import_apply", "request": req}, &resp)
 	return resp, err
 }
 
@@ -239,6 +296,7 @@ func (c Client) run(ctx context.Context, payload map[string]any, out any) error 
 	}
 	cmd.Stdin = bytes.NewReader(body)
 	cmd.Env = c.env()
+	engine.InheritSourceLock(ctx, cmd)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
