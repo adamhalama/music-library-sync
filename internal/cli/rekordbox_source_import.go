@@ -29,6 +29,7 @@ type rekordboxImportSourceFlags struct {
 	AllowRunningOnCopy bool
 	Force              bool
 	NewOnly            bool
+	PhoneManifest      string
 }
 
 func newRekordboxImportSourceCommand(app *AppContext) *cobra.Command {
@@ -54,6 +55,9 @@ directory first.`),
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
+			if cmd.Flags().Changed("phone-manifest") && (flags.PhoneManifest == "" || !flags.NewOnly || flags.Genre != "" || flags.AllowRunningOnCopy || !flags.Analyse || !app.Opts.JSON || (!flags.Force && !app.Opts.DryRun)) {
+				return withExitCode(exitcode.InvalidUsage, fmt.Errorf("phone imports require a manifest, --new-only, --json, --analyse and --force or --dry-run, without genre or process overrides"))
+			}
 			cfg, err := loadConfig(app)
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
@@ -68,8 +72,8 @@ directory first.`),
 			cfg = configWithRekordboxSyncDefaults(cfg, rbCfg)
 
 			req := workflows.RekordboxSourceImportRequest{
-				Config:        cfg,
-				SourceID:      args[0],
+				Config:   cfg,
+				SourceID: args[0], PhoneManifest: flags.PhoneManifest,
 				DBDir:         flags.DBDir,
 				BackupDir:     flags.BackupDir,
 				PythonBin:     flags.PythonBin,
@@ -124,6 +128,7 @@ directory first.`),
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&flags.PhoneManifest, "phone-manifest", "", "Import only verified recordings received from the selected phone source")
 	cmd.Flags().StringVar(&flags.DBDir, "rekordbox-db-dir", "", "Rekordbox database directory containing master.db")
 	cmd.Flags().StringVar(&flags.BackupDir, "backup-dir", "", "Directory where the full Rekordbox backup is written before writing")
 	cmd.Flags().StringVar(&flags.PythonBin, "python-bin", "", "Python executable with pyrekordbox available; defaults to UDL's managed runtime")

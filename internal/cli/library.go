@@ -27,7 +27,7 @@ func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
 	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
-	group.AddCommand(newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
+	group.AddCommand(newPhoneHandoffCommand(app), newPhoneLocalCommand(app, false), newPhoneLocalCommand(app, true), newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
 	return group
 }
 
@@ -370,7 +370,7 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
 	discover := action == "discover"
 	retry := action == "retry-playback"
-	var selected, saveApproval bool
+	var selected, saveApproval, phone bool
 	command := &cobra.Command{
 		Use: action + " <source-id>", Short: "Publish verified downloads and report playback as JSON",
 		Args: libraryArgs(cobra.ExactArgs(1)),
@@ -413,7 +413,25 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 				request.RetryPlayback = retry
 				request.SaveApproval = saveApproval
 			}
-			result, err := librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
+			var result librarysync.Publication
+			if phone {
+				if retry || saveApproval || (!discover && !selected) || librarysync.ValidatePhoneConfig(cfg, args[0]) != nil {
+					return withExitCode(exitcode.InvalidConfig, errors.New("expected a dedicated phone source and explicit selection"))
+				}
+				release, errLock := lockPhone(cfg)
+				if errLock != nil {
+					return errLock
+				}
+				defer release()
+				if err = request.BindPhone(cfg, cfg.Sources[0]); err == nil {
+					result, err = librarysync.PublishPhone(ctx, cfg, args[0], syncer, request)
+				}
+				if err != nil && !errors.Is(err, engine.ErrDiscoveryChanged) {
+					return errors.New("phone source unavailable or history could not be verified")
+				}
+			} else {
+				result, err = librarysync.PublishPlaylist(ctx, cfg, args[0], syncer, request)
+			}
 			if err != nil {
 				// Provider errors can contain arbitrary lines. Keep them out of
 				// the selected transfer stream while preserving the exit code.
@@ -430,6 +448,9 @@ func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command
 			}
 			return json.NewEncoder(app.IO.Out).Encode(result)
 		},
+	}
+	if !retry {
+		command.Flags().BoolVar(&phone, "phone", false, "Use the selected phone source and verified Mac handoff")
 	}
 	if discover {
 		command.Short = "List track metadata and eligibility as NDJSON"

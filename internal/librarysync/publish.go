@@ -27,6 +27,10 @@ var publishSourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // installation. It returns added=false, nil when an exact regular destination
 // file with the same verified SHA-256 already exists.
 func PublishTrack(ctx context.Context, scratch, library, sourceID, relative, sha256Hex string) (bool, error) {
+	return publishTrack(ctx, scratch, library, sourceID, relative, sha256Hex, sourceID == engine.LikesSourceID)
+}
+
+func publishTrack(ctx context.Context, scratch, library, sourceID, relative, sha256Hex string, allowM4A bool) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -39,7 +43,7 @@ func PublishTrack(ctx context.Context, scratch, library, sourceID, relative, sha
 	if len(sha256Hex) != 64 || strings.Trim(sha256Hex, "0123456789abcdef") != "" {
 		return false, fmt.Errorf("invalid verified sha256 %q", sha256Hex)
 	}
-	relParts, err := validatePublishRelative(sourceID, relative)
+	relParts, err := validatePublishMedia(relative, allowM4A)
 	if err != nil {
 		return false, err
 	}
@@ -58,6 +62,10 @@ func validPublishSourceID(id string) bool {
 }
 
 func validatePublishRelative(sourceID, relative string) ([]string, error) {
+	return validatePublishMedia(relative, sourceID == engine.LikesSourceID)
+}
+
+func validatePublishMedia(relative string, allowM4A bool) ([]string, error) {
 	if relative == "" || relative == "." || strings.Contains(relative, "\\") ||
 		strings.ContainsFunc(relative, unicode.IsControl) || !validRelative(relative) || ignoredPath(relative) {
 		return nil, fmt.Errorf("unsafe or ignored scratch-relative path %q", relative)
@@ -70,7 +78,7 @@ func validatePublishRelative(sourceID, relative string) ([]string, error) {
 	}
 	base := parts[len(parts)-1]
 	rawExt := path.Ext(base)
-	if ext := strings.ToLower(rawExt); ext != ".mp3" && ext != ".flac" && !(sourceID == engine.LikesSourceID && ext == ".m4a") {
+	if ext := strings.ToLower(rawExt); ext != ".mp3" && ext != ".flac" && !(allowM4A && ext == ".m4a") {
 		return nil, fmt.Errorf("unsupported media path %q", relative)
 	}
 	if strings.Trim(strings.TrimSuffix(base, rawExt), ".") == "" {

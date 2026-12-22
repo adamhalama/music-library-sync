@@ -18,16 +18,22 @@ var ErrDiscoveryChanged = errors.New("discovery changed, fetch again")
 // PublicationRequest lives for one locked listing. The revision is a freshness
 // check. The caller owns approval and supplies only the IDs the user selected.
 type PublicationRequest struct {
-	Discover      bool
-	RetryPlayback bool
-	SaveApproval  bool // Record the approved Likes beside the worker state before transferring.
-	source        string
-	revision      string
-	selected      map[string]bool
-	seen          map[string]bool
-	count         int
-	digest        hash.Hash
-	events        *json.Encoder
+	Discover       bool
+	RetryPlayback  bool
+	SaveApproval   bool // Record the approved Likes beside the worker state before transferring.
+	PhoneKnown     map[string]bool
+	PhoneApproved  map[string]bool
+	PhoneProtected []string
+	phoneApproval  func(map[string]int) error
+	positions      map[string]int
+	soundCloud     bool
+	source         string
+	revision       string
+	selected       map[string]bool
+	seen           map[string]bool
+	count          int
+	digest         hash.Hash
+	events         *json.Encoder
 }
 
 type publicationID struct {
@@ -36,7 +42,7 @@ type publicationID struct {
 }
 
 func (r *PublicationRequest) identity(id string) publicationID {
-	if r.source == LikesSourceID {
+	if r.soundCloud {
 		return publicationID{SoundCloudID: id}
 	}
 	return publicationID{SpotifyID: id}
@@ -45,8 +51,9 @@ func (r *PublicationRequest) identity(id string) publicationID {
 func NewPublicationRequest(source config.Source, revision string, ids []string, events io.Writer) (*PublicationRequest, error) {
 	r := &PublicationRequest{
 		Discover: ids == nil && revision == "", source: source.ID, revision: revision,
-		selected: map[string]bool{}, seen: map[string]bool{},
-		digest: sha256.New(), events: json.NewEncoder(events),
+		selected: map[string]bool{}, seen: map[string]bool{}, positions: map[string]int{},
+		soundCloud: source.Type == config.SourceTypeSoundCloud || source.ID == LikesSourceID,
+		digest:     sha256.New(), events: json.NewEncoder(events),
 	}
 	if !r.Discover && (len(ids) == 0 || len(revision) != 64 || strings.Trim(revision, "0123456789abcdef") != "") {
 		return nil, errors.New("expected a revision and selected tracks")
@@ -66,6 +73,9 @@ func (r *PublicationRequest) Observe(id, title, artist string, durationMs int, s
 	if _, ok := r.seen[id]; ok {
 		status = "repeat"
 	} else {
+		if r.selected[id] {
+			r.positions[id] = r.count
+		}
 		r.seen[id] = (!r.RetryPlayback && status == "new") || (r.RetryPlayback && status == "present")
 	}
 	row := struct {
@@ -98,7 +108,14 @@ func (r *PublicationRequest) Validate() error {
 			return errors.New("selection contains an ineligible track")
 		}
 	}
+	if r.phoneApproval != nil {
+		return r.phoneApproval(r.positions)
+	}
 	return nil
+}
+
+func (r *PublicationRequest) ValidPhoneSource(id string) bool {
+	return r != nil && r.source == id && r.PhoneKnown != nil && !r.RetryPlayback && !r.SaveApproval && (r.Discover == (len(r.selected) == 0))
 }
 
 func (r *PublicationRequest) Selected(id string) bool { return r == nil || r.selected[id] }
