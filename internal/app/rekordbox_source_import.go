@@ -149,13 +149,13 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 		if len(analysisReq.ContentIDs) > 0 {
 			var analysed RekordboxAnalysisResult
 			if u.Analyse != nil {
-				analysed, err = u.Analyse(ctx, analysisReq)
+				analysed, err = u.Analyse(locked, analysisReq)
 			} else {
 				use := RekordboxAnalysisUseCase{CheckClosed: u.CheckClosed}
 				var planned RekordboxAnalysisResult
-				planned, err = use.Plan(ctx, analysisReq)
+				planned, err = use.Plan(locked, analysisReq)
 				if err == nil {
-					analysed, err = use.Apply(ctx, analysisReq, planned)
+					analysed, err = use.Apply(locked, analysisReq, planned)
 				}
 			}
 			result.Analysis = &analysed

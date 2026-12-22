@@ -288,6 +288,37 @@ func (l *likesLab) ledger() string {
 	return sourceimport.SlotLedgerPath(l.state, filepath.Dir(l.db))
 }
 
+func TestOrdinaryLikesAnalysisInheritsReservationLock(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("platform has no inheritable lock")
+	}
+	l := newLikesLab(t)
+	l.feed = []string{"11"}
+	l.arrive("11")
+	analyser, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	use := l.use.RekordboxSourceImportUseCase
+	use.Analyse = func(ctx context.Context, _ RekordboxAnalysisRequest) (RekordboxAnalysisResult, error) {
+		var cmd exec.Cmd
+		engine.InheritSourceLock(ctx, &cmd)
+		if len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0].Name() != l.ledger()+".lock" {
+			t.Fatal("analysis writer did not inherit the Likes reservation lock")
+		}
+		return RekordboxAnalysisResult{}, nil
+	}
+	newOnly := true
+	req := RekordboxSourceImportRequest{Config: l.cfg, SourceID: engine.LikesSourceID, NewOnly: &newOnly, Analyse: true, Analyser: analyser}
+	plan, err := use.Plan(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := use.Apply(context.Background(), req, plan); err != nil || result.Analysis == nil {
+		t.Fatalf("expected analysis after import: %v", err)
+	}
+}
+
 func TestLikesImportReturnsLateTrackToItsReservedDate(t *testing.T) {
 	l := newLikesLab(t)
 	// Higher IDs are newer Likes, and feeds are newest first.
