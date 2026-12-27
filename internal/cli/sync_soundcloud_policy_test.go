@@ -207,6 +207,7 @@ type policyFixture struct {
 
 func newPolicyFixture(t *testing.T, appendOnly bool, order string) policyFixture {
 	t.Helper()
+	configureCLIHelper(t)
 	root := t.TempDir()
 	f := policyFixture{target: filepath.Join(root, "target"), state: filepath.Join(root, "state", "source.scdl"), archive: filepath.Join(root, "state", "sample.archive.txt"), log: filepath.Join(root, "execution.log"), config: filepath.Join(root, "config.yaml")}
 	for _, dir := range []string{f.target, filepath.Dir(f.state), filepath.Join(root, "bin")} {

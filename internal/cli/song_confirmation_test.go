@@ -140,6 +140,16 @@ func TestSongChangeCLIHelper(t *testing.T) {
 	os.Exit(mapExitCode(err))
 }
 
+// Each successful helper would otherwise spend a second sleeping on exit
+// under -race. Leave the parent test process and explicit GORACE options alone.
+func configureCLIHelper(t *testing.T) {
+	t.Helper()
+	opts := os.Getenv("GORACE")
+	if !strings.Contains(opts, "atexit_sleep_ms=") {
+		t.Setenv("GORACE", strings.TrimSpace(opts+" atexit_sleep_ms=0"))
+	}
+}
+
 func executeSongFixture(t *testing.T, tc songConfirmationCase, args ...string) (string, int) {
 	t.Helper()
 	if tc.noInput {
@@ -149,6 +159,7 @@ func executeSongFixture(t *testing.T, tc songConfirmationCase, args ...string) (
 	if err != nil {
 		t.Fatal(err)
 	}
+	configureCLIHelper(t)
 	t.Setenv("UDL_TEST_SONG_COMMAND", "1")
 	t.Setenv("UDL_TEST_SONG_ARGS", string(payload))
 	return runSongCommand(t, tc.tty, tc.answer, os.Args[0], "-test.run=^TestSongChangeCLIHelper$")
