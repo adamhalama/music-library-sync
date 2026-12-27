@@ -9,8 +9,6 @@ import (
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/fileops"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
 )
 
 func validRelative(path string) bool {
@@ -74,7 +72,7 @@ func PeerPath(root, relative string) (string, error) {
 }
 
 func comparisonKey(path string) string {
-	return norm.NFC.String(cases.Fold().String(norm.NFC.String(path)))
+	return fileops.ComparisonKey(path)
 }
 
 // sourceRelativePath checks resolved paths, including root aliases on

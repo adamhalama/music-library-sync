@@ -1,0 +1,56 @@
+package recentlikes
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+)
+
+// The offline build replaces transport.go with this file. It has no network
+// code. The generator appends the fixture directory.
+type offlineTransport struct{}
+
+func newTransport() http.RoundTripper {
+	// scdl has its own HTTP client. Pin the simulator before adapter discovery
+	// so neither PATH nor an inherited override can select a live downloader.
+	if err := os.Setenv("UDL_SCDL_BIN", filepath.Join(offlineDir, "scdl")); err != nil {
+		panic(err)
+	}
+	return offlineTransport{}
+}
+
+func (offlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	u := *r.URL
+	query := u.Query()
+	query.Del("client_id")
+	u.RawQuery = query.Encode()
+	log, err := os.OpenFile(filepath.Join(offlineDir, "requests.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_, err = log.WriteString(u.String() + "\n")
+	if err := errors.Join(err, log.Close()); err != nil {
+		return nil, err
+	}
+	var routes map[string]string
+	data, err := os.ReadFile(filepath.Join(offlineDir, "routes.json"))
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &routes); err != nil {
+		return nil, err
+	}
+	file, ok := routes[u.String()]
+	if !ok {
+		return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	}
+	body, err := os.ReadFile(filepath.Join(offlineDir, file))
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
+}

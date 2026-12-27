@@ -66,3 +66,45 @@ sudo packaging/linux/uninstall.sh
 ```
 
 This stops the instances and removes the unit and tools. It keeps the service account, config, credentials, state, and scratch data for reuse. Pass `--purge-data` to delete `/etc/udl` credentials and config, `/var/lib/udl` state, `/srv/udl-scratch` downloads, and the `udl` account.
+
+## Publish one Spotify playlist
+
+Ordinary `sync` jobs still write only to scratch. For manual publication, use a separate config with exactly one enabled Spotify playlist and its ID in `library_sync.publish_source`. Pre-create three separate directories for scratch, state and music. Use literal absolute paths without symlinks. Keep scratch and state private to the service account. Give Navidrome read-only access to the music root. Use a dedicated Navidrome library with OpenSubsonic ISRC support and a user allowed to scan and stream.
+
+```yaml
+version: 1
+defaults:
+  state_dir: /srv/demo/state
+sources:
+  - id: spotify-demo
+    enabled: true
+    type: spotify
+    url: https://open.spotify.com/playlist/0123456789ABCDEFGHIJK9
+    target_dir: /srv/demo/scratch
+    state_file: demo.spotify
+    adapter: {kind: deemix}
+library_sync:
+  publish_source: spotify-demo
+  root: /srv/demo/music
+  navidrome:
+    url: http://127.0.0.1:4533
+    username: demo
+    password_file: /srv/demo/private/navidrome-password
+    scan_lock: /srv/demo/state/scan.lock
+```
+
+Replace the example URL with a public Spotify playlist. Supply the same Spotify and deemix credentials as for scratch and a mode-0600 Navidrome password file or `UDL_NAVIDROME_PASSWORD`. Use a trusted working directory, binary path and config. Pass only the enabled ID from the caller. The existing systemd job has no library write access and stays unchanged.
+
+```sh
+udl --config /srv/demo/config.yaml library publish spotify-demo
+```
+
+The command holds the downloader's source lock, reads the complete playlist, and downloads missing IDs through deemix. It accepts a single MP3 or FLAC with the expected ISRC and duration and checks that the audio decodes. For MP3, the packet count must match a frame count declared in a Xing, Info or VBRI header. Files without a declared count fail verification even if their duration matches Spotify. Existing scratch files require exact paths in Spotify v2 state. No filename matching or removal runs. The private file beside state (`demo.spotify.verified.json`) records source and playlist IDs, ordered membership including duplicates, and each verified relative path, ISRC, size and SHA-256. Publication installs exact bytes at `music/spotify-demo/<relative path>` without replacing anything. A retry checks the files again and requests a fresh scan, including when nothing new was copied.
+
+Exit 0 means stdout holds one private JSON result. Read each row even on exit 0. A nonzero exit means no usable result, for example when another sync has the lock or the playlist could not be read in full.
+
+- `sourceId` identifies the configured source. Each entry in `tracks` has `spotifyId`, one-based `position`, `title`, `artist`, `outcome`, `publication` and `playback`. Titles and artists may be empty. Repeated positions for one ID share a single outcome. Count additions by distinct ID.
+- `new` and `present` mean published or already byte-identical. `skipped` means no matching Deezer recording. `failed` means a download, verification or publication failed. Keep the SHA-256 of published tracks private.
+- A published track can still be `pending` while indexing catches up or `unavailable` after a scan error, ambiguous lookup or failed stream check. Offer Play only for `available` with an `audioId`. This requires one matching ISRC across the catalog and a full raw stream matching the verified digest. The scan and playback checks have a shared two-minute limit.
+
+To stop publication, remove `publish_source` and stop invoking `library publish`. Keep the audio, state and verified records. Scratch jobs remain independent. No Mac, peer, Syncthing or scheduled scan is required.

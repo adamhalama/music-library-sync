@@ -88,7 +88,7 @@ func (r *SubprocessRunner) Run(ctx context.Context, spec ExecSpec) ExecResult {
 
 	cmd := exec.CommandContext(runCtx, spec.Bin, spec.Args...)
 	cmd.Dir = spec.Dir
-	inheritSourceLock(ctx, cmd)
+	InheritSourceLock(ctx, cmd)
 	if spec.prepareCommand != nil {
 		cleanup, err := spec.prepareCommand(cmd)
 		if err != nil {

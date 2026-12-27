@@ -46,6 +46,7 @@ type RekordboxSourceImportUseCase struct {
 type RekordboxSourceImportRequest struct {
 	Config             config.Config
 	SourceID           string
+	PhoneManifest      string
 	DBDir              string
 	BackupDir          string
 	PythonBin          string
@@ -90,6 +91,28 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 	if req.DryRun || !plan.HasChanges() {
 		return result, nil
 	}
+	locked, release, err := lockReservations(ctx, req.Config, plan)
+	if err != nil {
+		return result, err
+	}
+	defer release()
+	if req.PhoneManifest != "" {
+		src, err := engine.PhoneSource(req.Config, req.SourceID)
+		if err != nil {
+			return result, err
+		}
+		state, err := config.ResolveStateFile(req.Config.Defaults.StateDir, src.StateFile)
+		if err != nil {
+			return result, err
+		}
+		var unlock func()
+		var busy bool
+		locked, unlock, busy, err = engine.LockSourceState(locked, state)
+		if err != nil || busy {
+			return result, errPhoneImport
+		}
+		defer unlock()
+	}
 	if err := u.checkImportClosed(ctx, plan.DBDir, req.AllowRunningOnCopy); err != nil {
 		return result, err
 	}
@@ -102,7 +125,7 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 			if err := req.validateAnalysisOptions(); err != nil {
 				return result, err
 			}
-			if err := checkAnalysisLibraryLinks(plan.DBDir); err != nil {
+			if err := checkLibraryLinks(plan.DBDir); err != nil {
 				return result, err
 			}
 			analyser, err := resolveAnalyser(req.Analyser)
@@ -125,7 +148,12 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 	if err := u.checkImportClosed(ctx, plan.DBDir, req.AllowRunningOnCopy); err != nil {
 		return result, err
 	}
-	resp, err := client.SourceImportApply(ctx, applyReq)
+	if req.PhoneManifest != "" {
+		if err := verifyPhonePlan(req, plan); err != nil {
+			return result, err
+		}
+	}
+	resp, err := client.SourceImportApply(locked, applyReq)
 	if err != nil {
 		return result, fmt.Errorf("apply source import: %w", err)
 	}
@@ -144,13 +172,13 @@ func (u RekordboxSourceImportUseCase) Apply(ctx context.Context, req RekordboxSo
 		if len(analysisReq.ContentIDs) > 0 {
 			var analysed RekordboxAnalysisResult
 			if u.Analyse != nil {
-				analysed, err = u.Analyse(ctx, analysisReq)
+				analysed, err = u.Analyse(locked, analysisReq)
 			} else {
 				use := RekordboxAnalysisUseCase{CheckClosed: u.CheckClosed}
 				var planned RekordboxAnalysisResult
-				planned, err = use.Plan(ctx, analysisReq)
+				planned, err = use.Plan(locked, analysisReq)
 				if err == nil {
-					analysed, err = use.Apply(ctx, analysisReq, planned)
+					analysed, err = use.Apply(locked, analysisReq, planned)
 				}
 			}
 			result.Analysis = &analysed
@@ -238,7 +266,13 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 		return sourceimport.Plan{}, nil, err
 	}
 
-	tracks, localNotRemote, err := u.sourceTracks(ctx, source, statePath, targetDir)
+	var tracks []sourceimport.SourceTrack
+	var localNotRemote int
+	if req.PhoneManifest != "" {
+		tracks, err = phoneImportTracks(req, targetDir)
+	} else {
+		tracks, localNotRemote, err = u.sourceTracks(ctx, source, statePath, targetDir)
+	}
 	if err != nil {
 		return sourceimport.Plan{}, nil, err
 	}
@@ -267,6 +301,8 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 	}
 	newOnly, modeReason := true, "default"
 	switch {
+	case req.PhoneManifest != "":
+		modeReason = "verified phone files"
 	case source.Sync.AppendOnly:
 		modeReason = "sync.append_only=true"
 	case req.NewOnly != nil:
@@ -274,6 +310,13 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 	case source.RekordboxImport.NewOnly != nil:
 		newOnly = *source.RekordboxImport.NewOnly
 		modeReason = fmt.Sprintf("rekordbox_import.new_only=%t", newOnly)
+	}
+	ledger, err := sourceReservations(source, statePath, dbDir)
+	if err != nil {
+		return sourceimport.Plan{}, nil, err
+	}
+	if !newOnly && len(ledger.Held()) > 0 {
+		return sourceimport.Plan{}, nil, errReservedReorder
 	}
 	plan, err := sourceimport.BuildPlan(ctx, sourceimport.Input{
 		SourceID:       source.ID,
@@ -286,17 +329,24 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 		BackupDir:      backupDir,
 		Tracks:         tracks,
 		Contents:       contents,
-		ImportTime:     u.now(),
-		Step:           step,
-		Location:       u.Location,
-		GenreOverride:  req.GenreOverride,
-		FileExists:     u.fileExists(),
-		TagReader:      u.tagReader(),
+		Reserved:       ledger.Held(), ReservedThrough: ledger.Newest(),
+		ImportTime:    u.now(),
+		Step:          step,
+		Location:      u.Location,
+		GenreOverride: req.GenreOverride,
+		FileExists:    u.fileExists(),
+		TagReader:     u.tagReader(),
 	})
 	if err != nil {
 		return sourceimport.Plan{}, nil, err
 	}
 	plan.ModeReason = modeReason
+	if req.PhoneManifest != "" {
+		plan.PlaylistURL = ""
+		if err := verifyPhonePlan(req, plan); err != nil {
+			return sourceimport.Plan{}, nil, err
+		}
+	}
 	if err := sourceimport.VerifyTimeline(plan.TimelineRows()); err != nil {
 		return sourceimport.Plan{}, nil, fmt.Errorf("internal planning error: %w", err)
 	}

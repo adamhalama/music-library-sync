@@ -84,12 +84,9 @@ def inspect_connection(conn, share, req):
 
 
 @contextmanager
-def read_library_db(db_dir):
+def library_copy(db_dir):
     # SQLite mode=ro can still create/write WAL and SHM sidecars. Read a private
     # DB/WAL copy instead so even planning an open library leaves it untouched.
-    import sqlcipher3
-    from pyrekordbox.db6.database import BLOB
-    from pyrekordbox.utils import deobfuscate
     with tempfile.TemporaryDirectory(prefix="udl-rb-read-") as temporary:
         snapshot = Path(temporary) / "master.db"
         def fingerprint(path):
@@ -98,7 +95,9 @@ def read_library_db(db_dir):
                 return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             except FileNotFoundError:
                 return None
-        sources = (db_dir / "master.db", db_dir / "master.db-wal")
+        # SQLite keeps the WAL beside the real file, not beside a symlink.
+        master = (db_dir / "master.db").resolve()
+        sources = (master, master.with_name(master.name + "-wal"))
         for attempt in range(3):
             before = [fingerprint(p) for p in sources]
             if before[0] is None:
@@ -116,6 +115,15 @@ def read_library_db(db_dir):
                 break
         else:
             raise ValueError("library changed while taking a read-only snapshot; retry when idle")
+        yield snapshot
+
+
+@contextmanager
+def read_library_db(db_dir):
+    import sqlcipher3
+    from pyrekordbox.db6.database import BLOB
+    from pyrekordbox.utils import deobfuscate
+    with library_copy(db_dir) as snapshot:
         conn = sqlcipher3.connect(snapshot.as_uri() + "?mode=ro", uri=True)
         try:
             conn.execute("PRAGMA key='" + deobfuscate(BLOB).replace("'", "''") + "'")

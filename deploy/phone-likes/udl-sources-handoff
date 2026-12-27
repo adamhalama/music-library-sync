@@ -1,0 +1,12 @@
+#!/bin/sh
+# Install root-owned. The service validates the source against its own
+# configuration and resolves files from verified receipts only.
+set -eu
+[ "$#" -ge 2 ] || exit 2
+source=$1
+case "$source" in ''|*[!a-zA-Z0-9_-]*|-*|soundcloud-likes) exit 2;; esac
+case "$#:$2" in 2:refresh|2:manifest|4:file) ;; *) exit 2;; esac
+# UDL checks the working directory for .env files before parsing commands.
+cd /
+exec /usr/sbin/runuser -u cdj -- /usr/bin/env -i PATH=/usr/bin:/bin \
+ /opt/cdj-companion/udl --config "/var/lib/cdj-companion/sources/$source/config.yaml" library phone-handoff "$@"

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -18,6 +19,9 @@ import (
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
 	"github.com/jaa/update-downloads/internal/rekordbox/pyruntime"
 )
+
+// errAnalysisStopped means a track's previous state could not be restored.
+var errAnalysisStopped = errors.New("analysis stopped; restore the full library backup before continuing")
 
 type RekordboxAnalysisBridge interface {
 	AnalysisInspect(context.Context, bridge.AnalysisInspectRequest) (bridge.AnalysisInspectResponse, error)
@@ -182,7 +186,7 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	if err := u.checkClosedRequest(ctx, req); err != nil {
 		return planned, err
 	}
-	if err := checkAnalysisLibraryLinks(req.DBDir); err != nil {
+	if err := checkLibraryLinks(req.DBDir); err != nil {
 		return planned, err
 	}
 	analyser, err := resolveAnalyser(req.Analyser)
@@ -235,7 +239,7 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 	if err := u.checkClosedRequest(ctx, req); err != nil {
 		return planned, err
 	}
-	if err := checkAnalysisLibraryLinks(req.DBDir); err != nil {
+	if err := checkLibraryLinks(req.DBDir); err != nil {
 		return planned, err
 	}
 	applied, err := client.AnalysisApply(ctx, apply)
@@ -268,7 +272,7 @@ func (u RekordboxAnalysisUseCase) Apply(ctx context.Context, req RekordboxAnalys
 		}
 	}
 	if applied.Aborted != "" {
-		return planned, fmt.Errorf("analysis stopped; restore the full library backup before continuing: %s", applied.Aborted)
+		return planned, fmt.Errorf("%w: %s", errAnalysisStopped, applied.Aborted)
 	}
 	for _, row := range planned.Tracks {
 		if row.Status == "failed" {
@@ -309,7 +313,7 @@ func analyserArgs(call AnalyserCall) []string {
 	return args
 }
 
-func checkAnalysisLibraryLinks(dbDir string) error {
+func checkLibraryLinks(dbDir string) error {
 	for _, name := range []string{"master.db", "share"} {
 		path := filepath.Join(dbDir, name)
 		info, err := os.Lstat(path)
@@ -317,10 +321,10 @@ func checkAnalysisLibraryLinks(dbDir string) error {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("inspect analysis library path %q: %w", path, err)
+			return fmt.Errorf("inspect Rekordbox library path %q: %w", path, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("cannot write analysis: %q is a symlink; the backup would store the link instead of its contents", path)
+			return fmt.Errorf("cannot write to Rekordbox: %q is a symlink; the backup would store the link instead of its contents", path)
 		}
 	}
 	return nil

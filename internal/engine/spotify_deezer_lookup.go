@@ -82,6 +82,7 @@ func (l *spotifyDeezerLookup) spotifyISRC(ctx context.Context, trackID string) (
 }
 
 type spotifyWebTrack struct {
+	ID         string `json:"id"`
 	Name       string `json:"name"`
 	DurationMS int64  `json:"duration_ms"`
 	Artists    []struct {
