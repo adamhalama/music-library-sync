@@ -307,3 +307,25 @@ func TestBuildSpotifyPreflightIgnoresEmptyMedia(t *testing.T) {
 		t.Fatalf("empty files counted as downloads: planned=%v existing=%v backfills=%v", planned, existing, backfills)
 	}
 }
+
+func BenchmarkSpotifyPreflightStatePaths(b *testing.B) {
+	dir := b.TempDir()
+	writeLocalMediaFixture(b, dir, 1000)
+	state := spotifySyncState{KnownIDs: map[string]struct{}{}, Entries: map[string]spotifyStateEntry{}}
+	var tracks []spotifyRemoteTrack
+	for i := 1; i <= 50; i++ {
+		id := strconvID(i)
+		title := "Track " + id
+		tracks = append(tracks, spotifyRemoteTrack{ID: id, Title: title})
+		state.KnownIDs[id] = struct{}{}
+		state.Entries[id] = spotifyStateEntry{LocalPath: title + ".m4a"}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _, _, existing, _ := buildSpotifyPreflight(tracks, state, dir, SoundCloudModeScanGaps)
+		if len(existing) != len(tracks) {
+			b.Fatalf("got %d existing tracks", len(existing))
+		}
+	}
+}
