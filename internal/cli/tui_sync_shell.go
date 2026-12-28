@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/output"
 	"github.com/jaa/update-downloads/internal/songchange"
 )
 
@@ -408,7 +409,7 @@ func (m tuiSyncModel) interactionPromptModal() *tuiModalState {
 			fmt.Sprintf("[%s] input", state.sourceID),
 			state.prompt,
 			fmt.Sprintf("value=%q", displayInput),
-			"type to edit  backspace: delete  enter: submit  esc/q: cancel run",
+			"type to edit  backspace: delete  enter: submit  esc: cancel run",
 		)
 	}
 	return &tuiModalState{Title: "Prompt", Lines: lines, Tone: "info"}
@@ -760,7 +761,7 @@ func (m tuiSyncModel) planSourceDetailsForSource(source config.Source) planSourc
 		SourceID:   source.ID,
 		SourceType: string(source.Type),
 		Adapter:    source.Adapter.Kind,
-		URL:        source.URL,
+		URL:        output.DisplayURL(source.URL),
 		TargetDir:  source.TargetDir,
 		StateFile:  source.StateFile,
 		PlanLimit:  m.planLimit,

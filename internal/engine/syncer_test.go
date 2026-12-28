@@ -2982,3 +2982,83 @@ func TestRunGenericAdapterBreakOnExistingEmitsStructuredStopDetails(t *testing.T
 		t.Fatalf("unexpected stop message %q", finishedEvent.Message)
 	}
 }
+
+func TestSyncerRedactsSourceURLInEventsAndFailureLog(t *testing.T) {
+	const base = "https://fixture-user:fixture-pass@open.spotify.com/playlist/a"
+	const raw = base + "?token=fixture-query#fixture-fragment"
+	const display = "https://open.spotify.com/playlist/a"
+	cfg := config.Config{
+		Defaults: config.Defaults{StateDir: t.TempDir(), ArchiveFile: "archive.txt", Threads: 1},
+		Sources: []config.Source{{
+			ID: "spotify-test", Enabled: true, Type: config.SourceTypeSpotify, TargetDir: t.TempDir(), URL: raw,
+			StateFile: "test.sync.spotdl", Adapter: config.AdapterSpec{Kind: "spotdl"},
+		}},
+	}
+	runner := &execResultRunner{result: ExecResult{
+		ExitCode: 23, Err: errors.New("failed: " + raw), StdoutTail: "fetch " + base, StderrTail: "failed: " + raw,
+	}}
+	var jsonOutput bytes.Buffer
+	events := &captureEventEmitter{}
+	syncer := NewSyncer(map[string]Adapter{"spotdl": fakeSpotifyAdapter{}}, runner, output.NewMultiEmitter(events, output.NewJSONEmitter(&jsonOutput)))
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+	if err != nil || result.Failed != 1 {
+		t.Fatalf("expected one command failure, got %+v, %v", result, err)
+	}
+	if len(runner.specs) != 1 || runner.specs[0].Args[1] != raw {
+		t.Fatal("execution URL changed")
+	}
+	if redact := runner.specs[0].RedactOutput; redact == nil || redact("fetch "+raw) != "fetch "+display {
+		t.Fatal("runner output would expose the source URL")
+	}
+	var started, failed bool
+	for _, event := range events.events {
+		switch event.Event {
+		case output.EventSourceStarted:
+			started = true
+			if !strings.Contains(event.Message, display) || event.Details["command"] != "spotdl sync "+display {
+				t.Fatalf("unexpected start event: %+v", event)
+			}
+		case output.EventSourceFailed:
+			failed = true
+			if event.Details["error"] != "failed: "+display || event.Details["stderr_tail"] != "failed: "+display || event.Details["stdout_tail"] != "fetch "+display {
+				t.Fatalf("unexpected failure event: %+v", event)
+			}
+		}
+	}
+	if !started || !failed {
+		t.Fatal("missing source events")
+	}
+	log, err := os.ReadFile(filepath.Join(cfg.Defaults.StateDir, "sync-failures.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{jsonOutput.String(), string(log)} {
+		if strings.Contains(data, "fixture-") || !strings.Contains(data, display) {
+			t.Fatalf("unexpected diagnostic output: %s", data)
+		}
+	}
+}
+
+func TestPreflightErrorsRedactSourceURLs(t *testing.T) {
+	for _, raw := range []string{"https://fixture-user:fixture-pass@example.test/invalid?fixture-query#fixture-fragment", "https://fixture-user:fixture-pass@example.test/%zz"} {
+		if _, err := resolveSpotifyPlaylistID(raw); err == nil || strings.Contains(err.Error(), "fixture-") {
+			t.Fatalf("unexpected Spotify preflight error: %v", err)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte("#!/bin/sh\necho \"$@\" >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	source := config.Source{URL: "https://fixture-user:fixture-pass@soundcloud.com/user/likes?fixture-query#fixture-fragment"}
+	_, ordinary := enumerateSoundCloudTracksWithLimit(context.Background(), source, 0)
+	_, streaming := StreamSoundCloudTracks(context.Background(), source, 0, nil)
+	for _, err := range []error{ordinary, streaming} {
+		if err == nil || strings.Contains(err.Error(), "fixture-") || strings.Count(err.Error(), "https://soundcloud.com/user/likes") != 2 {
+			t.Fatalf("unexpected SoundCloud preflight error: %v", err)
+		}
+	}
+}

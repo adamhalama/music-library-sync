@@ -312,7 +312,7 @@ func (m tuiOnboardingModel) updateEdit(msg tea.KeyMsg) (tuiOnboardingModel, tea.
 		m.applyEdit()
 		m.edit = nil
 		m.revalidate()
-	case "esc", "q":
+	case "esc":
 		m.edit = nil
 	case "left", "ctrl+b":
 		if m.edit.Cursor > 0 {

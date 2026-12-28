@@ -686,3 +686,15 @@ func TestStagedSCDLRejectsOutputRedirection(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildExecSpecRedactsSourceURL(t *testing.T) {
+	source, defaults := setupSCDLTest(t)
+	source.URL = "https://fixture-user:fixture-pass@soundcloud.com/user/likes?fixture-query#fixture-fragment"
+	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Args[1] != source.URL || strings.Contains(spec.DisplayCommand, "fixture-") || !strings.Contains(spec.DisplayCommand, "https://soundcloud.com/user/likes") {
+		t.Fatalf("unexpected execution or display URL: %v / %s", spec.Args, spec.DisplayCommand)
+	}
+}

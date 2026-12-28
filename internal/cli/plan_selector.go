@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 type planSourceDetails struct {
@@ -294,7 +295,6 @@ func buildPlanSourceDetails(source config.Source, defaults config.Defaults, plan
 		stateFile = resolved
 	}
 
-	url := strings.TrimSpace(source.URL)
 	if targetDir != "" {
 		targetDir = filepath.Clean(targetDir)
 	}
@@ -306,20 +306,11 @@ func buildPlanSourceDetails(source config.Source, defaults config.Defaults, plan
 		SourceID:               strings.TrimSpace(source.ID),
 		SourceType:             string(source.Type),
 		Adapter:                strings.TrimSpace(source.Adapter.Kind),
-		URL:                    sanitizePlanURL(url),
+		URL:                    output.DisplayURL(source.URL),
 		TargetDir:              targetDir,
 		StateFile:              stateFile,
 		PlanLimit:              planLimit,
 		PlanWindow:             engine.NormalizePlanWindow(planWindow),
 		DryRun:                 dryRun,
 	}
-}
-
-func sanitizePlanURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return trimmed
-	}
-	parts := strings.SplitN(trimmed, "?", 2)
-	return parts[0]
 }

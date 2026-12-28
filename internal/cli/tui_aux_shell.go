@@ -322,7 +322,7 @@ func (m tuiInitModel) promptModal() *tuiModalState {
 		lines = append(lines,
 			state.prompt,
 			fmt.Sprintf("value=%q", displayInput),
-			"type to edit  backspace: delete  enter: submit  esc/q: cancel",
+			"type to edit  backspace: delete  enter: submit  esc: cancel",
 		)
 	}
 	return &tuiModalState{Title: "Init Prompt", Lines: lines, Tone: "info"}

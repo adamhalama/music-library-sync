@@ -18,6 +18,7 @@ import (
 
 	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 
 	"github.com/jaa/update-downloads/internal/fileops"
 )
@@ -433,14 +434,14 @@ func resolveSpotifyPlaylistID(rawURL string) (string, error) {
 		id := strings.TrimSpace(strings.TrimPrefix(trimmed, "spotify:playlist:"))
 		id = extractSpotifyTrackID(id)
 		if id == "" {
-			return "", fmt.Errorf("invalid spotify playlist id in url %q", rawURL)
+			return "", fmt.Errorf("invalid spotify playlist id in url %q", output.DisplayURL(rawURL))
 		}
 		return id, nil
 	}
 
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("parse spotify url %q: %w", rawURL, err)
+		return "", errors.New("invalid Spotify URL syntax")
 	}
 
 	parts := strings.Split(strings.Trim(path.Clean(parsed.Path), "/"), "/")
@@ -457,7 +458,7 @@ func resolveSpotifyPlaylistID(rawURL string) (string, error) {
 		}
 		return id, nil
 	}
-	return "", fmt.Errorf("spotify playlist id not found in url %q", rawURL)
+	return "", fmt.Errorf("spotify playlist id not found in url %q", output.DisplayURL(rawURL))
 }
 
 func extractSpotifyTrackID(value string) string {

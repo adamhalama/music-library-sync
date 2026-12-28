@@ -2,7 +2,6 @@ package scdl
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"github.com/jaa/update-downloads/internal/auth"
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 type Adapter struct{}
@@ -113,7 +113,7 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	}
 
 	args := []string{"-l", source.URL}
-	displayArgs := []string{"-l", sanitizeURL(source.URL)}
+	displayArgs := []string{"-l", output.DisplayURL(source.URL)}
 	if !source.AppendOnlyStaging && !engine.SoundCloudURLHasResourcePath(source.URL) && !containsSCDLMode(source.Adapter.ExtraArgs) {
 		args = append(args, "-f")
 		displayArgs = append(displayArgs, "-f")
@@ -251,16 +251,6 @@ func formatCommand(bin string, args []string) string {
 	parts := []string{bin}
 	parts = append(parts, args...)
 	return strings.Join(parts, " ")
-}
-
-func sanitizeURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
 }
 
 func containsArg(args []string, needle string) bool {

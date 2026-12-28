@@ -418,23 +418,44 @@ func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) P
 	return s.PlanRegistry.ProviderFor(source.Adapter.Kind)
 }
 
+// Downloaders may echo a source URL without its fragment or query. Strip
+// those forms too, before observers, output tails and persisted diagnostics.
+func sourceURLRedactor(raw string) func(string) string {
+	raw = strings.TrimSpace(raw)
+	display := output.DisplayURL(raw)
+	if raw == display {
+		return func(text string) string { return text }
+	}
+	withoutFragment, _, _ := strings.Cut(raw, "#")
+	base, _, _ := strings.Cut(withoutFragment, "?")
+	pairs := []string{raw, display}
+	if withoutFragment != "" && withoutFragment != raw {
+		pairs = append(pairs, withoutFragment, display)
+	}
+	if base != "" && base != withoutFragment && base != display {
+		pairs = append(pairs, base, display)
+	}
+	return strings.NewReplacer(pairs...).Replace
+}
+
 func buildExecFailureDetails(source config.Source, spec ExecSpec, execResult ExecResult) map[string]any {
+	redact := sourceURLRedactor(source.URL)
 	details := map[string]any{
 		"adapter_kind": source.Adapter.Kind,
-		"command":      spec.DisplayCommand,
+		"command":      redact(spec.DisplayCommand),
 		"exit_code":    execResult.ExitCode,
 		"duration_ms":  execResult.Duration.Milliseconds(),
 		"timed_out":    execResult.TimedOut,
 		"interrupted":  execResult.Interrupted,
 	}
 	if execResult.Err != nil {
-		details["error"] = execResult.Err.Error()
+		details["error"] = redact(execResult.Err.Error())
 	}
 	if stdoutTail := strings.TrimSpace(execResult.StdoutTail); stdoutTail != "" {
-		details["stdout_tail"] = stdoutTail
+		details["stdout_tail"] = redact(stdoutTail)
 	}
 	if stderrTail := strings.TrimSpace(execResult.StderrTail); stderrTail != "" {
-		details["stderr_tail"] = stderrTail
+		details["stderr_tail"] = redact(stderrTail)
 	}
 	return details
 }
@@ -550,6 +571,18 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 }
 
 func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source) ExecSpec {
+	if raw := strings.TrimSpace(source.URL); raw != output.DisplayURL(raw) {
+		redact := sourceURLRedactor(raw)
+		prior := spec.RedactOutput
+		spec.RedactOutput = func(line string) string {
+			line = redact(line)
+			if prior != nil {
+				return prior(line)
+			}
+			return line
+		}
+		spec.DisplayCommand = spec.RedactOutput(spec.DisplayCommand)
+	}
 	if flow == nil || flow.Parser == nil {
 		return spec
 	}
@@ -1137,23 +1170,17 @@ func (s *Syncer) runGenericAdapter(
 			})
 		}
 		outcome.Failed++
+		details := buildExecFailureDetails(source, spec, execResult)
+		details["dir"] = spec.Dir
+		details["planned_download_count"] = sourcePreflight.PlannedDownloadCount
+		details["terminal_track_outcomes"] = flow.TerminalTrackOutcomes
 		_ = s.Emitter.Emit(output.Event{
 			Timestamp: s.Now(),
 			Level:     output.LevelError,
 			Event:     output.EventSourceFailed,
 			SourceID:  source.ID,
 			Message:   fmt.Sprintf("[%s] command exited successfully but produced no terminal track outcomes for %d planned downloads", source.ID, sourcePreflight.PlannedDownloadCount),
-			Details: map[string]any{
-				"adapter_kind":            source.Adapter.Kind,
-				"command":                 spec.DisplayCommand,
-				"dir":                     spec.Dir,
-				"exit_code":               execResult.ExitCode,
-				"planned_download_count":  sourcePreflight.PlannedDownloadCount,
-				"terminal_track_outcomes": flow.TerminalTrackOutcomes,
-				"duration_ms":             execResult.Duration.Milliseconds(),
-				"stdout_tail":             strings.TrimSpace(execResult.StdoutTail),
-				"stderr_tail":             strings.TrimSpace(execResult.StderrTail),
-			},
+			Details:   details,
 		})
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome

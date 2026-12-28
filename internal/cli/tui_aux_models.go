@@ -355,14 +355,12 @@ func (m tuiInitModel) Update(msg tea.Msg) (tuiInitModel, tea.Cmd) {
 					m.prompt.reply <- tuiPromptResult{Input: strings.TrimSpace(m.prompt.input)}
 					m.prompt = nil
 					return m, m.waitRunMsgCmd()
-				case "esc", "q":
+				case "esc":
 					m.prompt.reply <- tuiPromptResult{Canceled: true}
 					m.prompt = nil
 					return m, m.waitRunMsgCmd()
 				case "backspace", "ctrl+h":
-					if len(m.prompt.input) > 0 {
-						m.prompt.input = m.prompt.input[:len(m.prompt.input)-1]
-					}
+					m.prompt.input = deleteLastRune(m.prompt.input)
 					return m, nil
 				default:
 					if len(typed.Runes) > 0 {
@@ -431,7 +429,7 @@ func (m tuiInitModel) promptView() string {
 			"Init Workflow",
 			state.prompt,
 			fmt.Sprintf("value=%q", displayInput),
-			"type to edit  backspace: delete  enter: submit  esc/q: cancel",
+			"type to edit  backspace: delete  enter: submit  esc: cancel",
 		}, "\n")
 	default:
 		return "Init Workflow\nUnknown prompt state"

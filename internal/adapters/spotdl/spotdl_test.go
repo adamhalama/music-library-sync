@@ -48,6 +48,7 @@ func TestBuildExecSpecWithExistingStateFile(t *testing.T) {
 }
 
 func TestBuildExecSpecWithMissingStateFile(t *testing.T) {
+	const raw = "https://fixture-user:fixture-pass@open.spotify.com/playlist/b?fixture-query#fixture-fragment"
 	tmp := t.TempDir()
 	targetDir := filepath.Join(tmp, "target")
 	stateDir := filepath.Join(tmp, "state")
@@ -63,7 +64,7 @@ func TestBuildExecSpecWithMissingStateFile(t *testing.T) {
 		ID:        "spotify-b",
 		Type:      config.SourceTypeSpotify,
 		TargetDir: targetDir,
-		URL:       "https://open.spotify.com/playlist/b",
+		URL:       raw,
 		StateFile: "playlist.sync.spotdl",
 		Adapter:   config.AdapterSpec{Kind: "spotdl"},
 	}, config.Defaults{StateDir: stateDir, ArchiveFile: "archive.txt", Threads: 1}, 2*time.Minute)
@@ -72,6 +73,9 @@ func TestBuildExecSpecWithMissingStateFile(t *testing.T) {
 	}
 
 	joined := strings.Join(spec.Args, " ")
+	if spec.Args[1] != raw || strings.Contains(spec.DisplayCommand, "fixture-") || !strings.Contains(spec.DisplayCommand, "https://open.spotify.com/playlist/b") {
+		t.Fatalf("unexpected execution or display URL: %v / %s", spec.Args, spec.DisplayCommand)
+	}
 	if !strings.Contains(joined, "--save-file") {
 		t.Fatalf("expected --save-file when state is missing, got %v", spec.Args)
 	}

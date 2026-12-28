@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,10 @@ import (
 
 func TestParseSoundCloudTrackList(t *testing.T) {
 	payload := []byte("111\tTrack One\thttps://soundcloud.com/u/one\n222\tTrack Two\thttps://soundcloud.com/u/two\n")
-	tracks := parseSoundCloudTrackList(payload)
+	tracks, err := parseSoundCloudTrackList(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(tracks) != 2 {
 		t.Fatalf("expected 2 tracks, got %d", len(tracks))
 	}
@@ -465,5 +469,13 @@ func TestLoadSoundCloudLocalIndexStageSkipsScanWhenNotNeeded(t *testing.T) {
 	}
 	if len(result.Index) != 0 {
 		t.Fatalf("expected empty index when scan skipped, got %+v", result.Index)
+	}
+}
+
+func TestParseSoundCloudTrackListRejectsTruncatedListing(t *testing.T) {
+	payload := "111\tFirst\n222\t" + strings.Repeat("x", bufio.MaxScanTokenSize) + "\n333\tLast\n"
+	tracks, err := parseSoundCloudTrackList([]byte(payload))
+	if err == nil || len(tracks) != 0 {
+		t.Fatalf("oversized row must fail without a usable prefix, got %d tracks, err=%v", len(tracks), err)
 	}
 }

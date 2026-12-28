@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jaa/update-downloads/internal/config"
@@ -502,7 +503,7 @@ func (m tuiConfigEditorModel) updateEdit(msg tea.KeyMsg) (tuiConfigEditorModel, 
 		m.saveResult = nil
 		m.revalidate()
 		return m, nil
-	case "esc", "q":
+	case "esc":
 		m.edit = nil
 		return m, nil
 	case "left", "ctrl+b":
@@ -1391,6 +1392,11 @@ func tuiConfigEditorEditHelp(key string) []string {
 
 func utf8RuneCount(value string) int {
 	return len([]rune(value))
+}
+
+func deleteLastRune(value string) string {
+	_, size := utf8.DecodeLastRuneInString(value)
+	return value[:len(value)-size]
 }
 
 func deleteRuneAt(value string, idx int) string {

@@ -280,7 +280,7 @@ func (m tuiFreeDLModel) updateConfigEdit(msg tea.KeyMsg) tuiFreeDLModel {
 		m.configErr = nil
 		m.configSaveErr = nil
 		m.revalidateConfig()
-	case "esc", "q":
+	case "esc":
 		m.configEdit = nil
 	case "left", "ctrl+b":
 		if m.configEdit.Cursor > 0 {

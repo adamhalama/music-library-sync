@@ -16,7 +16,7 @@ func TestBuildPlanSourceDetails(t *testing.T) {
 		ID:        "scdl-source",
 		Type:      config.SourceTypeSoundCloud,
 		TargetDir: "~/Music",
-		URL:       "https://soundcloud.com/user/likes?utm_source=test",
+		URL:       "https://fixture-user:fixture-pass@soundcloud.com/user/likes?utm_source=test#fixture-fragment",
 		StateFile: "scdl-source.sync.scdl",
 		Adapter:   config.AdapterSpec{Kind: "scdl"},
 	}
@@ -33,6 +33,9 @@ func TestBuildPlanSourceDetails(t *testing.T) {
 	}
 	if details.URL != "https://soundcloud.com/user/likes" {
 		t.Fatalf("expected sanitized url without query, got %q", details.URL)
+	}
+	if got := (tuiSyncModel{}).planSourceDetailsForSource(source).URL; got != details.URL {
+		t.Fatalf("sync TUI URL = %q, want %q", got, details.URL)
 	}
 	if details.StateFile == "" || filepath.Base(details.StateFile) != "scdl-source.sync.scdl" {
 		t.Fatalf("expected resolved state file path, got %q", details.StateFile)
