@@ -292,7 +292,8 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 	if err != nil {
 		return err
 	}
-	matches := matchSpotifyMigration(p.tracks, files)
+	index := indexMigrationFiles(files)
+	matches := index.match(p.tracks)
 	for i, t := range p.tracks {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -317,9 +318,10 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 			p.tracks[i].ISRC = normalizeMigrationISRC(meta.ISRC)
 		}
 	}
-	matches = matchSpotifyMigration(p.tracks, files)
+	matches = index.match(p.tracks)
 	counts := map[string]int{}
 	used := map[int]bool{}
+	seededFiles := make([]bool, len(files))
 	var state bytes.Buffer
 	allNewHaveISRC := true
 	for i, t := range p.tracks {
@@ -334,6 +336,12 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 			p.tracks[i].Title, p.tracks[i].Artist = local.Title, local.Artist
 		}
 		used[m.Local] = true
+		for _, j := range index.identities(t) {
+			seededFiles[j] = true
+		}
+		for _, j := range index.recordings(t) {
+			seededFiles[j] = true
+		}
 		counts[m.Method]++
 		fmt.Fprintln(&state, formatSpotifyStateLine(t.ID, spotifyStateEntry{
 			DisplayName: spotifyTrackLocalTitle(p.tracks[i].spotifyRemoteTrack),
@@ -346,11 +354,7 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 		if used[i] {
 			continue
 		}
-		sameRecording := slices.ContainsFunc(p.tracks, func(t spotifyMigrationTrack) bool {
-			_, seeded := matches[t.ID]
-			return seeded && (migrationIDsMatch(t, file) || migrationISRCsMatch(t, file))
-		})
-		if sameRecording {
+		if seededFiles[i] {
 			duplicate = append(duplicate, file.Path)
 		} else {
 			unmatched = append(unmatched, file.Path)
@@ -366,9 +370,7 @@ func (p *spotifyMigrationPlan) build(ctx context.Context, deps spotifyMigrationD
 		if _, ok := matches[track.ID]; ok {
 			continue
 		}
-		possible := slices.ContainsFunc(files, func(f spotifyMigrationLocal) bool {
-			return migrationIDsMatch(track, f) || migrationISRCsMatch(track, f) || migrationTagsMatch(track, f)
-		})
+		possible := len(index.identities(track)) > 0 || len(index.recordings(track)) > 0 || len(index.tagged(track)) > 0
 		switch {
 		case possible:
 			p.ambiguous++

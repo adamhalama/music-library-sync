@@ -54,10 +54,16 @@ func (p *SpotifyDeemixPlanProvider) Build(
 		}
 		toggleable := status != PlanRowAlreadyDownloaded
 		_, selected := plannedSet[track.ID]
+		title := spotifyTrackRowTitle(track)
+		if !toggleable && (strings.TrimSpace(track.Title) == "" || track.Title == track.ID || strings.TrimSpace(track.Artist) == "") {
+			if saved := strings.TrimSpace(plan.State.Entries[track.ID].DisplayName); saved != "" && saved != track.ID {
+				title = saved
+			}
+		}
 		rows = append(rows, PlanRow{
 			Index:             i + 1,
 			RemoteID:          track.ID,
-			Title:             spotifyTrackRowTitle(track),
+			Title:             title,
 			Status:            status,
 			Toggleable:        toggleable,
 			SelectedByDefault: toggleable && selected,
@@ -171,9 +177,6 @@ func buildSpotifyDeemixPlan(
 		}
 	}
 	tracks = applySpotifyPlanWindow(tracks, opts.PlanLimit, EffectivePlanWindow(source, opts))
-	tracks = enrichSpotifyRemoteTrackMetadata(ctx, tracks)
-
-	plan.TrackMetadata = buildSpotifyTrackMetadataIndex(tracks)
 
 	state, stateStore, err := loadSpotifySyncState(stateFilePath)
 	if err != nil {
@@ -187,6 +190,25 @@ func buildSpotifyDeemixPlan(
 	if err != nil {
 		return plan, nil, nil, nil, nil, fmt.Errorf("resolve target_dir: %w", err)
 	}
+
+	// Reserve paths in the same order as preflight. A second claimant or a
+	// missing file still needs real metadata for matching and execution.
+	consumed := map[string]struct{}{}
+	for i, track := range tracks {
+		if err := ctx.Err(); err != nil {
+			return plan, nil, nil, nil, nil, err
+		}
+		entry := state.Entries[track.ID]
+		present := spotifyStateTrackPresent(targetDir, entry, consumed)
+		if name := strings.TrimSpace(entry.DisplayName); present && name != "" && name != track.ID {
+			continue
+		}
+		enrichSpotifyTrack(ctx, &tracks[i])
+	}
+	if err := ctx.Err(); err != nil {
+		return plan, nil, nil, nil, nil, err
+	}
+	plan.TrackMetadata = buildSpotifyTrackMetadataIndex(tracks)
 
 	preflight, archiveGapIDs, knownGapIDs, plannedTrackIDs, existingTrackIDs, backfills := buildSpotifyPreflight(tracks, state, targetDir, mode)
 	if resolveAskOnExisting(source, opts) &&

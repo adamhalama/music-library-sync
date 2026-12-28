@@ -91,3 +91,59 @@ func TestVerifyRecordingRejectsFrameAlignedTruncatedMP3(t *testing.T) {
 		})
 	}
 }
+
+func TestSpotifyScratchInventoryStillChecksEveryPath(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "Song.mp3")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache := scratchInventories{}
+	if ok, err := cache.exists(root, "Song.mp3"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.exists(root, "Song.mp3"); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := os.Symlink("elsewhere", path); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.exists(root, "Song.mp3"); ok || err == nil {
+		t.Fatal("symlink accepted", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "SONG.mp3"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := scratchPathExists(root, "Song.mp3"); ok || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatal("stale publication check", err)
+	}
+}
+
+func TestSpotifyScratchInventoryRejectsCollisions(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"Song.mp3", "SONG.mp3", "Other.mp3"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := scratchInventories{}
+	if ok, err := cache.exists(root, "Other.mp3"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if files, err := os.ReadDir(root); err != nil {
+		t.Fatal(err)
+	} else if len(files) < 3 {
+		t.Skip("case-insensitive filesystem")
+	}
+	for _, name := range []string{"Song.mp3", "SONG.mp3", "song.mp3"} {
+		if ok, err := cache.exists(root, name); ok || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatal(name, ok, err)
+		}
+	}
+}

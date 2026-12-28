@@ -52,30 +52,37 @@ func enrichSpotifyRemoteTrackMetadata(ctx context.Context, tracks []spotifyRemot
 		return tracks
 	}
 	out := append([]spotifyRemoteTrack(nil), tracks...)
-	for i, track := range out {
-		if hasUsableSpotifyMetadata(spotifyTrackMetadata{Title: track.Title, Artist: track.Artist, Album: track.Album}) {
-			continue
+	for i := range out {
+		if ctx.Err() != nil {
+			break
 		}
-		id := extractSpotifyTrackID(track.ID)
-		if id == "" {
-			continue
-		}
-		metadata, err := fetchSpotifyTrackMetadataFn(ctx, id)
-		if err != nil {
-			continue
-		}
-		metadata = normalizeSpotifyTrackMetadata(metadata)
-		if strings.TrimSpace(metadata.Title) != "" {
-			out[i].Title = metadata.Title
-		}
-		if strings.TrimSpace(metadata.Artist) != "" {
-			out[i].Artist = metadata.Artist
-		}
-		if strings.TrimSpace(metadata.Album) != "" {
-			out[i].Album = metadata.Album
-		}
+		enrichSpotifyTrack(ctx, &out[i])
 	}
 	return out
+}
+
+func enrichSpotifyTrack(ctx context.Context, track *spotifyRemoteTrack) {
+	if hasUsableSpotifyMetadata(spotifyTrackMetadata{Title: track.Title, Artist: track.Artist, Album: track.Album}) {
+		return
+	}
+	id := extractSpotifyTrackID(track.ID)
+	if id == "" {
+		return
+	}
+	metadata, err := fetchSpotifyTrackMetadataFn(ctx, id)
+	if err != nil {
+		return
+	}
+	metadata = normalizeSpotifyTrackMetadata(metadata)
+	if strings.TrimSpace(metadata.Title) != "" {
+		track.Title = metadata.Title
+	}
+	if strings.TrimSpace(metadata.Artist) != "" {
+		track.Artist = metadata.Artist
+	}
+	if strings.TrimSpace(metadata.Album) != "" {
+		track.Album = metadata.Album
+	}
 }
 
 // enrichUnnamedSpotifyTracks looks up names only for tracks enumerated without

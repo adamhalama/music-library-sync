@@ -66,3 +66,41 @@ func TestMergeLegacyMigrationState(t *testing.T) {
 		t.Fatalf("unexpected legacy metadata: %+v", got)
 	}
 }
+
+func TestSpotifyMigrationIdentityOwnership(t *testing.T) {
+	a := spotifyMigrationTrack{spotifyRemoteTrack: spotifyRemoteTrack{ID: "a"}, Path: "legacy.mp3"}
+	b := spotifyMigrationTrack{spotifyRemoteTrack: spotifyRemoteTrack{ID: "b"}, Path: "legacy.mp3"}
+	files := []spotifyMigrationLocal{{ID: "a", Path: "other.mp3"}, {Path: "legacy.mp3"}}
+	// A claims both files, so B cannot take the shared file even though it
+	// is B's only candidate.
+	idx := indexMigrationFiles(files)
+	for i := 0; i < 2; i++ {
+		if got := idx.match([]spotifyMigrationTrack{a, b}); len(got) != 0 {
+			t.Fatal(got)
+		}
+	}
+	if got := idx.match([]spotifyMigrationTrack{b}); got["b"] != (spotifyMigrationMatch{Local: 1, Method: "ID"}) {
+		t.Fatal(got)
+	}
+	files[1].ID = "unrelated"
+	if got := matchSpotifyMigration([]spotifyMigrationTrack{a, b}, files); len(got) != 1 || got["a"].Method != "ID" {
+		t.Fatal(got)
+	}
+}
+
+func TestSpotifyMigrationSharedTagClaims(t *testing.T) {
+	tags := spotifyMigrationTags{Title: "Song", Artist: "Artist", Duration: time.Minute}
+	files := []spotifyMigrationLocal{{Path: "one", spotifyMigrationTags: tags}, {Path: "two", spotifyMigrationTags: tags}}
+	files[1].Duration += 5 * time.Second
+	a := spotifyMigrationTrack{spotifyRemoteTrack: spotifyRemoteTrack{ID: "a", Title: tags.Title, Artist: tags.Artist, Duration: tags.Duration}}
+	b := a
+	b.ID = "b"
+	b.Duration += 3 * time.Second
+	if got := matchSpotifyMigration([]spotifyMigrationTrack{a, b}, files); len(got) != 0 {
+		t.Fatal(got)
+	}
+	files[0].ID = a.ID
+	if got := matchSpotifyMigration([]spotifyMigrationTrack{a, b}, files); got["a"].Method != "ID" || got["b"] != (spotifyMigrationMatch{Local: 1, Method: "tags"}) {
+		t.Fatal(got)
+	}
+}

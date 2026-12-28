@@ -12,7 +12,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
-func withSpotifyDeemixPlanStubs(t *testing.T, tracks []spotifyRemoteTrack) {
+func withSpotifyDeemixPlanStubs(t testing.TB, tracks []spotifyRemoteTrack) {
 	t.Helper()
 	origResolveCreds := resolveSpotifyCredentialsFn
 	origResolveARL := resolveDeemixARLFn
@@ -89,7 +89,7 @@ func TestApplySpotifyPlanWindowLatestWithoutAddedAtUsesTailReversed(t *testing.T
 	}
 }
 
-func testSpotifyDeemixPlanSource(t *testing.T) (config.Config, config.Source, string, string) {
+func testSpotifyDeemixPlanSource(t testing.TB) (config.Config, config.Source, string, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	targetDir := filepath.Join(tmp, "target")
@@ -216,5 +216,56 @@ func TestSpotifyDeemixPlanProviderEnrichesIDOnlyPlaylistRows(t *testing.T) {
 	}
 	if rows[0].Title != "Artist 1 - Track 1" || rows[1].Title != "Artist 2 - Track 2" {
 		t.Fatalf("expected enriched row titles, got %+v", rows)
+	}
+}
+
+func TestSpotifyPlanReusesOnlyVerifiedOwnedPaths(t *testing.T) {
+	cfg, src, dir, path := testSpotifyDeemixPlanSource(t)
+	const data = "1abc234def\ttitle=Saved+Name\tpath=owned.mp3\n2abc234def\ttitle=Duplicate\tpath=owned.mp3\n3abc234def\ttitle=Missing\tpath=gone.mp3\n4abc234def\ttitle=Empty\tpath=empty.mp3\n"
+	for file, body := range map[string]string{path: data, filepath.Join(dir, "owned.mp3"): "ok", filepath.Join(dir, "empty.mp3"): ""} {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := []string{"1abc234def", "2abc234def", "3abc234def", "4abc234def", "5abc234def"}
+	var tracks []spotifyRemoteTrack
+	for _, id := range ids {
+		tracks = append(tracks, spotifyRemoteTrack{ID: id, Title: id})
+	}
+	withSpotifyDeemixPlanStubs(t, tracks)
+	var calls []string
+	fetchSpotifyTrackMetadataFn = func(_ context.Context, id string) (spotifyTrackMetadata, error) {
+		calls = append(calls, id)
+		return spotifyTrackMetadata{Title: "Song " + id, Artist: "Remote", Album: "Album"}, nil
+	}
+	plan, err := NewSpotifyDeemixPlanProvider().Build(context.Background(), cfg, src, SyncOptions{Plan: true, PlanWindow: PlanWindowFirst, ScanGaps: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := plan.Rows()
+	if !reflect.DeepEqual(calls, ids[1:]) || rows[0].Title != "Saved Name" || rows[0].Toggleable {
+		t.Fatal(calls, rows)
+	}
+	for _, row := range rows[1:] {
+		if !row.Toggleable || row.Title != "Remote - Song "+row.RemoteID || plan.(*spotifyDeemixSourcePlan).plan.TrackMetadata[row.RemoteID].Album != "Album" {
+			t.Fatal(row)
+		}
+	}
+}
+
+func TestSpotifyPlanStopsOnCancelledLookup(t *testing.T) {
+	cfg, src, _, _ := testSpotifyDeemixPlanSource(t)
+	withSpotifyDeemixPlanStubs(t, []spotifyRemoteTrack{{ID: "1abc234def"}, {ID: "2abc234def"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	fetchSpotifyTrackMetadataFn = func(context.Context, string) (spotifyTrackMetadata, error) {
+		calls++
+		cancel()
+		return spotifyTrackMetadata{}, ctx.Err()
+	}
+	_, err := NewSpotifyDeemixPlanProvider().Build(ctx, cfg, src, SyncOptions{Plan: true})
+	if err != context.Canceled || calls != 1 {
+		t.Fatal(err, calls)
 	}
 }
