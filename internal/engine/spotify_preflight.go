@@ -503,10 +503,20 @@ func buildSpotifyPreflight(
 	targetDir string,
 	mode SoundCloudMode,
 ) (SoundCloudPreflight, map[string]struct{}, map[string]struct{}, []string, []string, []spotifyStateBackfillEntry) {
+	return buildSpotifyPreflightWithScan(remoteTracks, state, targetDir, mode, scanLocalMediaTitlePathIndex)
+}
+
+func buildSpotifyPreflightWithScan(
+	remoteTracks []spotifyRemoteTrack,
+	state spotifySyncState,
+	targetDir string,
+	mode SoundCloudMode,
+	scan func(string) map[string][]string,
+) (SoundCloudPreflight, map[string]struct{}, map[string]struct{}, []string, []string, []spotifyStateBackfillEntry) {
 	archiveGapIDs := map[string]struct{}{}
 	knownGapIDs := map[string]struct{}{}
 	existingKnownIDs := make([]string, 0, len(remoteTracks))
-	availableLocalPaths := scanLocalMediaTitlePathIndex(targetDir)
+	var availableLocalPaths map[string][]string
 	consumedStatePaths := map[string]struct{}{}
 	backfillEntries := []spotifyStateBackfillEntry{}
 
@@ -528,6 +538,9 @@ func buildSpotifyPreflight(
 		_, hasLocal := localIDs[track.ID]
 		localPath := ""
 		if !hasLocal {
+			if availableLocalPaths == nil {
+				availableLocalPaths = scan(targetDir)
+			}
 			for _, candidate := range spotifyTrackLocalTitleCandidates(track, entry) {
 				if matchedPath, ok := consumeLocalTitlePathMatch(availableLocalPaths, candidate, consumedStatePaths); ok {
 					hasLocal = true
