@@ -62,8 +62,8 @@ The local `.stignore` excludes `.udl-*` anywhere, including staging paths, locks
 
 ### Compare, delete and recover
 
-- `udl library status` lists files present on only one side, size differences, case and Unicode variants, Syncthing conflict copies, recorded tracks whose file is missing, and download records that conflict. Any of these exits `5`. It also prints tracks without a download record, archive IDs without a state row and IDs the other machine still lacks. Those alone do not change the exit code.
-- `udl library status --deep` also hashes every file on both machines. It finds files with the same size and different bytes, and exits `5` for missing records too. It reads the whole library, so run it before activation, after reconciling and after a rollback, not on a schedule.
+- `udl library status` lists files present on only one side, size differences, case and Unicode variants, Syncthing conflict copies, recorded tracks whose file is missing, and download records that conflict. Any of these exits `5`. Lines that start with `Note:` list tracks without a download record (`no record`), archive IDs without a state row (`archive only`) and IDs that a machine has not recorded yet (`id not recorded`). Notes alone do not change the exit code.
+- `udl library status --deep` also hashes every file on both machines. It finds files with the same size and different bytes, and exits `5` for notes too. It reads the whole library, so run it before activation, after reconciling and after a rollback, not on a schedule.
 - `udl library delete <path>...` shows the local and peer paths and asks `[y/N]`. After you confirm, it checks both machines again and moves each file into `.udl-quarantine/<time>/<original path>` under its own library root. A file that changed in the meantime is put back under its name, and the copy in quarantine is kept. Use the same command after a hand delete to finish the deletion, or restore the file from the remaining side if the deletion was accidental. `--no-input` declines deletion.
 - A result of `unknown` means the connection failed after the request was sent. Run `udl library status` before trying again.
 - A `.sync-conflict-*` file preserves one of two concurrent edits. Compare both copies and keep the desired version. Use `udl library delete` on the unwanted copy. Recover a previous remote replacement from `.stversions` using the Syncthing GUI if needed.
@@ -242,7 +242,7 @@ udl library append-only sync --dry-run
 The first command must print the library account and a reply that contains `"version":1`. Reconcile every difference while the old push is disabled. Copy missing append-only files with `udl library append-only sync`. Then run `status --deep` again. Continue only if one of these is true:
 
 - It exits `0`.
-- It exits `5` and the **only** entries are tracks without a download record and archive IDs without a state row, and you have checked that list against the originals you know about. Save the list. Any new entry later needs an explanation.
+- It exits `5`, and apart from the list of append-only folders it prints **only** `Note: no record` and `Note: archive only` lines that match the originals you know about. Save them. Any new line later needs an explanation.
 
 List symlinks on both machines with `find <root> -type l`. udl and Navidrome do not treat them as tracks. Replace or move them out of the library before continuing. Compare every [phone publication](#phone-publications) as well.
 
