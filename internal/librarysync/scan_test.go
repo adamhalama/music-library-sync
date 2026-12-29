@@ -80,7 +80,8 @@ func TestScanUnchangedSkipsWithoutLockOrSettle(t *testing.T) {
 		if r.URL.Path != "/rest/db/status" || r.URL.Query().Get("folder") != "music files" || r.Header.Get("X-API-Key") != "private-key" {
 			t.Error("invalid Syncthing request")
 		}
-		writeSyncthing(w, "idle", 0)
+		// The peer goes offline after the first scan.
+		writeSyncthing(w, "idle", int(syncCalls.Load()-1))
 	}, func(w http.ResponseWriter, r *http.Request) {
 		assertAuth(t, r)
 		navCalls.Add(1)
@@ -106,7 +107,7 @@ func TestScanUnchangedSkipsWithoutLockOrSettle(t *testing.T) {
 	start := time.Now()
 	second, err := scanner.Run(context.Background(), ScanOptions{WaitSettled: true, IfChanged: true, Timeout: 500 * time.Millisecond})
 	elapsed := time.Since(start)
-	if err != nil || !second.Skipped || elapsed >= 400*time.Millisecond || navCalls.Load() != 3 || syncCalls.Load() != 1 {
+	if err != nil || !second.Skipped || second.Warning == "" || elapsed >= 400*time.Millisecond || navCalls.Load() != 3 {
 		t.Fatalf("unchanged scan = %+v, %v, elapsed = %v, nav = %d, sync = %d", second, err, elapsed, navCalls.Load(), syncCalls.Load())
 	}
 }

@@ -63,86 +63,72 @@ func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	skipped, err := s.run(ctx, options)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	// Syncthing never delays a scan. Report a stall even when nothing changed.
+	return ScanResult{Skipped: skipped, Warning: s.syncthingWarning(ctx)}, nil
+}
 
-	lockPath := s.settings.Navidrome.ScanLock
-	marker := lockPath + ".sequence"
-
+func (s Scanner) run(ctx context.Context, options ScanOptions) (skipped bool, err error) {
+	marker := s.settings.Navidrome.ScanLock + ".sequence"
 	var stamp string
 	if options.IfChanged {
-		var err error
-		stamp, err = s.fingerprint(ctx)
-		if err != nil {
-			return ScanResult{}, fmt.Errorf("fingerprint library: %w", err)
+		if stamp, err = s.fingerprint(ctx); err != nil {
+			return false, err
 		}
-		saved, err := readScanMarker(marker)
-		if err != nil {
-			return ScanResult{}, err
-		}
-		if saved == stamp {
-			return ScanResult{Skipped: true}, nil
+		if saved, err := readScanMarker(marker); err != nil || saved == stamp {
+			return err == nil, err
 		}
 	}
-
 	for {
 		if options.WaitSettled {
-			var err error
-			stamp, err = s.waitSettled(ctx, stamp)
-			if err != nil {
-				return ScanResult{}, err
+			if stamp, err = s.waitSettled(ctx, stamp); err != nil {
+				return false, err
 			}
 		}
-
-		lock, err := acquireScanLock(ctx, lockPath, options.OnWait)
-		if err != nil {
-			return ScanResult{}, err
+		current, skipped, err := s.lockedScan(ctx, options, marker, stamp)
+		if err != nil || skipped || current == stamp || !options.WaitSettled {
+			return skipped, err
 		}
-
-		if options.IfChanged || options.WaitSettled {
-			current, err := s.fingerprint(ctx)
-			if err != nil {
-				_ = lock.Close()
-				return ScanResult{}, fmt.Errorf("fingerprint library: %w", err)
-			}
-			if options.IfChanged {
-				saved, err := readScanMarker(marker)
-				if err != nil {
-					_ = lock.Close()
-					return ScanResult{}, err
-				}
-				if saved == current {
-					_ = lock.Close()
-					return ScanResult{Skipped: true}, nil
-				}
-			}
-			if options.WaitSettled && current != stamp {
-				_ = lock.Close()
-				stamp = current
-				continue
-			}
-			stamp = current
-		}
-
-		if err := s.scanNavidrome(ctx); err != nil {
-			_ = lock.Close()
-			return ScanResult{}, err
-		}
-		if options.IfChanged {
-			// Record the fingerprint sampled before scanning. A change during
-			// the scan must remain eligible for the next run.
-			if err := recordScanStamp(marker, stamp); err != nil {
-				_ = lock.Close()
-				return ScanResult{}, fmt.Errorf("record scan change marker: %w", err)
-			}
-		}
-		_ = lock.Close()
-		break
+		// The library changed while waiting for the lock. Settle again.
+		stamp = current
 	}
+}
 
-	var result ScanResult
-	if s.settings.Syncthing.FolderID != "" && s.settings.Syncthing.APIURL != "" {
-		result.Warning = s.syncthingWarning(ctx)
+// lockedScan holds the lock only while it rechecks and scans. With WaitSettled
+// it returns a different fingerprint, without scanning, if settled is stale.
+func (s Scanner) lockedScan(ctx context.Context, options ScanOptions, marker, settled string) (current string, skipped bool, err error) {
+	lock, err := acquireScanLock(ctx, s.settings.Navidrome.ScanLock, options.OnWait)
+	if err != nil {
+		return "", false, err
 	}
-	return result, nil
+	defer lock.Close()
+	if options.IfChanged || options.WaitSettled {
+		if current, err = s.fingerprint(ctx); err != nil {
+			return "", false, err
+		}
+	}
+	if options.IfChanged {
+		if saved, err := readScanMarker(marker); err != nil || saved == current {
+			return current, err == nil, err
+		}
+	}
+	if options.WaitSettled && current != settled {
+		return current, false, nil
+	}
+	if err := s.scanNavidrome(ctx); err != nil {
+		return current, false, err
+	}
+	if options.IfChanged {
+		// Record the fingerprint sampled before scanning. A change during
+		// the scan must remain eligible for the next run.
+		if err := recordScanStamp(marker, current); err != nil {
+			return current, false, fmt.Errorf("record scan change marker: %w", err)
+		}
+	}
+	return current, false, nil
 }
 
 func acquireScanLock(ctx context.Context, lockPath string, onWait func(string)) (*os.File, error) {
@@ -178,7 +164,7 @@ func (s Scanner) waitSettled(ctx context.Context, initial string) (string, error
 		}
 		current, err := s.fingerprint(ctx)
 		if err != nil {
-			return "", fmt.Errorf("fingerprint library: %w", err)
+			return "", err
 		}
 		now := time.Now()
 		switch {
@@ -253,7 +239,7 @@ func (s Scanner) fingerprint(ctx context.Context) (string, error) {
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("fingerprint library: %w", err)
 	}
 	slices.SortFunc(entries, func(a, b fingerprintEntry) int {
 		return cmp.Compare(a.path, b.path)
