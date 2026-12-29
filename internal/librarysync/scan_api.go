@@ -23,11 +23,9 @@ var scanHTTP = &http.Client{
 }
 
 type syncthingStatus struct {
-	State       string `json:"state"`
-	NeedFiles   *int   `json:"needFiles"`
-	InSyncFiles *int   `json:"inSyncFiles"`
-	LocalFiles  *int   `json:"localFiles"`
-	Sequence    *int64 `json:"sequence"`
+	State     string `json:"state"`
+	Paused    bool   `json:"paused"`
+	NeedFiles *int   `json:"needFiles"`
 }
 
 func (s Scanner) syncthing(ctx context.Context) (*syncthingStatus, error) {
@@ -42,20 +40,61 @@ func (s Scanner) syncthing(ctx context.Context) (*syncthingStatus, error) {
 	if err := scanRequest(ctx, "Syncthing status", endpoint, params, key, &status); err != nil {
 		return nil, err
 	}
-	if status.State == "" || status.NeedFiles == nil || status.InSyncFiles == nil || status.LocalFiles == nil || status.Sequence == nil {
-		return nil, fmt.Errorf("Syncthing status response is missing folder state or counters")
-	}
 	return &status, nil
+}
+
+func (s Scanner) syncthingWarning(ctx context.Context) string {
+	status, err := s.syncthing(ctx)
+	if err != nil {
+		return "Syncthing status unavailable: " + err.Error()
+	}
+	var notes []string
+	if status.Paused {
+		notes = append(notes, "folder is paused")
+	} else if status.State == "" {
+		notes = append(notes, "folder state is missing")
+	} else if status.State != "idle" {
+		notes = append(notes, fmt.Sprintf("folder state is %q", status.State))
+	}
+	if status.NeedFiles == nil {
+		if !status.Paused && status.State == "idle" {
+			notes = append(notes, "pending file count is missing")
+		}
+	} else if *status.NeedFiles == 1 {
+		notes = append(notes, "1 pending file")
+	} else if *status.NeedFiles != 0 {
+		notes = append(notes, fmt.Sprintf("%d pending files", *status.NeedFiles))
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return "Syncthing: " + strings.Join(notes, ", ")
 }
 
 type subsonicResponse struct {
 	Response struct {
 		Status     string `json:"status"`
 		ScanStatus *struct {
-			Scanning *bool  `json:"scanning"`
-			Error    string `json:"error"`
+			Scanning *bool   `json:"scanning"`
+			LastScan *string `json:"lastScan"`
+			Error    string  `json:"error"`
 		} `json:"scanStatus"`
 	} `json:"subsonic-response"`
+}
+
+func parseLastScan(raw *string) (time.Time, bool, error) {
+	if raw == nil {
+		return time.Time{}, false, nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return time.Time{}, false, nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("invalid lastScan timestamp")
+	}
+	return parsed, true, nil
 }
 
 func (s Scanner) subsonicParams() (url.Values, error) {
@@ -95,9 +134,8 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 		return response, nil
 	}
 
-	if _, err := request("startScan"); err != nil {
-		return err
-	}
+	var hasBeforeLastScan bool
+	var beforeLastScan time.Time
 	for {
 		response, err := request("getScanStatus")
 		if err != nil {
@@ -108,11 +146,55 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 			return fmt.Errorf("Navidrome getScanStatus response is missing the scanning state")
 		}
 		if !*status.Scanning {
-			// A running scan can still report the previous scan's error.
-			if status.Error != "" {
-				return fmt.Errorf("Navidrome getScanStatus reported a scan error")
+			ts, ok, err := parseLastScan(status.LastScan)
+			if err != nil {
+				return fmt.Errorf("Navidrome getScanStatus: %w", err)
 			}
-			return nil
+			hasBeforeLastScan = ok
+			beforeLastScan = ts
+			break
+		}
+		if err := pause(ctx, s.poll); err != nil {
+			return fmt.Errorf("waiting for active Navidrome scan: %w", err)
+		}
+	}
+
+	startResp, err := request("startScan")
+	if err != nil {
+		return err
+	}
+	observedScanning := false
+	if status := startResp.Response.ScanStatus; status != nil && status.Scanning != nil && *status.Scanning {
+		observedScanning = true
+	}
+
+	for {
+		response, err := request("getScanStatus")
+		if err != nil {
+			return err
+		}
+		status := response.Response.ScanStatus
+		if status == nil || status.Scanning == nil {
+			return fmt.Errorf("Navidrome getScanStatus response is missing the scanning state")
+		}
+		if *status.Scanning {
+			observedScanning = true
+		} else {
+			done := observedScanning || !hasBeforeLastScan
+			if !done {
+				afterLastScan, ok, err := parseLastScan(status.LastScan)
+				if err != nil {
+					return fmt.Errorf("Navidrome getScanStatus: %w", err)
+				}
+				done = !ok || afterLastScan.After(beforeLastScan)
+			}
+			if done {
+				// A running scan can still report the previous scan's error.
+				if status.Error != "" {
+					return fmt.Errorf("Navidrome getScanStatus reported a scan error")
+				}
+				return nil
+			}
 		}
 		if err := pause(ctx, s.poll); err != nil {
 			return fmt.Errorf("waiting for Navidrome scan: %w", err)
