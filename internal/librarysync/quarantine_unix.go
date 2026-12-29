@@ -56,6 +56,9 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 	if !validRelative(e.Path) || e.Path == "." || l.protected(e.Path) {
 		return fail("protected or invalid library path %q", e.Path)
 	}
+	if !e.Absent && !validSHA256Hex(e.SHA256) {
+		return fail("missing or invalid SHA-256 for %q", e.Path)
+	}
 	parts := strings.Split(e.Path, "/")
 	dirParts, fileName := parts[:len(parts)-1], parts[len(parts)-1]
 	exists := false
@@ -108,12 +111,14 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 
 	// Verify the moved file itself. A writer that still has it open keeps
 	// writing to the quarantined copy, so nothing here ever unlinks it.
-	matched := false
 	moved, info, err := openRegularFileNoFollow(quarDir, fileName)
-	if err == nil {
-		matched = info.ModTime().Equal(e.ModTime) && hashMatches(ctx, moved, e.Size, e.SHA256) == nil
-		_ = moved.Close()
+	if err != nil {
+		// Never link a symlink or other special entry back into the library.
+		_ = errors.Join(quarDir.Sync(), origParent.Sync())
+		return fail("%q was replaced during delete by something that cannot be read as a file (%v); it is kept at %q", e.Path, err, location)
 	}
+	matched := info.ModTime().Equal(e.ModTime) && hashMatches(ctx, moved, e.Size, e.SHA256) == nil
+	_ = moved.Close()
 	if !matched {
 		// Give the original name back unless something else already took it.
 		// Dropping the quarantine link here could lose the last copy.

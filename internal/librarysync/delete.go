@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -170,6 +171,12 @@ func quarantineEntryFromFile(path string, file *File) QuarantineEntry {
 	}
 }
 
+// SameConfig reports whether a newly loaded configuration still has the exact
+// roots, peer and sources that this library was built from.
+func (l *Library) SameConfig(cfg config.Config) bool {
+	return reflect.DeepEqual(l.cfg, cfg)
+}
+
 func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteResult, error) {
 	// Nothing has moved yet when this runs.
 	failAll := func(err error) ([]DeleteResult, error) {
@@ -184,6 +191,9 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 	fresh, err := newLocalLibrary(l.cfg, l.settings, l.peer)
 	if err != nil {
 		return failAll(err)
+	}
+	if fresh.root != l.root {
+		return failAll(errors.New("library root changed after the delete plan was shown"))
 	}
 	if _, isDefault := l.local.(localFS); !isDefault {
 		fresh.local = l.local

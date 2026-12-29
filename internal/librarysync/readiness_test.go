@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -36,6 +37,10 @@ func TestPolicyHandshakeVersionSkewBothDirections(t *testing.T) {
 		{"null unresolved", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":null}`, true},
 		{"unknown field", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[],"extra":1}`, true},
 		{"trailing data", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]} {"extra":1}`, true},
+		{"missing exact", `{"version":1,"paths":{},"append_folders":[{"source":"a","path":"a"}],"archive_only":[],"unresolved":[]}`, true},
+		{"null exact", `{"version":1,"paths":{},"append_folders":[{"source":"a","path":"a","exact":null}],"archive_only":[],"unresolved":[]}`, true},
+		{"empty archive ID", `{"version":1,"paths":{},"append_folders":[],"archive_only":[null],"unresolved":[]}`, false},
+		{"empty unresolved ID", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[""]}`, false},
 		{"protected only with archive_only", `{"version":1,"paths":{},"append_folders":[],"archive_only":["1"],"unresolved":[]}`, true},
 		{"protected only with unresolved", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":["1"]}`, true},
 	}
@@ -46,6 +51,11 @@ func TestPolicyHandshakeVersionSkewBothDirections(t *testing.T) {
 				t.Fatalf("decodeIDs(%s) = %v, want skew hint", tc.name, err)
 			}
 		})
+	}
+
+	inexact, err := decodeIDs(bytes.NewBufferString(`{"version":1,"paths":{},"append_folders":[{"source":"a","path":"b","exact":false}],"archive_only":[],"unresolved":[]}`), true)
+	if err != nil || !reflect.DeepEqual(inexact.AppendFolders, []AppendFolderPolicy{{Source: "a", Path: "b"}}) {
+		t.Fatalf("explicit exact=false = %+v, %v", inexact, err)
 	}
 
 	// Reverse skew direction: an older client expecting map[string]ProviderMapping
@@ -488,6 +498,82 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		}
 		if readFile(t, results[0].Quarantine) != "diff-data" {
 			t.Fatalf("quarantine copy lost: %q", readFile(t, results[0].Quarantine))
+		}
+	})
+
+	t.Run("symlink swapped in before the move stays only in quarantine", func(t *testing.T) {
+		cfg, _ := libraryFixture(t)
+		full := putFile(t, cfg.LibrarySync.Root, "song.mp3", "audio")
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outside := putFile(t, t.TempDir(), "outside.mp3", "audio")
+		if err := os.Chtimes(outside, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		prev := quarantineHookBeforeRename
+		defer func() { quarantineHookBeforeRename = prev }()
+		quarantineHookBeforeRename = func(string, string) {
+			if err := errors.Join(os.Remove(full), os.Symlink(outside, full)); err != nil {
+				t.Error(err)
+			}
+		}
+		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("audio"))}})
+		if err != nil || results[0].Status != quarantineStatusFailed || results[0].Quarantine == "" || !strings.Contains(results[0].Error, results[0].Quarantine) {
+			t.Fatalf("Quarantine = %+v, %v", results, err)
+		}
+		assertMissing(t, full)
+		if target, err := os.Readlink(results[0].Quarantine); err != nil || target != outside || readFile(t, outside) != "audio" {
+			t.Fatalf("quarantined symlink = %q, %v", target, err)
+		}
+	})
+
+	t.Run("manifest without a valid hash moves nothing", func(t *testing.T) {
+		cfg, _ := libraryFixture(t)
+		full := putFile(t, cfg.LibrarySync.Root, "song.mp3", "audio")
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sum := range []string{"", "abc", strings.Repeat("Z", 64)} {
+			results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sum}})
+			if err != nil || results[0].Status != quarantineStatusKept || results[0].Error == "" {
+				t.Fatalf("Quarantine(%q) = %+v, %v", sum, results, err)
+			}
+		}
+		assertMissing(t, filepath.Join(cfg.LibrarySync.Root, quarantineDirName))
+		if after, err := os.Stat(full); err != nil || !os.SameFile(info, after) {
+			t.Fatalf("file was touched: %v", err)
+		}
+	})
+
+	t.Run("library root redirected after the plan moves nothing", func(t *testing.T) {
+		cfg, _ := libraryFixture(t)
+		original, other := cfg.LibrarySync.Root, t.TempDir()
+		link := filepath.Join(t.TempDir(), "music")
+		if err := os.Symlink(original, link); err != nil {
+			t.Fatal(err)
+		}
+		cfg.LibrarySync.Root = link
+		cfg.Sources[0].TargetDir = filepath.Join(link, "archive")
+		full := putFile(t, original, "song.mp3", "audio")
+		if err := os.Link(full, filepath.Join(other, "song.mp3")); err != nil {
+			t.Fatal(err)
+		}
+		l := fixtureLibrary(t, cfg)
+		plan, err := l.PlanDelete(ctx, []string{"song.mp3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(os.Remove(link), os.Symlink(other, link)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.ApplyDelete(ctx, plan); err == nil || !strings.Contains(err.Error(), "library root changed") {
+			t.Fatalf("ApplyDelete = %v", err)
+		}
+		if readFile(t, full) != "audio" || readFile(t, filepath.Join(other, "song.mp3")) != "audio" {
+			t.Fatal("files were moved")
 		}
 	})
 
@@ -1393,6 +1479,9 @@ func TestStatusReportsDifferencesAndRecordProblems(t *testing.T) {
 		}
 		if !sawUnresolved || !sawConflict {
 			t.Fatalf("problems = %+v, want unresolved + conflict", st.Problems)
+		}
+		if len(findingPaths(st.Notes, kindIDMissing)) != 0 {
+			t.Fatalf("a conflicting ID is not a missing one: %+v", st.Notes)
 		}
 	})
 }

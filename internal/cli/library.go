@@ -205,6 +205,11 @@ func runLibraryDelete(ctx context.Context, app *AppContext, library *librarysync
 	if len(decision.Approved) == 0 {
 		return withExitCode(exitcode.PartialSuccess, fmt.Errorf("deletion was not confirmed"))
 	}
+	// The prompt can stay open for long. Protection must match the current file.
+	current, err := loadConfig(app)
+	if err != nil || !library.SameConfig(current) {
+		return withExitCode(exitcode.InvalidConfig, errors.Join(errors.New("configuration changed after the delete plan was shown; nothing was moved"), err))
+	}
 	results, applyErr := library.ApplyDelete(ctx, plan)
 	lines = nil
 	for _, item := range results {
@@ -482,15 +487,22 @@ func newLibraryReceiveCommand(app *AppContext) *cobra.Command {
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}
-			// One JSON line, then the file. A ReceiveAppendOnly call checks every field.
+			// One JSON line, then the file. Without these two fields a request
+			// would look like an empty file or a track without an ID.
 			in := bufio.NewReaderSize(app.IO.In, 64*1024)
 			header, err := in.ReadSlice('\n')
-			var req librarysync.ReceiveRequest
+			var wire struct {
+				librarysync.ReceiveRequest
+				Size       *int64  `json:"size"`
+				ProviderID *string `json:"provider_id"`
+			}
 			decoder := json.NewDecoder(bytes.NewReader(header))
 			decoder.DisallowUnknownFields()
-			if err != nil || decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF {
+			if err != nil || decoder.Decode(&wire) != nil || decoder.Decode(new(any)) != io.EOF || wire.Size == nil || wire.ProviderID == nil {
 				return withExitCode(exitcode.InvalidUsage, errors.New("invalid append-only receive header"))
 			}
+			req := wire.ReceiveRequest
+			req.Size, req.ProviderID = *wire.Size, *wire.ProviderID
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
 			res, err := librarysync.ReceiveAppendOnly(ctx, cfg, source, req, in)

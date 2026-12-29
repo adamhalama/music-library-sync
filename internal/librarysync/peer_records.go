@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -79,19 +80,32 @@ func decodeReply(out *bytes.Buffer, result any) error {
 
 // decodeIDs rejects every reply that an older or newer build could send.
 func decodeIDs(out *bytes.Buffer, protectedOnly bool) (IDsResponse, error) {
-	var resp IDsResponse
-	if err := decodeReply(out, &resp); err != nil || resp.Version != PolicyVersion ||
-		resp.Paths == nil || resp.AppendFolders == nil || resp.ArchiveOnly == nil || resp.Unresolved == nil ||
+	// The outer field replaces the embedded one, so a missing exact stays nil.
+	var wire struct {
+		IDsResponse
+		AppendFolders []struct {
+			Source string `json:"source"`
+			Path   string `json:"path"`
+			Exact  *bool  `json:"exact"`
+		} `json:"append_folders"`
+	}
+	err := decodeReply(out, &wire)
+	resp := wire.IDsResponse
+	if err != nil || resp.Version != PolicyVersion ||
+		resp.Paths == nil || wire.AppendFolders == nil || resp.ArchiveOnly == nil || resp.Unresolved == nil ||
+		slices.Contains(resp.ArchiveOnly, "") || slices.Contains(resp.Unresolved, "") ||
 		protectedOnly && len(resp.ArchiveOnly)+len(resp.Unresolved) != 0 {
 		return IDsResponse{}, errors.New("unexpected peer policy reply; install the same udl build on both machines")
 	}
 	folders := make(map[string]bool)
-	for _, folder := range resp.AppendFolders {
+	resp.AppendFolders = make([]AppendFolderPolicy, 0, len(wire.AppendFolders))
+	for _, folder := range wire.AppendFolders {
 		key := comparisonKey(folder.Path)
-		if folder.Source == "" || !validRelative(folder.Path) || folders[key] {
-			return IDsResponse{}, errors.New("invalid or duplicate append-only folder in peer policy")
+		if folder.Source == "" || folder.Exact == nil || !validRelative(folder.Path) || folders[key] {
+			return IDsResponse{}, errors.New("invalid or duplicate append-only folder in peer policy; check its configuration and install the same udl build on both machines")
 		}
 		folders[key] = true
+		resp.AppendFolders = append(resp.AppendFolders, AppendFolderPolicy{folder.Source, folder.Path, *folder.Exact})
 	}
 	seen := make(map[string]bool)
 	for path, id := range resp.Paths {

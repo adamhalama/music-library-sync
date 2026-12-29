@@ -166,17 +166,18 @@ func TestLibraryDeletePromptsOnceAndDefaultsToNo(t *testing.T) {
 		{"EOF without newline", "yes", false, exitcode.PartialSuccess},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg, _ := libraryCLIFixture(t)
+			cfg, file := libraryCLIFixture(t)
 			var files []string
 			for _, name := range []string{"same.mp3", "next.mp3"} {
 				files = append(files, makeLibraryCLIFile(t, cfg.LibrarySync.Root, name), makeLibraryCLIFile(t, cfg.LibrarySync.Peer.Root, name))
 			}
-			library, err := librarysync.New(cfg)
+			out := new(bytes.Buffer)
+			app := &AppContext{IO: IOStreams{In: strings.NewReader(test.input), Out: out, ErrOut: out}}
+			app.Opts.ConfigPath = file
+			library, err := libraryConfig(app)
 			if err != nil {
 				t.Fatal(err)
 			}
-			out := new(bytes.Buffer)
-			app := &AppContext{IO: IOStreams{In: strings.NewReader(test.input), Out: out, ErrOut: out}}
 			prompts := 0
 			ask := func(prompt string, defaultYes bool) (bool, error) {
 				prompts++
@@ -203,6 +204,84 @@ func TestLibraryDeletePromptsOnceAndDefaultsToNo(t *testing.T) {
 				t.Fatalf("expected quarantine location in output: %q", out.String())
 			}
 		})
+	}
+}
+
+func TestLibraryDeleteReloadsConfigurationAfterConfirmation(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		edit  func(t *testing.T, cfg *config.Config)
+		moved bool
+	}{
+		{"selected folder becomes append-only", func(t *testing.T, cfg *config.Config) {
+			source := cfg.Sources[0]
+			source.ID, source.StateFile, source.TargetDir = "sets", "sets.sync.scdl", filepath.Join(cfg.LibrarySync.Root, "sets")
+			cfg.Sources = append(cfg.Sources, source)
+		}, false},
+		{"local root", func(t *testing.T, cfg *config.Config) { cfg.LibrarySync.Root = t.TempDir() }, false},
+		{"peer root", func(t *testing.T, cfg *config.Config) { cfg.LibrarySync.Peer.Root = t.TempDir() }, false},
+		{"peer configuration", func(t *testing.T, cfg *config.Config) {
+			cfg.LibrarySync.Peer.UDLConfig = writeCLIConfig(t, filepath.Join(t.TempDir(), "other.yaml"), baseLibraryCLIConfig(t))
+		}, false},
+		{"state folder", func(t *testing.T, cfg *config.Config) { cfg.Defaults.StateDir = t.TempDir() }, false},
+		{"unreadable", nil, false},
+		{"rewritten without a change", func(*testing.T, *config.Config) {}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, file := libraryCLIFixture(t)
+			files := []string{makeLibraryCLIFile(t, cfg.LibrarySync.Root, "sets/song.mp3"), makeLibraryCLIFile(t, cfg.LibrarySync.Peer.Root, "sets/song.mp3")}
+			roots := []string{cfg.LibrarySync.Root, cfg.LibrarySync.Peer.Root}
+			out := new(bytes.Buffer)
+			app := &AppContext{IO: IOStreams{In: strings.NewReader(""), Out: out, ErrOut: out}}
+			app.Opts.ConfigPath = file
+			library, err := libraryConfig(app)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = runLibraryDelete(context.Background(), app, library, []string{"sets/song.mp3"}, func(string, bool) (bool, error) {
+				if test.edit == nil {
+					return true, os.WriteFile(file, []byte("sources: ["), 0o600)
+				}
+				test.edit(t, &cfg)
+				writeCLIConfig(t, file, cfg)
+				return true, nil
+			})
+			if test.moved {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if mapExitCode(err) != exitcode.InvalidConfig || !strings.Contains(err.Error(), "nothing was moved") {
+				t.Fatalf("delete after a configuration change = %v", err)
+			}
+			for i, path := range files {
+				if _, err := os.Stat(path); (err == nil) == test.moved {
+					t.Errorf("%q present = %v", path, err == nil)
+				}
+				if _, err := os.Stat(filepath.Join(roots[i], ".udl-quarantine")); (err == nil) != test.moved {
+					t.Errorf("quarantine created = %v", err == nil)
+				}
+			}
+		})
+	}
+}
+
+func TestLibraryReceiveRequiresEveryField(t *testing.T) {
+	cfg, file := libraryCLIFixture(t)
+	sum := fmt.Sprintf("%x", sha256.Sum256(nil))
+	for _, header := range []string{
+		`{"relative_path":"archive/a.mp3","sha256":"` + sum + `","size":0}`,
+		`{"relative_path":"archive/a.mp3","sha256":"` + sum + `","size":0,"provider_id":null}`,
+		`{"relative_path":"archive/a.mp3","sha256":"` + sum + `","provider_id":"7"}`,
+		`{"relative_path":"archive/a.mp3","size":0,"provider_id":"7"}`,
+		`{"sha256":"` + sum + `","size":0,"provider_id":"7"}`,
+		`{"relative_path":"archive/a.mp3","sha256":"` + sum + `","size":0,"provider_id":"7","extra":1}`,
+	} {
+		if code, _, _, err := runLibraryCLI(file, header+"\n", "append-only", "receive", "--source", "archive"); code == 0 || err == nil {
+			t.Errorf("accepted %s", header)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(cfg.LibrarySync.Root, "archive/a.mp3")); !os.IsNotExist(err) {
+		t.Fatalf("incomplete request published a file: %v", err)
 	}
 }
 

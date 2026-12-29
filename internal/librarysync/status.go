@@ -227,14 +227,17 @@ func (l *Library) checkRecords(ctx context.Context, status *Status, peerRec reco
 				peerByName[comparisonKey(name)], peerByID[mapping.ProviderID] = mapping.ProviderID, name
 			}
 		}
+		conflicted := make(map[string]bool)
 		for name, mapping := range localIDs.Paths {
 			if mapping.ProviderID == "" {
 				continue
 			}
 			if other := peerByName[comparisonKey(name)]; other != "" && other != mapping.ProviderID {
+				conflicted[comparisonKey(name)] = true
 				problem(StatusFinding{Kind: kindConflict, Path: name, ProviderID: mapping.ProviderID, Detail: "the peer records ID " + other + " for this path"})
 			}
 			if other := peerByID[mapping.ProviderID]; other != "" && other != name {
+				conflicted[comparisonKey(name)], conflicted[comparisonKey(other)] = true, true
 				problem(StatusFinding{Kind: kindConflict, Path: name, ProviderID: mapping.ProviderID, Detail: fmt.Sprintf("the peer records this ID for %q", other)})
 			}
 		}
@@ -245,7 +248,7 @@ func (l *Library) checkRecords(ctx context.Context, status *Status, peerRec reco
 			// Folders are sorted so that a nested source comes before its parent.
 			nested := slices.ContainsFunc(l.folders[:i], func(f appendFolder) bool { return containsPath(f.Path, name) })
 			a, b := localIDs.Paths[name], peerIDs.Paths[name]
-			if nested || !containsPath(folder.Path, name) || a.Reason != "" || b.Reason != "" {
+			if nested || !containsPath(folder.Path, name) || a.Reason != "" || b.Reason != "" || conflicted[comparisonKey(name)] {
 				continue
 			}
 			id := cmp.Or(a.ProviderID, b.ProviderID)
