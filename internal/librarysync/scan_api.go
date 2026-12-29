@@ -104,6 +104,16 @@ func (s Scanner) subsonicParams() (url.Values, error) {
 	return params, nil
 }
 
+func parseLastScan(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999-0700"} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("Navidrome getScanStatus returned invalid lastScan timestamp")
+}
+
 func (s Scanner) scanNavidrome(ctx context.Context) error {
 	params, err := s.subsonicParams()
 	if err != nil {
@@ -144,9 +154,16 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 
 	// Navidrome ignores startScan while a scan runs. That scan can already be
 	// past the new files, so let it finish first.
-	before, _, _, err := idle()
+	beforeRaw, _, _, err := idle()
 	if err != nil {
 		return err
+	}
+	var before time.Time
+	hasBefore := strings.TrimSpace(beforeRaw) != ""
+	if hasBefore {
+		if before, err = parseLastScan(beforeRaw); err != nil {
+			return err
+		}
 	}
 	response, err := request("startScan")
 	if err != nil {
@@ -155,13 +172,21 @@ func (s Scanner) scanNavidrome(ctx context.Context) error {
 	status := response.Response.ScanStatus
 	started := status != nil && status.Scanning != nil && *status.Scanning
 	for {
-		last, scanError, scanned, err := idle()
+		lastRaw, scanError, scanned, err := idle()
 		if err != nil {
 			return err
 		}
 		// An idle reply can predate the requested scan. Unless the scan was
-		// seen running, wait for the last scan time to change.
-		if started || scanned || before == "" || last != before {
+		// seen running, require lastScan to advance chronologically.
+		done := started || scanned || !hasBefore
+		if !done && strings.TrimSpace(lastRaw) != "" {
+			last, err := parseLastScan(lastRaw)
+			if err != nil {
+				return err
+			}
+			done = last.After(before)
+		}
+		if done {
 			// A running scan can still report the previous scan's error.
 			if scanError != "" {
 				return fmt.Errorf("Navidrome getScanStatus reported a scan error")

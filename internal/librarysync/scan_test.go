@@ -633,35 +633,56 @@ func TestNavidromeWaitsForRunningScanBeforeStartScan(t *testing.T) {
 }
 
 func TestNavidromeStaleIdleWithoutLastScanProgressFailsAndPreservesMarker(t *testing.T) {
-	var starts, postPolls atomic.Int32
 	const t0 = "2026-12-29T10:00:00Z"
-	opts := ScanOptions{IfChanged: true, Timeout: 120 * time.Millisecond}
-	cfg, scanner := scannerFixture(t, nil, func(w http.ResponseWriter, r *http.Request) {
-		assertAuth(t, r)
-		switch r.URL.Path {
-		case "/rest/startScan":
-			starts.Add(1)
-			writeNavidromeWithLastScan(w, false, t0)
-		case "/rest/getScanStatus":
-			if starts.Load() > 0 {
-				postPolls.Add(1)
+	for _, tc := range []struct {
+		name      string
+		after     string
+		wantErr   error
+		wantPolls int32
+	}{
+		{name: "same timestamp", after: t0, wantErr: context.DeadlineExceeded, wantPolls: 2},
+		{name: "earlier timestamp", after: "2026-12-29T09:55:00Z", wantErr: context.DeadlineExceeded, wantPolls: 2},
+		{name: "same instant different offset", after: "2026-12-29T11:00:00+01:00", wantErr: context.DeadlineExceeded, wantPolls: 2},
+		{name: "omitted after present", after: "", wantErr: context.DeadlineExceeded, wantPolls: 2},
+		{name: "invalid timestamp", after: "not-a-timestamp", wantPolls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var starts, postPolls atomic.Int32
+			opts := ScanOptions{IfChanged: true, Timeout: 120 * time.Millisecond}
+			cfg, scanner := scannerFixture(t, nil, func(w http.ResponseWriter, r *http.Request) {
+				assertAuth(t, r)
+				switch r.URL.Path {
+				case "/rest/startScan":
+					starts.Add(1)
+					writeNavidromeWithLastScan(w, false, tc.after)
+				case "/rest/getScanStatus":
+					if starts.Load() == 0 {
+						writeNavidromeWithLastScan(w, false, t0)
+						return
+					}
+					postPolls.Add(1)
+					if tc.after == "" {
+						writeNavidrome(w, false)
+						return
+					}
+					writeNavidromeWithLastScan(w, false, tc.after)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}, opts)
+			marker := cfg.LibrarySync.Navidrome.ScanLock + ".sequence"
+			if err := os.WriteFile(marker, []byte("previous-marker\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			writeNavidromeWithLastScan(w, false, t0)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}, opts)
-	marker := cfg.LibrarySync.Navidrome.ScanLock + ".sequence"
-	if err := os.WriteFile(marker, []byte("previous-marker\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
-	_, err := scanner.Run(context.Background(), opts)
-	if !errors.Is(err, context.DeadlineExceeded) || starts.Load() != 1 || postPolls.Load() < 2 {
-		t.Fatalf("stale idle reply should fail at deadline: err=%v, starts=%d, postPolls=%d", err, starts.Load(), postPolls.Load())
-	}
-	if got := readFile(t, marker); got != "previous-marker\n" {
-		t.Fatalf("marker advanced despite stale idle replies: %q", got)
+			_, err := scanner.Run(context.Background(), opts)
+			if err == nil || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) || starts.Load() != 1 || postPolls.Load() < tc.wantPolls {
+				t.Fatalf("stale idle reply should fail: err=%v, starts=%d, postPolls=%d", err, starts.Load(), postPolls.Load())
+			}
+			if got := readFile(t, marker); got != "previous-marker\n" {
+				t.Fatalf("marker advanced despite stale idle replies: %q", got)
+			}
+		})
 	}
 }
 
@@ -672,6 +693,8 @@ func TestNavidromeFastScanWithAdvancedLastScanAdvancesMarker(t *testing.T) {
 		after  string
 	}{
 		{name: "normal timestamp advance", before: "2026-12-29T10:00:00Z", after: "2026-12-29T10:00:01Z"},
+		{name: "sub-second timestamp advance", before: "2026-12-29T10:00:00.100Z", after: "2026-12-29T10:00:00.200Z"},
+		{name: "offset timestamp advance", before: "2026-12-29T10:00:00Z", after: "2026-12-29T11:00:01+01:00"},
 		{name: "first scan from zero time", before: "0001-01-01T00:00:00Z", after: "2026-12-29T10:00:01Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
