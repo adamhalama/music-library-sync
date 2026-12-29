@@ -17,6 +17,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type installOptions struct {
+	allowEmpty bool
+	applyMode  bool
+	fileMode   uint32
+	beforeLink func() (release func(), afterLink func(added bool) error, err error)
+}
+
 func publishTrackPlatform(ctx context.Context, scratch, library string, relParts, destParts []string, sha256Hex string) (bool, error) {
 	scratchDir, err := openDirNoFollow(unix.AT_FDCWD, scratch)
 	if err != nil {
@@ -67,7 +74,72 @@ func publishTrackPlatform(ctx context.Context, scratch, library string, relParts
 		return false, nil
 	}
 
-	return copyAndInstall(ctx, destParent, fileName, src, srcInfo.Size(), sha256Hex)
+	return copyAndInstall(ctx, destParent, fileName, src, srcInfo.Size(), sha256Hex, installOptions{})
+}
+
+func receiveAppendOnlyPlatform(ctx context.Context, l *Library, folder appendFolder, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+	rootDir, err := openDirNoFollow(unix.AT_FDCWD, l.root)
+	if err != nil {
+		return RecordResult{}, fmt.Errorf("open library root %q: %w", l.root, err)
+	}
+	defer rootDir.Close()
+
+	rootInfo, err := rootDir.Stat()
+	if err != nil {
+		return RecordResult{}, fmt.Errorf("stat library root %q: %w", l.root, err)
+	}
+	rootPerm := rootInfo.Mode().Perm()
+	fileMode := uint32((rootPerm & 0o666) | 0o600)
+	dirMode := uint32((rootPerm & 0o777) | 0o700)
+
+	parts := strings.Split(req.RelativePath, "/")
+	dirParts, fileName := parts[:len(parts)-1], parts[len(parts)-1]
+	destParent, closeDest, err := walkDirsMode(ctx, rootDir, dirParts, true, dirMode, true)
+	if err != nil {
+		return RecordResult{}, fmt.Errorf("prepare destination %q: %w", req.RelativePath, err)
+	}
+	defer closeDest()
+
+	entry := RecordEntry{
+		RelativePath: req.RelativePath,
+		SHA256:       req.SHA256,
+		ProviderID:   req.ProviderID,
+	}
+	var result RecordResult
+	opts := installOptions{
+		allowEmpty: true,
+		applyMode:  true,
+		fileMode:   fileMode,
+		beforeLink: func() (func(), func(bool) error, error) {
+			lr, release, err := openLockedRecords(l, folder, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			absolute, err := lr.validateEntry(entry, true)
+			if err != nil {
+				release()
+				return nil, nil, err
+			}
+			afterLink := func(_ bool) error {
+				result = RecordResult{RelativePath: req.RelativePath}
+				if req.ProviderID == "" {
+					result.IDNotRecorded = "no id"
+					return nil
+				}
+				if err := lr.appendEntry(entry, absolute); err != nil {
+					result.IDNotRecorded = err.Error()
+					return nil
+				}
+				result.RecordedID = req.ProviderID
+				return nil
+			}
+			return release, afterLink, nil
+		},
+	}
+	if _, err := copyAndInstall(ctx, destParent, fileName, body, req.Size, req.SHA256, opts); err != nil {
+		return RecordResult{}, err
+	}
+	return result, nil
 }
 
 // A crash can leave a visible link before its parent directory was
@@ -109,6 +181,10 @@ func verifyPublishedFile(ctx context.Context, library, sourceID, relative, sum s
 // Keep each lookup relative to an open directory. Leave new directories in
 // place on failure, since another writer could already be using the name.
 func walkDirs(ctx context.Context, root *os.File, parts []string, create bool) (*os.File, func(), error) {
+	return walkDirsMode(ctx, root, parts, create, 0o755, false)
+}
+
+func walkDirsMode(ctx context.Context, root *os.File, parts []string, create bool, dirMode uint32, applyMode bool) (*os.File, func(), error) {
 	cur := root
 	closeDir := func() {
 		if cur != root {
@@ -121,9 +197,10 @@ func walkDirs(ctx context.Context, root *os.File, parts []string, create bool) (
 			return nil, nil, err
 		}
 		exists, err := inspectDirEntry(cur, name)
+		created := false
 		if err == nil && !exists && create {
-			if err = unix.Mkdirat(int(cur.Fd()), name, 0755); err == nil {
-				err = cur.Sync()
+			if err = unix.Mkdirat(int(cur.Fd()), name, dirMode); err == nil {
+				created = true
 			} else if errors.Is(err, unix.EEXIST) {
 				err = nil
 			}
@@ -139,6 +216,17 @@ func walkDirs(ctx context.Context, root *os.File, parts []string, create bool) (
 			return nil, nil, err
 		}
 		next, err := openDirNoFollow(int(cur.Fd()), name)
+		if err == nil && created {
+			if applyMode {
+				err = unix.Fchmod(int(next.Fd()), dirMode)
+			}
+			if err == nil {
+				err = errors.Join(cur.Sync(), next.Sync())
+			}
+			if err != nil {
+				_ = next.Close()
+			}
+		}
 		closeDir()
 		if err != nil {
 			return nil, nil, err
@@ -148,13 +236,17 @@ func walkDirs(ctx context.Context, root *os.File, parts []string, create bool) (
 	return cur, closeDir, nil
 }
 
-func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, src *os.File, wantSize int64, wantSHA string) (bool, error) {
+func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, src io.Reader, wantSize int64, wantSHA string, opts installOptions) (bool, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return false, err
 	}
 	tmpName := fmt.Sprintf("%s%x%s", publishTempPrefix, raw, publishTempSuffix)
-	fd, err := unix.Openat(int(destParent.Fd()), tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	createMode := uint32(0o644)
+	if opts.applyMode {
+		createMode = opts.fileMode
+	}
+	fd, err := unix.Openat(int(destParent.Fd()), tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, createMode)
 	if err != nil {
 		return false, fmt.Errorf("create temporary file: %w", err)
 	}
@@ -169,12 +261,17 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 	}()
 
 	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, sum), contextReader{ctx, src})
+	n, err := io.Copy(io.MultiWriter(tmp, sum), io.LimitReader(contextReader{ctx, src}, wantSize+1))
 	if err != nil {
 		return false, fmt.Errorf("copy track: %w", err)
 	}
-	if n <= 0 || n != wantSize || hex.EncodeToString(sum.Sum(nil)) != wantSHA {
+	if (!opts.allowEmpty && n <= 0) || n != wantSize || hex.EncodeToString(sum.Sum(nil)) != wantSHA {
 		return false, errors.New("scratch track failed SHA-256 verification")
+	}
+	if opts.applyMode {
+		if err := unix.Fchmod(int(tmp.Fd()), opts.fileMode); err != nil {
+			return false, fmt.Errorf("set permissions on temporary file: %w", err)
+		}
 	}
 	err = errors.Join(tmp.Sync(), tmp.Close())
 	tmp = nil
@@ -185,6 +282,18 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 		return false, err
 	}
 
+	var afterLink func(added bool) error
+	if opts.beforeLink != nil {
+		var release func()
+		release, afterLink, err = opts.beforeLink()
+		if release != nil {
+			defer release()
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+
 	if _, err := inspectDirEntry(destParent, fileName); err != nil {
 		return false, err
 	}
@@ -193,11 +302,22 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 			return false, fmt.Errorf("install %q: %w", fileName, err)
 		}
 		if hasExact, aliasErr := inspectDirEntry(destParent, fileName); aliasErr != nil {
-			return false, aliasErr
+			return false, fmt.Errorf("%w: %w", errCollision, aliasErr)
 		} else if !hasExact {
-			return false, fmt.Errorf("destination %q collided with an on-disk alias", fileName)
+			return false, fmt.Errorf("%w: destination %q collided with an on-disk alias", errCollision, fileName)
 		}
-		return false, verifyDestFile(ctx, destParent, fileName, wantSHA)
+		if verifyErr := verifyDestFileOpts(ctx, destParent, fileName, wantSize, wantSHA, opts.allowEmpty); verifyErr != nil {
+			return false, fmt.Errorf("%w: %w", errCollision, verifyErr)
+		}
+		if unlinkErr := unix.Unlinkat(int(destParent.Fd()), tmpName, 0); unlinkErr == nil {
+			tmpName = ""
+		}
+		if afterLink != nil {
+			if err := afterLink(false); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
 	}
 	unlinkErr := unix.Unlinkat(int(destParent.Fd()), tmpName, 0)
 	if unlinkErr == nil {
@@ -205,6 +325,11 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 	}
 	if err := errors.Join(destParent.Sync(), unlinkErr); err != nil {
 		return true, fmt.Errorf("finalize %q: %w", fileName, err)
+	}
+	if afterLink != nil {
+		if err := afterLink(true); err != nil {
+			return true, err
+		}
 	}
 	return true, nil
 }
@@ -220,7 +345,7 @@ func openDirNoFollow(dirFD int, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func openRegularNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, error) {
+func openRegularFileNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, error) {
 	// O_NONBLOCK prevents blocking if a FIFO occupies the path.
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -233,12 +358,22 @@ func openRegularNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, e
 	info, err := f.Stat()
 	if err == nil && !info.Mode().IsRegular() {
 		err = errNotRegular
-	} else if err == nil && info.Size() <= 0 {
-		err = errEmptyMedia
 	}
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func openRegularNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, error) {
+	f, info, err := openRegularFileNoFollow(parent, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if info.Size() <= 0 {
+		_ = f.Close()
+		return nil, nil, errEmptyMedia
 	}
 	return f, info, nil
 }
@@ -255,8 +390,34 @@ func verifyDestFile(ctx context.Context, destParent *os.File, fileName, wantSHA 
 	return nil
 }
 
-var errEmptyMedia = errors.New("empty file")
-var errDigestMismatch = errors.New("SHA-256 mismatch")
+func verifyDestFileOpts(ctx context.Context, destParent *os.File, fileName string, wantSize int64, wantSHA string, allowEmpty bool) error {
+	var (
+		f    *os.File
+		info os.FileInfo
+		err  error
+	)
+	if allowEmpty {
+		f, info, err = openRegularFileNoFollow(destParent, fileName)
+	} else {
+		f, info, err = openRegularNoFollow(destParent, fileName)
+	}
+	if err != nil {
+		return fmt.Errorf("destination %q: %w", fileName, err)
+	}
+	defer f.Close()
+	if info.Size() != wantSize {
+		return fmt.Errorf("destination %q: %w", fileName, errDigestMismatch)
+	}
+	if err := hashMatches(ctx, f, wantSize, wantSHA); err != nil {
+		return fmt.Errorf("destination %q: %w", fileName, err)
+	}
+	return nil
+}
+
+var (
+	errEmptyMedia     = errors.New("empty file")
+	errDigestMismatch = errors.New("SHA-256 mismatch")
+)
 
 func hashMatches(ctx context.Context, f *os.File, wantSize int64, wantSHA string) error {
 	sum := sha256.New()

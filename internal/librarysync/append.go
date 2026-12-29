@@ -2,20 +2,18 @@ package librarysync
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
+	"slices"
 	"sort"
-	"time"
 )
 
 type TransferItem struct {
 	SourceID      string `json:"source_id"`
 	ProviderID    string `json:"provider_id,omitempty"`
-	Direction     string `json:"direction"`
+	Direction     string `json:"direction,omitempty"`
 	Path          string `json:"path"`
 	OtherPath     string `json:"other_path,omitempty"`
 	Outcome       string `json:"outcome"`
@@ -23,26 +21,33 @@ type TransferItem struct {
 	RecordedID    string `json:"recorded_id,omitempty"`
 	WouldRecordID string `json:"would_record_id,omitempty"`
 	IDNotRecorded string `json:"id_not_recorded,omitempty"`
+	Error         string `json:"error,omitempty"`
 	sum           string
 }
 
 type TransferReport struct {
-	Copied         int            `json:"copied"`
-	WouldCopy      int            `json:"would_copy"`
-	AlreadyPresent int            `json:"already_present"`
-	Renamed        int            `json:"renamed"`
-	Collisions     int            `json:"collisions"`
-	Unrecorded     int            `json:"unrecorded"`
-	Items          []TransferItem `json:"items"`
-	seen           map[transferPair]bool
+	Copied          int            `json:"copied"`
+	WouldCopy       int            `json:"would_copy"`
+	AlreadyPresent  int            `json:"already_present"`
+	Renamed         int            `json:"renamed"`
+	Collisions      int            `json:"collisions"`
+	Unrecorded      int            `json:"unrecorded"`
+	RecordConflicts int            `json:"record_conflicts"`
+	Failed          int            `json:"failed"`
+	Unmapped        int            `json:"unmapped"`
+	Items           []TransferItem `json:"items"`
+	seen            map[transferPair]bool
 }
 
 const (
-	outcomeCopy      = "copied"
-	outcomeWouldCopy = "would_copy"
-	outcomePresent   = "already_present"
-	outcomeRename    = "renamed_elsewhere"
-	outcomeCollision = "collision"
+	outcomeCopy           = "copied"
+	outcomeWouldCopy      = "would_copy"
+	outcomePresent        = "already_present"
+	outcomeRename         = "renamed_elsewhere"
+	outcomeCollision      = "collision"
+	outcomeRecordConflict = "record_conflict"
+	outcomeFailed         = "failed"
+	outcomeUnmapped       = "unmapped"
 )
 
 type transferPair struct {
@@ -55,6 +60,15 @@ func (r *TransferReport) record(item TransferItem) {
 		if item.Direction == "peer_to_local" {
 			pair.local, pair.peer = pair.peer, pair.local
 		}
+		if r.seen[pair] {
+			return
+		}
+		if r.seen == nil {
+			r.seen = make(map[transferPair]bool)
+		}
+		r.seen[pair] = true
+	} else if item.Outcome == outcomeFailed {
+		pair := transferPair{item.Path, item.Path, outcomeFailed}
 		if r.seen[pair] {
 			return
 		}
@@ -75,6 +89,12 @@ func (r *TransferReport) record(item TransferItem) {
 		r.Renamed++
 	case outcomeCollision:
 		r.Collisions++
+	case outcomeRecordConflict:
+		r.RecordConflicts++
+	case outcomeFailed:
+		r.Failed++
+	case outcomeUnmapped:
+		r.Unmapped++
 	}
 	r.Items = append(r.Items, item)
 }
@@ -93,9 +113,6 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 	if err := l.local.Check(ctx); err != nil {
 		return report, err
 	}
-	if err := l.peer.Check(ctx); err != nil {
-		return report, fmt.Errorf("access peer library: %w", err)
-	}
 	root, err := os.Open(l.root)
 	if err != nil {
 		return report, err
@@ -109,58 +126,100 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 		return report, fmt.Errorf("another append-only sync holds the library lock")
 	}
 
-	recorder, err := l.recordPeer()
+	scoped, recorder, err := l.withPeerPolicy(ctx)
 	if err != nil {
 		return report, fmt.Errorf("cannot protect peer records: %w", err)
 	}
-	// Reserve peer paths before either inventory, even when a partial record
-	// makes the per-source ID lookup fail.
-	l, err = l.withPeerProtections(ctx, recorder)
-	if err != nil {
-		return report, err
+	if err := scoped.peer.Check(ctx); err != nil {
+		return report, fmt.Errorf("access peer library: %w", err)
 	}
+
+	var sourceErrs []error
 	handledFolders := make(map[string]bool)
-	for _, folder := range l.folders {
+	for _, folder := range scoped.folders {
 		if sourceID != "" && folder.ID != sourceID || handledFolders[comparisonKey(folder.Path)] || ignoredPath(folder.Path) {
 			continue
 		}
-		localIDs, localErr := AppendOnlyIDs(l.cfg, folder.ID)
-		peerIDs, lookupErr := recorder.ids(ctx, folder.ID)
-		// Also retain any additional protections observed during ID lookup.
-		for name, mapping := range peerIDs {
+		localResp, localErr := AppendOnlyIDs(scoped.cfg, folder.ID)
+		peerResp, peerErr := recorder.ids(ctx, folder.ID)
+		if isTransportError(peerErr) {
+			return report, peerErr
+		}
+		for name, mapping := range peerResp.Paths {
 			if mapping.Reason == "protected" {
-				l.state[comparisonKey(name)] = true
+				scoped.state[comparisonKey(name)] = true
 			}
 		}
-		local, err := l.inventory(ctx, l.local, folder.Path, handledFolders)
+
+		local, err := scoped.inventory(ctx, scoped.local, folder.Path, handledFolders)
 		if err != nil {
-			return report, fmt.Errorf("list local append-only source %q: %w", folder.ID, err)
+			if isTransportError(err) {
+				return report, err
+			}
+			sourceErrs = append(sourceErrs, fmt.Errorf("list local append-only source %q: %w", folder.ID, err))
+			handledFolders[comparisonKey(folder.Path)] = true
+			continue
 		}
-		peer, err := l.inventory(ctx, l.peer, folder.Path, handledFolders)
+		peer, err := scoped.inventory(ctx, scoped.peer, folder.Path, handledFolders)
 		if err != nil {
-			return report, fmt.Errorf("list peer append-only source %q: %w", folder.ID, err)
+			if isTransportError(err) {
+				return report, err
+			}
+			sourceErrs = append(sourceErrs, fmt.Errorf("list peer append-only source %q: %w", folder.ID, err))
+			handledFolders[comparisonKey(folder.Path)] = true
+			continue
 		}
+
+		if err := local.hashAll(ctx); err != nil {
+			if isTransportError(err) {
+				return report, err
+			}
+			sourceErrs = append(sourceErrs, fmt.Errorf("hash local append-only source %q: %w", folder.ID, err))
+			handledFolders[comparisonKey(folder.Path)] = true
+			continue
+		}
+		if err := peer.hashAll(ctx); err != nil {
+			if isTransportError(err) {
+				return report, err
+			}
+			sourceErrs = append(sourceErrs, fmt.Errorf("hash peer append-only source %q: %w", folder.ID, err))
+			handledFolders[comparisonKey(folder.Path)] = true
+			continue
+		}
+
+		localIDs := sourceIDs{resp: localResp, err: localErr}
+		peerIDs := sourceIDs{resp: peerResp, err: peerErr}
+
 		start := len(report.Items)
-		err = transferDirection(ctx, &report, local, peer, folder, localIDs, "local_to_peer", dryRun)
-		if err == nil {
-			err = transferDirection(ctx, &report, peer, local, folder, peerIDs, "peer_to_local", dryRun)
-		}
-		l.recordTransfers(ctx, &report, start, folder.ID, dryRun, recorder, sourceIDs{localIDs, localErr}, sourceIDs{peerIDs, lookupErr})
+		err = scoped.transferDirection(ctx, &report, local, peer, folder, localIDs, peerIDs, "local_to_peer", "peer", dryRun, func(ctx context.Context, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+			return recorder.receive(ctx, folder.ID, req, body)
+		})
 		if err != nil {
+			return report, err
+		}
+		err = scoped.transferDirection(ctx, &report, peer, local, folder, peerIDs, localIDs, "peer_to_local", "local", dryRun, func(ctx context.Context, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+			return ReceiveAppendOnly(ctx, scoped.cfg, folder.ID, req, body)
+		})
+		if err != nil {
+			return report, err
+		}
+		if err := scoped.recordTransfers(ctx, &report, start, folder.ID, dryRun, recorder, localIDs, peerIDs); err != nil {
 			return report, err
 		}
 		handledFolders[comparisonKey(folder.Path)] = true
 	}
-	return report, nil
+	return report, errors.Join(sourceErrs...)
 }
 
 type inventoryFile struct {
 	File
-	hash string
+	hash    string
+	hashErr error
 }
 
 type inventory struct {
 	fs     filesystem
+	all    []*inventoryFile
 	files  []*inventoryFile
 	byName map[string][]*inventoryFile
 	bySize map[int64][]*inventoryFile
@@ -190,6 +249,7 @@ filesLoop:
 			}
 		}
 		entry := &inventoryFile{File: file}
+		inv.all = append(inv.all, entry)
 		inv.add(entry)
 		if !handled {
 			inv.files = append(inv.files, entry)
@@ -204,51 +264,133 @@ func (i *inventory) add(file *inventoryFile) {
 	i.bySize[file.Size] = append(i.bySize[file.Size], file)
 }
 
-func (i *inventory) hash(ctx context.Context, file *inventoryFile) (string, error) {
-	if file.hash == "" {
-		sum, err := i.fs.Hash(ctx, file.Path)
-		if err != nil {
-			return "", fmt.Errorf("hash %q: %w", file.Path, err)
-		}
-		file.hash = sum
+func (i *inventory) hashAll(ctx context.Context) error {
+	if len(i.all) == 0 {
+		return nil
 	}
-	return file.hash, nil
+	paths := make([]string, len(i.all))
+	for idx, f := range i.all {
+		paths[idx] = f.Path
+	}
+	hashes, errs, err := i.fs.HashMany(ctx, paths)
+	if err != nil {
+		return err
+	}
+	for _, f := range i.all {
+		if sum, ok := hashes[f.Path]; ok {
+			f.hash = sum
+		} else if ferr, ok := errs[f.Path]; ok {
+			f.hashErr = ferr
+		} else {
+			f.hashErr = fmt.Errorf("missing SHA-256 for %q", f.Path)
+		}
+	}
+	return nil
 }
 
-func transferDirection(ctx context.Context, report *TransferReport, from, to *inventory, folder appendFolder, ids map[string]ProviderMapping, direction string, dryRun bool) error {
+type receiveFunc func(ctx context.Context, req ReceiveRequest, body io.Reader) (RecordResult, error)
+
+func (l *Library) transferDirection(ctx context.Context, report *TransferReport, from, to *inventory, folder appendFolder, senderIDs, receiverIDs sourceIDs, direction, receiverSide string, dryRun bool, receive receiveFunc) error {
 	for _, file := range from.files {
-		item := TransferItem{SourceID: folder.ID, Path: file.Path, Direction: direction, ProviderID: ids[file.Path].ProviderID}
-		sum, err := from.hash(ctx, file)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := matchTransfer(ctx, to, file, sum, &item); err != nil {
+		item := TransferItem{
+			SourceID:   folder.ID,
+			Path:       file.Path,
+			Direction:  direction,
+			ProviderID: senderIDs.resp.Paths[file.Path].ProviderID,
+		}
+		if file.hashErr != nil {
+			item.Outcome = outcomeFailed
+			item.Error = file.hashErr.Error()
+			report.record(item)
+			continue
+		}
+		item.sum = file.hash
+		if err := matchTransfer(to, file, &item); err != nil {
 			return err
 		}
-		item.sum = sum
-		if item.Outcome == "" {
+		if item.Outcome != "" {
+			report.record(item)
+			continue
+		}
+
+		// File needs to be uploaded. Check pre-upload record conflicts from the
+		// already-fetched ID maps before touching the destination.
+		if reason := checkUploadRecordConflict(file.Path, senderIDs, receiverIDs); reason != "" {
+			item.Outcome = outcomeRecordConflict
+			item.Receiver = receiverSide
+			item.Error = reason
+			report.record(item)
+			continue
+		}
+
+		// Non-regular entries are absent from listings, but still occupy the name.
+		current, statErr := to.fs.Stat(ctx, file.Path)
+		if isTransportError(statErr) {
+			return statErr
+		}
+		if errors.Is(statErr, errNotRegular) || errors.Is(statErr, errSymlink) || current != nil {
+			item.Outcome, item.OtherPath = outcomeCollision, file.Path
+			report.record(item)
+			continue
+		}
+		if statErr != nil {
+			item.Outcome = outcomeFailed
+			item.Error = statErr.Error()
+			report.record(item)
+			continue
+		}
+
+		item.Receiver = receiverSide
+		if dryRun {
 			item.Outcome = outcomeWouldCopy
-			if !dryRun {
-				if err := stageTransfer(ctx, from.fs, to.fs, folder.Path, file.Path, sum); err != nil {
-					return fmt.Errorf("transfer %s %q: %w", direction, file.Path, err)
-				}
-				item.Outcome = outcomeCopy
-			}
 			to.add(file)
+			report.record(item)
+			continue
+		}
+
+		req := ReceiveRequest{
+			RelativePath: file.Path,
+			SHA256:       file.hash,
+			Size:         file.Size,
+			ProviderID:   item.ProviderID,
+		}
+		res, copyErr := streamToReceive(ctx, from.fs, req, receive)
+		if isTransportError(copyErr) {
+			return copyErr
+		}
+		switch {
+		case copyErr == nil:
+			item.Outcome = outcomeCopy
+			item.RecordedID = res.RecordedID
+			item.IDNotRecorded = res.IDNotRecorded
+			to.add(file)
+		case errors.Is(copyErr, errCollision):
+			item.Outcome = outcomeCollision
+			item.OtherPath = file.Path
+		case errors.Is(copyErr, errRecordConflict):
+			item.Outcome = outcomeRecordConflict
+			item.Error = copyErr.Error()
+		default:
+			item.Outcome = outcomeFailed
+			item.Error = copyErr.Error()
 		}
 		report.record(item)
 	}
 	return nil
 }
 
-func matchTransfer(ctx context.Context, to *inventory, file *inventoryFile, sum string, item *TransferItem) error {
+func matchTransfer(to *inventory, file *inventoryFile, item *TransferItem) error {
 	candidates := to.byName[comparisonKey(file.Path)]
 	for _, other := range candidates {
-		otherSum, err := to.hash(ctx, other)
-		if err != nil {
-			return err
+		if other.hashErr != nil {
+			item.Outcome = outcomeFailed
+			item.Error = other.hashErr.Error()
+			return nil
 		}
-		if otherSum != sum {
+		if other.hash != file.hash {
 			item.Outcome, item.OtherPath = outcomeCollision, other.Path
 			return nil
 		}
@@ -262,71 +404,106 @@ func matchTransfer(ctx context.Context, to *inventory, file *inventoryFile, sum 
 	if item.Outcome != "" {
 		return nil
 	}
-
-	// Non-regular entries are absent from listings, but still occupy the name.
-	current, err := to.fs.Stat(ctx, file.Path)
-	if errors.Is(err, errNotRegular) || errors.Is(err, errSymlink) || current != nil {
-		item.Outcome, item.OtherPath = outcomeCollision, file.Path
-		return nil
-	}
-	if err != nil {
-		return err
-	}
+	var sameSizeErr error
 	for _, other := range to.bySize[file.Size] {
-		otherSum, err := to.hash(ctx, other)
-		if err != nil {
-			return err
+		if other.hashErr != nil {
+			if sameSizeErr == nil {
+				sameSizeErr = other.hashErr
+			}
+			continue
 		}
-		if otherSum == sum {
+		if other.hash == file.hash {
 			item.Outcome, item.OtherPath = outcomeRename, other.Path
-			break
+			return nil
 		}
+	}
+	if sameSizeErr != nil {
+		item.Outcome = outcomeFailed
+		item.Error = sameSizeErr.Error()
 	}
 	return nil
 }
 
-func stageTransfer(ctx context.Context, from, to filesystem, folder, relative, sum string) (err error) {
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return err
+func checkUploadRecordConflict(relPath string, senderIDs, receiverIDs sourceIDs) string {
+	if senderIDs.err != nil {
+		return fmt.Sprintf("sender ID lookup failed: %v", senderIDs.err)
 	}
-	stage := path.Join(folder, fmt.Sprintf(".udl-stage-transfer-%x", random))
-	if err := to.Mkdir(ctx, folder, true); err != nil {
-		return err
+	if receiverIDs.err != nil {
+		return fmt.Sprintf("receiver ID lookup failed: %v", receiverIDs.err)
 	}
-	if err := to.Mkdir(ctx, stage, false); err != nil {
-		return err
+	senderMap := senderIDs.resp.Paths[relPath]
+	if senderMap.Reason != "" {
+		return fmt.Sprintf("sender mapping is %s", senderMap.Reason)
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if cleanupErr := to.RemoveStage(cleanup, stage); cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("remove transfer staging directory: %w", cleanupErr))
+	key := comparisonKey(relPath)
+	if senderMap.ProviderID == "" {
+		if len(senderIDs.resp.Unresolved) > 0 {
+			return "sender has unresolved state rows"
 		}
-	}()
+		if len(receiverIDs.resp.Unresolved) > 0 {
+			return "receiver has unresolved state rows"
+		}
+		for recPath, recMap := range receiverIDs.resp.Paths {
+			if recMap.Reason == "protected" {
+				continue
+			}
+			if comparisonKey(recPath) == key {
+				return "conflict: destination path already owned on receiver"
+			}
+		}
+		return ""
+	}
+	id := senderMap.ProviderID
+	if slices.Contains(senderIDs.resp.Unresolved, id) {
+		return "conflict: ID has unresolved row on sender"
+	}
+	if slices.Contains(receiverIDs.resp.Unresolved, id) {
+		return "conflict: ID has unresolved row on receiver"
+	}
+	for recPath, recMap := range receiverIDs.resp.Paths {
+		if recMap.Reason == "protected" {
+			continue
+		}
+		if comparisonKey(recPath) == key {
+			if recMap.Reason != "" {
+				return fmt.Sprintf("conflict: destination path has %s mapping on receiver", recMap.Reason)
+			}
+			if recMap.ProviderID != id {
+				return "conflict: destination path claimed by another ID on receiver"
+			}
+			if recPath != relPath {
+				return "conflict: destination path spelling differs on receiver"
+			}
+		}
+		if recMap.ProviderID == id && recPath != relPath {
+			return "conflict: ID already recorded for another path on receiver"
+		}
+	}
+	return ""
+}
 
-	payload := path.Join(stage, "payload")
+func streamToReceive(ctx context.Context, from filesystem, req ReceiveRequest, receive receiveFunc) (RecordResult, error) {
 	reader, writer := io.Pipe()
 	readDone := make(chan error, 1)
 	go func() {
-		err := from.Read(ctx, relative, writer)
+		err := from.Read(ctx, req.RelativePath, writer)
 		_ = writer.CloseWithError(err)
 		readDone <- err
 	}()
-	writeErr := to.Write(ctx, payload, reader)
+	res, recvErr := receive(ctx, req, reader)
 	_ = reader.Close()
-	if err := errors.Join(writeErr, <-readDone); err != nil {
-		return err
+	readErr := <-readDone
+	if isTransportError(readErr) {
+		return RecordResult{}, readErr
 	}
-	received, err := to.Hash(ctx, payload)
-	if err != nil {
-		return err
+	if isTransportError(recvErr) {
+		return RecordResult{}, recvErr
 	}
-	if received != sum {
-		return fmt.Errorf("staged file failed SHA-256 verification")
+	if recvErr != nil {
+		return RecordResult{}, recvErr
 	}
-	if err := to.Mkdir(ctx, path.Dir(relative), true); err != nil {
-		return err
+	if readErr != nil {
+		return RecordResult{}, readErr
 	}
-	return to.Link(ctx, payload, relative)
+	return res, nil
 }

@@ -21,10 +21,12 @@ type Library struct {
 }
 
 type appendFolder struct {
-	ID      string
-	Path    string
-	State   string
-	Archive string
+	ID              string
+	Path            string
+	Exact           bool
+	ConfiguredState string
+	State           string
+	Archive         string
 }
 
 func New(cfg config.Config) (*Library, error) {
@@ -77,17 +79,21 @@ func newLocalLibrary(cfg config.Config, settings config.LibrarySyncConfig, peer 
 		if err != nil {
 			return nil, err
 		}
-		for _, name := range []string{state + ".lock", resolved + ".lock", state + ".append.lock"} {
+		configuredState, err := filepath.Abs(state)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range []string{state + ".lock", resolved + ".lock", state + ".append.lock", resolved + ".append.lock"} {
 			if _, err := library.protectRecord(name); err != nil {
 				return nil, err
 			}
 		}
-		relative, err := appendOnlyPath(root, source)
+		relative, exact, err := appendOnlyFolder(settings.Root, root, source)
 		if err != nil {
 			return nil, err
 		}
 		if relative != "" {
-			library.folders = append(library.folders, appendFolder{source.ID, relative, resolved, resolvedArchive})
+			library.folders = append(library.folders, appendFolder{source.ID, relative, exact, configuredState, resolved, resolvedArchive})
 		}
 	}
 	// Process nested folders before parents, preserving the more specific
@@ -101,28 +107,88 @@ func newLocalLibrary(cfg config.Config, settings config.LibrarySyncConfig, peer 
 // appendOnlyPath returns the resolved library-relative source folder, or an
 // empty path for sources outside the library and sources that allow deletion.
 func appendOnlyPath(root string, source config.Source) (string, error) {
+	relative, _, err := appendOnlyFolder(root, root, source)
+	return relative, err
+}
+
+func appendOnlyFolder(configuredRoot, resolvedRoot string, source config.Source) (string, bool, error) {
 	if !source.Sync.AppendOnly {
-		return "", nil
+		return "", true, nil
 	}
-	target, err := config.ResolveTargetDir(source.TargetDir)
+	configuredTarget, err := config.ExpandPath(source.TargetDir)
 	if err != nil {
-		return "", fmt.Errorf("source %q target_dir: %w", source.ID, err)
+		return "", false, fmt.Errorf("source %q target_dir: %w", source.ID, err)
 	}
-	relative, err := sourceRelativePath(root, target)
+	if configuredTarget == "" {
+		return "", false, fmt.Errorf("source %q target_dir: target_dir must be set", source.ID)
+	}
+	if !filepath.IsAbs(configuredTarget) {
+		configuredTarget, err = filepath.Abs(configuredTarget)
+		if err != nil {
+			return "", false, fmt.Errorf("source %q target_dir: %w", source.ID, err)
+		}
+	}
+	target, err := fileops.ResolveRecordPath(configuredTarget)
+	if err != nil {
+		return "", false, fmt.Errorf("source %q target_dir: %w", source.ID, err)
+	}
+	lexicalRel := func(base string) (string, bool) {
+		if base == "" {
+			return "", false
+		}
+		rel, err := filepath.Rel(filepath.Clean(base), configuredTarget)
+		if err != nil {
+			return "", false
+		}
+		slash := filepath.ToSlash(rel)
+		if !validRelative(slash) {
+			return "", false
+		}
+		return slash, true
+	}
+	lexConfigured, inConfigured := lexicalRel(configuredRoot)
+	lexResolved, inResolved := lexicalRel(resolvedRoot)
+
+	relative, err := sourceRelativePath(resolvedRoot, target)
 	if err == nil && relative != "" && relative != "." {
-		relative, err = appendPathSpelling(root, relative)
+		relative, err = appendPathSpelling(resolvedRoot, relative)
 	}
 	if err == nil && relative == "" {
+		if inConfigured || inResolved {
+			return "", false, fmt.Errorf("append-only source %q target_dir %q resolves outside library root", source.ID, source.TargetDir)
+		}
 		var rootRelative string
-		rootRelative, err = sourceRelativePath(target, root)
+		rootRelative, err = sourceRelativePath(target, resolvedRoot)
 		if err == nil && rootRelative != "" {
-			return "", fmt.Errorf("library root is inside append-only source %q", source.ID)
+			return "", false, fmt.Errorf("library root is inside append-only source %q", source.ID)
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("append-only source %q target_dir: %w", source.ID, err)
+		return "", false, fmt.Errorf("append-only source %q target_dir: %w", source.ID, err)
 	}
-	return relative, nil
+	if relative == "" {
+		return "", true, nil
+	}
+	exact := (inConfigured && lexConfigured == relative) || (inResolved && lexResolved == relative)
+	return relative, exact, nil
+}
+
+func (l *Library) appendFolderPolicies() []AppendFolderPolicy {
+	policies := make([]AppendFolderPolicy, 0, len(l.folders))
+	for _, folder := range l.folders {
+		policies = append(policies, AppendFolderPolicy{
+			Source: folder.ID,
+			Path:   folder.Path,
+			Exact:  folder.Exact,
+		})
+	}
+	sort.Slice(policies, func(i, j int) bool {
+		if policies[i].Source != policies[j].Source {
+			return policies[i].Source < policies[j].Source
+		}
+		return policies[i].Path < policies[j].Path
+	})
+	return policies
 }
 
 func (l *Library) appendOnly(path string) bool {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -13,6 +15,27 @@ import (
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/fileops"
 )
+
+const PolicyVersion = 1
+
+var (
+	errCollision      = errors.New("destination collision")
+	errRecordConflict = errors.New("record conflict")
+)
+
+type AppendFolderPolicy struct {
+	Source string `json:"source"`
+	Path   string `json:"path"`
+	Exact  bool   `json:"exact"`
+}
+
+type IDsResponse struct {
+	Version       int                        `json:"version"`
+	Paths         map[string]ProviderMapping `json:"paths"`
+	AppendFolders []AppendFolderPolicy       `json:"append_folders"`
+	ArchiveOnly   []string                   `json:"archive_only"`
+	Unresolved    []string                   `json:"unresolved"`
+}
 
 type ProviderMapping struct {
 	ProviderID string `json:"provider_id,omitempty"`
@@ -23,6 +46,13 @@ type ProviderMapping struct {
 type RecordEntry struct {
 	RelativePath string `json:"relative_path"`
 	SHA256       string `json:"sha256"`
+	ProviderID   string `json:"provider_id"`
+}
+
+type ReceiveRequest struct {
+	RelativePath string `json:"relative_path"`
+	SHA256       string `json:"sha256"`
+	Size         int64  `json:"size"`
 	ProviderID   string `json:"provider_id"`
 }
 
@@ -41,24 +71,38 @@ func localRecords(cfg config.Config) (*Library, error) {
 	return newLocalLibrary(cfg, settings, nil)
 }
 
+func checkExpectedRoot(root, expectedRoot string) error {
+	if expectedRoot == "" {
+		return nil
+	}
+	actual, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	expected, err := os.Stat(expectedRoot)
+	if err != nil || !actual.IsDir() || !os.SameFile(expected, actual) {
+		return errors.New("peer config library root mismatch")
+	}
+	return nil
+}
+
 // ProtectedRecordPaths lets library operations exclude the peer's own record
-// names without requesting its source IDs or reading the record contents.
-func ProtectedRecordPaths(cfg config.Config, expectedRoot string) (map[string]ProviderMapping, error) {
+// names and compare append-only folder policies without reading record contents.
+func ProtectedRecordPaths(cfg config.Config, expectedRoot string) (IDsResponse, error) {
 	l, err := localRecords(cfg)
 	if err != nil {
-		return nil, err
+		return IDsResponse{}, err
 	}
-	if expectedRoot != "" {
-		actual, err := os.Stat(l.root)
-		if err != nil {
-			return nil, err
-		}
-		expected, err := os.Stat(expectedRoot)
-		if err != nil || !actual.IsDir() || !os.SameFile(expected, actual) {
-			return nil, errors.New("peer config library root mismatch")
-		}
+	if err := checkExpectedRoot(l.root, expectedRoot); err != nil {
+		return IDsResponse{}, err
 	}
-	return l.reservedNames(), nil
+	return IDsResponse{
+		Version:       PolicyVersion,
+		Paths:         l.reservedNames(),
+		AppendFolders: l.appendFolderPolicies(),
+		ArchiveOnly:   []string{},
+		Unresolved:    []string{},
+	}, nil
 }
 
 func (l *Library) reservedNames() map[string]ProviderMapping {
@@ -103,35 +147,40 @@ func inSource(folder, name string) bool {
 	return validRelative(name) && name != "." && !ignoredPath(name) && (folder == "." || strings.HasPrefix(name, folder+"/"))
 }
 
-// AppendOnlyIDs reads the sender's own records. Missing keys mean "no id".
-// Keep exact spelling and count distinct paths even outside the source.
-func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMapping, error) {
+// AppendOnlyIDs reads the source's own records. Missing keys mean "no id".
+// Keep exact spelling, count distinct paths, and report archive-only and
+// unresolved state IDs explicitly.
+func AppendOnlyIDs(cfg config.Config, sourceID string) (IDsResponse, error) {
 	l, folder, err := recordSource(cfg, sourceID)
 	if err != nil {
-		return nil, err
+		return IDsResponse{}, err
 	}
 	state, err := inspectRecord(folder.State)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(folder.State), err)
+		return IDsResponse{}, fmt.Errorf("%s: %w", filepath.Base(folder.State), err)
 	}
 	archiveFile, err := inspectRecord(folder.Archive)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(folder.Archive), err)
+		return IDsResponse{}, fmt.Errorf("%s: %w", filepath.Base(folder.Archive), err)
 	}
 	rows, err := engine.ParseSoundCloudStateRows(state.data)
 	if err != nil {
-		return nil, err
+		return IDsResponse{}, err
 	}
 	archive, err := engine.ParseSoundCloudArchiveIDs(archiveFile.data)
 	if err != nil {
-		return nil, err
+		return IDsResponse{}, err
 	}
 	ids := l.reservedNames()
+	unresolvedSet := make(map[string]bool)
 	for id, paths := range rows {
 		distinct := make(map[string]bool)
 		for _, raw := range paths {
-			// An unresolved row also makes any matching row ambiguous.
-			distinct[l.recordRelative(folder, raw)] = true
+			rel := l.recordRelative(folder, raw)
+			distinct[rel] = true
+			if rel == "" || !inSource(folder.Path, rel) {
+				unresolvedSet[id] = true
+			}
 		}
 		for name := range distinct {
 			if !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
@@ -148,7 +197,25 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (map[string]ProviderMappi
 			ids[name] = value
 		}
 	}
-	return ids, nil
+	archiveOnly := make([]string, 0)
+	for id := range archive {
+		if _, hasRow := rows[id]; !hasRow {
+			archiveOnly = append(archiveOnly, id)
+		}
+	}
+	sort.Strings(archiveOnly)
+	unresolved := make([]string, 0, len(unresolvedSet))
+	for id := range unresolvedSet {
+		unresolved = append(unresolved, id)
+	}
+	sort.Strings(unresolved)
+	return IDsResponse{
+		Version:       PolicyVersion,
+		Paths:         ids,
+		AppendFolders: l.appendFolderPolicies(),
+		ArchiveOnly:   archiveOnly,
+		Unresolved:    unresolved,
+	}, nil
 }
 
 // Keep conflicts independent of row order. An empty value cannot match a
@@ -158,6 +225,199 @@ func addUniqueMapping(index map[string]string, key, value string) {
 		value = ""
 	}
 	index[key] = value
+}
+
+type lockedRecords struct {
+	l           *Library
+	folder      appendFolder
+	state       recordFile
+	archive     recordFile
+	archived    map[string]struct{}
+	recordedIDs map[string]string
+	pathOwners  map[string]string
+	hasOwner    map[string]bool
+}
+
+func openLockedRecords(l *Library, folder appendFolder, takeLock bool) (*lockedRecords, func(), error) {
+	lock, err := fileops.ResolveRecordPath(folder.State + ".lock")
+	if err != nil {
+		return nil, nil, err
+	}
+	configuredAppendLock := folder.ConfiguredState + ".append.lock"
+	resolvedAppendLock := folder.State + ".append.lock"
+	for _, name := range []string{folder.State, folder.Archive, lock} {
+		rel, err := sourceRelativePath(l.root, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rel != "" {
+			return nil, nil, errors.New("record target inside library root")
+		}
+	}
+	if folder.State == folder.Archive || folder.State == lock || folder.Archive == lock {
+		return nil, nil, errors.New("record paths overlap")
+	}
+
+	var release func()
+	if takeLock {
+		var busy bool
+		release, busy, err = engine.TryLockSourceState(folder.State)
+		if busy {
+			return nil, nil, errors.New("source busy")
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	fail := func(err error) (*lockedRecords, func(), error) {
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
+	}
+
+	// Refuse any pending phone/manual append marker beside either the
+	// configured or resolved state path.
+	for _, marker := range []string{configuredAppendLock, resolvedAppendLock} {
+		if _, err := os.Lstat(marker); err == nil {
+			return fail(errors.New("pending append lock exists"))
+		} else if !os.IsNotExist(err) {
+			return fail(err)
+		}
+	}
+
+	state, err := inspectRecord(folder.State)
+	if err != nil {
+		return fail(err)
+	}
+	archive, err := inspectRecord(folder.Archive)
+	if err != nil {
+		return fail(err)
+	}
+	if state.info != nil && archive.info != nil && os.SameFile(state.info, archive.info) {
+		return fail(errors.New("record paths overlap"))
+	}
+	known, err := engine.ParseSoundCloudStateRows(state.data)
+	if err != nil {
+		return fail(err)
+	}
+	archived, err := engine.ParseSoundCloudArchiveIDs(archive.data)
+	if err != nil {
+		return fail(err)
+	}
+
+	lr := &lockedRecords{
+		l:           l,
+		folder:      folder,
+		state:       state,
+		archive:     archive,
+		archived:    archived,
+		recordedIDs: make(map[string]string, len(known)),
+		pathOwners:  make(map[string]string, len(known)),
+		hasOwner:    make(map[string]bool, len(known)),
+	}
+	for id, paths := range known {
+		for _, raw := range paths {
+			rel := l.recordRelative(folder, raw)
+			addUniqueMapping(lr.recordedIDs, id, rel)
+			if rel != "" {
+				key := comparisonKey(rel)
+				lr.hasOwner[key] = true
+				addUniqueMapping(lr.pathOwners, key, id)
+			}
+		}
+	}
+	return lr, release, nil
+}
+
+func (lr *lockedRecords) validateEntry(e RecordEntry, allowEmptyID bool) (string, error) {
+	name := e.RelativePath
+	if !inSource(lr.folder.Path, name) || lr.l.state[comparisonKey(name)] {
+		return "", errors.New("invalid provider ID or source path")
+	}
+	absolute, err := PeerPath(lr.l.root, name)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
+		return "", errors.New("path cannot be represented in state")
+	}
+	key := comparisonKey(name)
+	if e.ProviderID == "" {
+		if !allowEmptyID {
+			return "", errors.New("invalid provider ID or source path")
+		}
+		if lr.hasOwner[key] {
+			return "", fmt.Errorf("%w: path claimed by another ID", errRecordConflict)
+		}
+		return absolute, nil
+	}
+	if !validProviderID(e.ProviderID) {
+		return "", errors.New("invalid provider ID or source path")
+	}
+	if lr.hasOwner[key] && lr.pathOwners[key] != e.ProviderID {
+		return "", fmt.Errorf("%w: path claimed by another ID", errRecordConflict)
+	}
+	if path, knownID := lr.recordedIDs[e.ProviderID]; knownID {
+		if path == "" {
+			return "", fmt.Errorf("%w: ID has conflicting or unresolved paths", errRecordConflict)
+		}
+		if path != name {
+			return "", fmt.Errorf("%w: ID already recorded for another path", errRecordConflict)
+		}
+	}
+	return absolute, nil
+}
+
+func (lr *lockedRecords) appendEntry(e RecordEntry, absolute string) error {
+	if e.ProviderID == "" {
+		return nil
+	}
+	if _, knownID := lr.recordedIDs[e.ProviderID]; !knownID {
+		if err := lr.state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
+			return err
+		}
+		lr.recordedIDs[e.ProviderID] = e.RelativePath
+		key := comparisonKey(e.RelativePath)
+		lr.hasOwner[key] = true
+		lr.pathOwners[key] = e.ProviderID
+	}
+	if _, ok := lr.archived[e.ProviderID]; !ok {
+		if err := lr.archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
+			return err
+		}
+		lr.archived[e.ProviderID] = struct{}{}
+	}
+	return nil
+}
+
+// ReceiveAppendOnly stages, verifies, locks, validates records, links, and
+// appends state/archive for one incoming append-only file.
+func ReceiveAppendOnly(ctx context.Context, cfg config.Config, sourceID string, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RecordResult{}, err
+	}
+	l, folder, err := recordSource(cfg, sourceID)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	if req.Size < 0 || !validSHA256Hex(req.SHA256) || !inSource(folder.Path, req.RelativePath) || l.state[comparisonKey(req.RelativePath)] {
+		return RecordResult{}, errors.New("invalid append-only receive request")
+	}
+	if req.ProviderID != "" && !validProviderID(req.ProviderID) {
+		return RecordResult{}, errors.New("invalid provider ID")
+	}
+	absolute, err := PeerPath(l.root, req.RelativePath)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
+		return RecordResult{}, errors.New("path cannot be represented in state")
+	}
+	return receiveAppendOnlyPlatform(ctx, l, folder, req, body)
 }
 
 // RecordAppendOnly runs only on the receiver. Check both record boundaries
@@ -192,107 +452,45 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 	if err != nil {
 		return fail(err)
 	}
-	lock, err := fileops.ResolveRecordPath(folder.State + ".lock")
+	lr, release, err := openLockedRecords(l, folder, !dry)
 	if err != nil {
 		return fail(err)
 	}
-	for _, name := range []string{folder.State, folder.Archive, lock} {
-		rel, err := sourceRelativePath(l.root, name)
-		if err != nil {
-			return fail(err)
-		}
-		if rel != "" {
-			return fail(errors.New("record target inside library root"))
-		}
-	}
-	if folder.State == folder.Archive || folder.State == lock || folder.Archive == lock {
-		return fail(errors.New("record paths overlap"))
-	}
-	if !dry {
-		release, busy, err := engine.TryLockSourceState(folder.State)
-		if busy {
-			return fail(errors.New("source busy"))
-		}
-		if err != nil {
-			return fail(err)
-		}
+	if release != nil {
 		defer release()
 	}
-	state, err := inspectRecord(folder.State)
-	if err != nil {
-		return fail(err)
-	}
-	archive, err := inspectRecord(folder.Archive)
-	if err != nil {
-		return fail(err)
-	}
-	if state.info != nil && archive.info != nil && os.SameFile(state.info, archive.info) {
-		return fail(errors.New("record paths overlap"))
-	}
-	known, err := engine.ParseSoundCloudStateRows(state.data)
-	if err != nil {
-		return fail(err)
-	}
-	archived, err := engine.ParseSoundCloudArchiveIDs(archive.data)
-	if err != nil {
-		return fail(err)
-	}
+
 	batch := make(map[string]string, len(entries))
-	pathOwners := make(map[string]string, len(entries))
+	batchPaths := make(map[string]string, len(entries))
 	for _, e := range entries {
 		addUniqueMapping(batch, e.ProviderID, e.RelativePath)
-		addUniqueMapping(pathOwners, comparisonKey(e.RelativePath), e.ProviderID)
+		addUniqueMapping(batchPaths, comparisonKey(e.RelativePath), e.ProviderID)
 	}
-	recordedIDs := make(map[string]string, len(known))
-	for id, paths := range known {
-		for _, raw := range paths {
-			rel := l.recordRelative(folder, raw)
-			addUniqueMapping(recordedIDs, id, rel)
-			if rel != "" {
-				addUniqueMapping(pathOwners, comparisonKey(rel), id)
-			}
-		}
-	}
+
 	for i, e := range entries {
 		if batch[e.ProviderID] == "" {
 			results[i].IDNotRecorded = "ambiguous: ID appears for more than one path"
 			continue
 		}
-		absolute, err := l.verifyEntry(folder, e, dry)
-		if err != nil {
-			results[i].IDNotRecorded = err.Error()
-			continue
-		}
-		if pathOwners[comparisonKey(e.RelativePath)] != e.ProviderID {
+		if batchPaths[comparisonKey(e.RelativePath)] != e.ProviderID {
 			results[i].IDNotRecorded = "conflict: path claimed by another ID"
 			continue
 		}
-		path, knownID := recordedIDs[e.ProviderID]
-		if knownID {
-			if path == "" {
-				results[i].IDNotRecorded = "conflict: ID has conflicting or unresolved paths"
-				continue
-			}
-			if path != e.RelativePath {
-				results[i].IDNotRecorded = "conflict: ID already recorded for another path"
-				continue
-			}
+		if _, err := l.verifyEntry(folder, e, dry); err != nil {
+			results[i].IDNotRecorded = err.Error()
+			continue
+		}
+		absolute, err := lr.validateEntry(e, false)
+		if err != nil {
+			results[i].IDNotRecorded = err.Error()
+			continue
 		}
 		if dry {
 			results[i].WouldRecordID = e.ProviderID
 			continue
 		}
-		if !knownID {
-			if err := state.append(fmt.Sprintf("soundcloud %s %s\n", e.ProviderID, absolute)); err != nil {
-				return fail(err)
-			}
-			recordedIDs[e.ProviderID] = e.RelativePath
-		}
-		if _, ok := archived[e.ProviderID]; !ok {
-			if err := archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
-				return fail(err)
-			}
-			archived[e.ProviderID] = struct{}{}
+		if err := lr.appendEntry(e, absolute); err != nil {
+			return fail(err)
 		}
 		results[i].RecordedID = e.ProviderID
 	}
@@ -396,8 +594,9 @@ func inspectRecord(name string) (recordFile, error) {
 }
 
 func (r *recordFile) append(line string) error {
+	created := r.info == nil
 	flags := os.O_WRONLY | os.O_APPEND
-	if r.info == nil {
+	if created {
 		flags |= os.O_CREATE | os.O_EXCL
 	}
 	f, err := os.OpenFile(r.name, flags, 0600)
@@ -417,5 +616,12 @@ func (r *recordFile) append(line string) error {
 	if err == nil {
 		r.info, err = f.Stat()
 	}
-	return errors.Join(err, f.Close())
+	closeErr := f.Close()
+	if err = errors.Join(err, closeErr); err != nil {
+		return err
+	}
+	if created {
+		return fileops.SyncExisting(r.name)
+	}
+	return nil
 }

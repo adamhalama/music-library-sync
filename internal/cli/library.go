@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -26,8 +27,8 @@ import (
 func newLibraryCommand(app *AppContext) *cobra.Command {
 	group := &cobra.Command{Use: "library", Short: "Compare and maintain music files on two machines"}
 	appendOnly := &cobra.Command{Use: "append-only", Short: "Copy files for append-only sources"}
-	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"))
-	group.AddCommand(newPhoneHandoffCommand(app), newPhoneLocalCommand(app, false), newPhoneLocalCommand(app, true), newLibraryStatusCommand(app), newLibraryDeleteCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
+	appendOnly.AddCommand(newLibraryAppendSyncCommand(app), newLibraryRecordCommand(app, "ids"), newLibraryRecordCommand(app, "check-record"), newLibraryRecordCommand(app, "record"), newLibraryReceiveCommand(app))
+	group.AddCommand(newPhoneHandoffCommand(app), newPhoneLocalCommand(app, false), newPhoneLocalCommand(app, true), newLibraryStatusCommand(app), newLibraryDeleteCommand(app), newLibraryQuarantineCommand(app), appendOnly, newLibraryScanCommand(app), newLibraryPublicationCommand(app, "discover"), newLibraryPublicationCommand(app, "publish"), newLibraryPublicationCommand(app, "retry-playback"))
 	return group
 }
 
@@ -64,7 +65,8 @@ func libraryRunError(err error) error {
 }
 
 func newLibraryStatusCommand(app *AppContext) *cobra.Command {
-	return &cobra.Command{
+	var deep bool
+	cmd := &cobra.Command{
 		Use: "status", Short: "Report differences between the local and peer music libraries",
 		Args: libraryArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -74,7 +76,7 @@ func newLibraryStatusCommand(app *AppContext) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
-			status, err := library.Status(ctx)
+			status, err := library.StatusWithOptions(ctx, librarysync.StatusOptions{Deep: deep})
 			if err != nil {
 				return libraryRunError(err)
 			}
@@ -87,6 +89,8 @@ func newLibraryStatusCommand(app *AppContext) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&deep, "deep", false, "Hash every visible file on both sides and fail on unmapped files, archive-only IDs, or missing mappings")
+	return cmd
 }
 
 func libraryStatusText(status librarysync.Status) string {
@@ -113,11 +117,51 @@ func libraryStatusText(status librarysync.Status) string {
 	for _, different := range status.SizeDifferences {
 		lines = append(lines, fmt.Sprintf("Different size for %q (local %d, peer %d bytes)", different.Path, different.LocalSize, different.PeerSize))
 	}
+	for _, diff := range status.ContentDifferences {
+		lines = append(lines, fmt.Sprintf("Different content (same size %d bytes) for %q (local %s, peer %s)", diff.Size, diff.Path, diff.LocalSHA256, diff.PeerSHA256))
+	}
+	for _, unreadable := range status.UnreadableFiles {
+		lines = append(lines, fmt.Sprintf("Unreadable %s file %q: %s", unreadable.Side, unreadable.Path, unreadable.Error))
+	}
 	for _, variants := range status.Variants {
 		lines = append(lines, fmt.Sprintf("Case or Unicode variants (local %q, peer %q)", variants.Local, variants.Peer))
 	}
+	for _, missing := range status.MissingRecorded {
+		lines = append(lines, fmt.Sprintf("Recorded track missing on %s (source %q, ID %s): %q", missing.Side, missing.SourceID, missing.ProviderID, missing.Path))
+	}
+	for _, issue := range status.RecordIssues {
+		msg := fmt.Sprintf("Record issue (%s, %s, source %q)", issue.Kind, issue.Side, issue.SourceID)
+		if issue.Path != "" {
+			msg += fmt.Sprintf(" %q", issue.Path)
+		}
+		if issue.ProviderID != "" {
+			msg += fmt.Sprintf(" ID %s", issue.ProviderID)
+		}
+		if issue.Detail != "" {
+			msg += ": " + issue.Detail
+		}
+		lines = append(lines, msg)
+	}
 	if !status.Changed() {
 		lines = append(lines, "No library differences")
+	}
+	if len(status.UnmappedFiles) > 0 {
+		lines = append(lines, "Files with no record")
+		for _, path := range status.UnmappedFiles {
+			lines = append(lines, fmt.Sprintf("  %q", path))
+		}
+	}
+	if len(status.ArchiveOnly) > 0 {
+		lines = append(lines, "Archive-only IDs")
+		for _, entry := range status.ArchiveOnly {
+			lines = append(lines, fmt.Sprintf("  %s (%s, source %q)", entry.ProviderID, entry.Side, entry.SourceID))
+		}
+	}
+	if len(status.MissingMappings) > 0 {
+		lines = append(lines, "Mappings missing on one side")
+		for _, entry := range status.MissingMappings {
+			lines = append(lines, fmt.Sprintf("  %q (ID %s missing on %s, source %q)", entry.Path, entry.ProviderID, entry.MissingOn, entry.SourceID))
+		}
 	}
 	if len(status.AppendFolders) > 0 {
 		lines = append(lines, fmt.Sprintf("Append-only folders: %q", status.AppendFolders))
@@ -127,7 +171,7 @@ func libraryStatusText(status librarysync.Status) string {
 
 func newLibraryDeleteCommand(app *AppContext) *cobra.Command {
 	return &cobra.Command{
-		Use: "delete <path>...", Short: "Confirm and delete music files on both machines",
+		Use: "delete <path>...", Short: "Confirm and move music files to quarantine on both machines",
 		Args: libraryArgs(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, paths []string) error {
 			library, err := libraryConfig(app)
@@ -156,7 +200,7 @@ func runLibraryDelete(ctx context.Context, app *AppContext, library *librarysync
 		lines = append(lines, fmt.Sprintf("%q\n  This machine %q (%s)\n  Peer %q (%s)",
 			item.Path, item.LocalPath, libraryPresence(item.Local != nil), item.PeerPath, libraryPresence(item.Peer != nil)))
 		if item.Local != nil || item.Peer != nil {
-			pending = append(pending, songchange.Item{Path: item.Path, Kind: songchange.Remove, Reason: "deleted on both machines by udl library delete wherever present"})
+			pending = append(pending, songchange.Item{Path: item.Path, Kind: songchange.Remove, Reason: "moved to quarantine on both machines by udl library delete wherever present"})
 		}
 	}
 	if err := emitLibrary(app, "library_delete_plan", strings.Join(lines, "\n"), map[string]any{"files": plan, "dry_run": app.Opts.DryRun}); err != nil {
@@ -176,7 +220,8 @@ func runLibraryDelete(ctx context.Context, app *AppContext, library *librarysync
 	lines = nil
 	for _, item := range results {
 		line := fmt.Sprintf("%q (local %s, peer %s)", item.Path,
-			libraryDeleteOutcome(item.Local, item.LocalDeleted), libraryDeleteOutcome(item.Peer, item.PeerDeleted))
+			libraryQuarantineOutcome(item.LocalStatus, item.LocalQuarantine),
+			libraryQuarantineOutcome(item.PeerStatus, item.PeerQuarantine))
 		if item.Error != "" {
 			line += " — " + item.Error
 		}
@@ -197,22 +242,70 @@ func libraryPresence(present bool) string {
 	return "absent"
 }
 
-func libraryDeleteOutcome(file *librarysync.File, deleted bool) string {
-	if file == nil {
-		return "absent"
+func libraryQuarantineOutcome(status, location string) string {
+	switch status {
+	case "quarantined":
+		return fmt.Sprintf("moved to quarantine at %q", location)
+	case "failed":
+		if location != "" {
+			return fmt.Sprintf("failed (quarantine copy at %q)", location)
+		}
+		return "failed"
+	default:
+		return status
 	}
-	if deleted {
-		return "deleted"
+}
+
+func newLibraryQuarantineCommand(app *AppContext) *cobra.Command {
+	var expectedRoot string
+	cmd := &cobra.Command{
+		Use: "quarantine", Hidden: true, Short: "SSH plumbing to quarantine planned files locally",
+		Args: libraryArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if app.Opts.DryRun {
+				return withExitCode(exitcode.InvalidUsage, errors.New("library quarantine does not support --dry-run"))
+			}
+			cfg, err := loadConfig(app)
+			if err != nil {
+				return withExitCode(exitcode.InvalidConfig, err)
+			}
+			var entries []librarysync.QuarantineEntry
+			decoder := json.NewDecoder(app.IO.In)
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&entries) != nil || entries == nil || decoder.Decode(new(any)) != io.EOF {
+				return withExitCode(exitcode.InvalidUsage, errors.New("invalid quarantine manifest"))
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
+			defer stop()
+			results, err := librarysync.Quarantine(ctx, cfg, expectedRoot, entries)
+			if err != nil {
+				return libraryRunError(err)
+			}
+			if err := json.NewEncoder(app.IO.Out).Encode(results); err != nil {
+				return err
+			}
+			for _, r := range results {
+				if r.Error != "" || (r.Status != "quarantined" && r.Status != "absent") {
+					return withExitCode(exitcode.PartialSuccess, errors.New("library quarantine incomplete"))
+				}
+			}
+			return nil
+		},
 	}
-	return "kept"
+	cmd.Flags().StringVar(&expectedRoot, "expect-root", "", "Check the peer library root before moving files to quarantine")
+	return cmd
 }
 
 func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 	var sourceID string
+	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use: "sync", Short: "Copy missing append-only files in both directions",
 		Args: libraryArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if timeout <= 0 {
+				return withExitCode(exitcode.InvalidUsage, fmt.Errorf("--timeout must be positive"))
+			}
 			library, err := libraryConfig(app)
 			if err != nil {
 				return err
@@ -222,10 +315,17 @@ func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
+			ctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
 			report, transferErr := library.SyncAppendOnly(ctx, sourceID, app.Opts.DryRun)
 			var lines []string
 			for _, item := range report.Items {
-				line := fmt.Sprintf("%s %q (%s, source %q)", strings.ReplaceAll(item.Outcome, "_", " "), item.Path, strings.ReplaceAll(item.Direction, "_", " "), item.SourceID)
+				var line string
+				if item.Direction != "" {
+					line = fmt.Sprintf("%s %q (%s, source %q)", strings.ReplaceAll(item.Outcome, "_", " "), item.Path, strings.ReplaceAll(item.Direction, "_", " "), item.SourceID)
+				} else {
+					line = fmt.Sprintf("%s %q (source %q)", strings.ReplaceAll(item.Outcome, "_", " "), item.Path, item.SourceID)
+				}
 				if item.OtherPath != "" {
 					line += fmt.Sprintf(" at %q", item.OtherPath)
 				}
@@ -237,13 +337,22 @@ func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 				case item.WouldRecordID != "":
 					line += fmt.Sprintf(" (%s) would_record_id: %s", item.Receiver, item.WouldRecordID)
 				}
+				if item.Error != "" {
+					line += " — " + item.Error
+				}
 				lines = append(lines, line)
 			}
-			lines = append(lines, fmt.Sprintf("Copied %d, would copy %d, already present %d, renamed elsewhere %d, collisions %d",
-				report.Copied, report.WouldCopy, report.AlreadyPresent, report.Renamed, report.Collisions))
+			lines = append(lines, fmt.Sprintf("Copied %d, would copy %d, already present %d, unmapped %d, renamed elsewhere %d, collisions %d, record conflicts %d, failed %d",
+				report.Copied, report.WouldCopy, report.AlreadyPresent, report.Unmapped, report.Renamed, report.Collisions, report.RecordConflicts, report.Failed))
 			err = emitLibrary(app, "library_append_only_sync", strings.Join(lines, "\n"), map[string]any{"report": report, "dry_run": app.Opts.DryRun})
 			if err != nil || transferErr != nil {
 				return libraryRunError(errors.Join(transferErr, err))
+			}
+			if report.Failed > 0 {
+				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("%d append-only file operations failed", report.Failed))
+			}
+			if report.RecordConflicts > 0 {
+				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("%d append-only record conflicts found", report.RecordConflicts))
 			}
 			if report.Unrecorded > 0 {
 				return withExitCode(exitcode.PartialSuccess, fmt.Errorf("%d append-only IDs not recorded", report.Unrecorded))
@@ -255,6 +364,7 @@ func newLibraryAppendSyncCommand(app *AppContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&sourceID, "source", "", "Copy files for this append-only source only")
+	cmd.Flags().DurationVar(&timeout, "timeout", librarysync.DefaultAppendTimeout, "Total time allowed for the append-only sync run")
 	return cmd
 }
 
@@ -323,16 +433,16 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 			}
 			encoder := json.NewEncoder(app.IO.Out)
 			if action == "ids" {
-				var ids map[string]librarysync.ProviderMapping
+				var resp librarysync.IDsResponse
 				if protectedOnly {
-					ids, err = librarysync.ProtectedRecordPaths(cfg, expectedRoot)
+					resp, err = librarysync.ProtectedRecordPaths(cfg, expectedRoot)
 				} else {
-					ids, err = librarysync.AppendOnlyIDs(cfg, source)
+					resp, err = librarysync.AppendOnlyIDs(cfg, source)
 				}
 				if err != nil {
 					return err
 				}
-				return encoder.Encode(ids)
+				return encoder.Encode(resp)
 			}
 			if app.Opts.DryRun {
 				return withExitCode(exitcode.InvalidUsage, errors.New("use append-only sync --dry-run to preview recording"))
@@ -365,6 +475,83 @@ func newLibraryRecordCommand(app *AppContext, action string) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")
 	return cmd
+}
+
+func newLibraryReceiveCommand(app *AppContext) *cobra.Command {
+	var source string
+	cmd := &cobra.Command{
+		Use: "receive", Hidden: true, Short: "SSH plumbing to receive one append-only file and record its ID",
+		Args: libraryArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if source == "" {
+				return withExitCode(exitcode.InvalidUsage, errors.New("--source is required"))
+			}
+			if app.Opts.DryRun {
+				return withExitCode(exitcode.InvalidUsage, errors.New("append-only receive does not support --dry-run"))
+			}
+			cfg, err := loadConfig(app)
+			if err != nil {
+				return withExitCode(exitcode.InvalidConfig, err)
+			}
+			br := bufio.NewReader(app.IO.In)
+			req, err := readReceiveHeader(br)
+			if err != nil {
+				return withExitCode(exitcode.InvalidUsage, err)
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
+			defer stop()
+			res, err := librarysync.ReceiveAppendOnly(ctx, cfg, source, req, br)
+			if err != nil {
+				return libraryRunError(err)
+			}
+			if err := json.NewEncoder(app.IO.Out).Encode(res); err != nil {
+				return err
+			}
+			if res.IDNotRecorded != "" {
+				return withExitCode(exitcode.PartialSuccess, errors.New("append-only ID not recorded"))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")
+	return cmd
+}
+
+func readReceiveHeader(br *bufio.Reader) (librarysync.ReceiveRequest, error) {
+	const maxHeader = 64 * 1024
+	var line []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > maxHeader {
+			return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
+		}
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
+		}
+	}
+	type rawReceive struct {
+		RelativePath *string `json:"relative_path"`
+		SHA256       *string `json:"sha256"`
+		Size         *int64  `json:"size"`
+		ProviderID   *string `json:"provider_id"`
+	}
+	var raw rawReceive
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&raw) != nil || dec.Decode(new(any)) != io.EOF ||
+		raw.RelativePath == nil || raw.SHA256 == nil || raw.Size == nil || raw.ProviderID == nil {
+		return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
+	}
+	return librarysync.ReceiveRequest{
+		RelativePath: *raw.RelativePath,
+		SHA256:       *raw.SHA256,
+		Size:         *raw.Size,
+		ProviderID:   *raw.ProviderID,
+	}, nil
 }
 
 func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {
