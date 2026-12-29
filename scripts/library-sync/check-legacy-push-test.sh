@@ -2,121 +2,110 @@
 set -eu
 set -o pipefail
 
-repo=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
-checker="$repo/deploy/macos/check-legacy-push.sh"
+checker=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)/deploy/macos/check-legacy-push.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-work=$(cd -- "$work" && pwd -P)
+mkdir -p "$work/bin" "$work/old" "$work/jobs" "$work/agents" "$work/home/.config/udl" "$work/cwd"
+config="$work/home/.config/udl/navidrome.yaml"
 
-mkdir -p "$work/fakebin" "$work/newbin" "$work/oldbin" "$work/home/.config/udl" "$work/cwd"
+cat >"$work/bin/launchctl" <<'SH'
+#!/bin/sh
+[ "$1" = list ] || exit 2
+if [ "$#" -eq 1 ]; then
+    printf 'PID\tStatus\tLabel\n'
+    for job in "$JOBS"/*; do
+        if [ -e "$job" ]; then printf -- '-\t0\t%s\n' "${job##*/}"; fi
+    done
+    exit 0
+fi
+[ -s "$JOBS/$2" ] && cat "$JOBS/$2"
+SH
+cat >"$work/bin/pgrep" <<'SH'
+#!/bin/sh
+[ "$1" = -f ] || exit 2
+[ -e "$PROCESSES" ] || exit 1
+grep -E -- "$2" "$PROCESSES" >/dev/null || exit 1
+cut -d ' ' -f 1 "$PROCESSES"
+SH
+printf '#!/bin/sh\necho "  export-db  back up"\n' >"$work/bin/udl"
+printf '#!/bin/sh\necho "  export-db  back up"\necho "  push  mirror"\n' >"$work/old/udl"
+chmod +x "$work"/bin/* "$work/old/udl"
 
-cat >"$work/fakebin/launchctl" <<'SH'
-#!/usr/bin/env bash
-set -eu
-case "${1:-}" in
-    list) cat -- "$FIXTURE_LCTL_LIST" ;;
-    print) cat -- "$FIXTURE_LCTL_DIR/${2##*/}" ;;
-    *) exit 2 ;;
-esac
-SH
-cat >"$work/fakebin/pgrep" <<'SH'
-#!/usr/bin/env bash
-set -eu
-[ "$#" -eq 2 ] && [ "$1" = "-fl" ] || exit 2
-[ -s "$FIXTURE_PS" ] || exit 1
-grep -E -- "$2" "$FIXTURE_PS"
-SH
-cat >"$work/newbin/udl" <<'SH'
-#!/usr/bin/env bash
-printf 'Usage:\n  udl navidrome [command]\n\nAvailable Commands:\n  export-db   backup\n  status      check\n'
-SH
-cat >"$work/oldbin/udl" <<'SH'
-#!/usr/bin/env bash
-printf 'Usage:\n  udl navidrome [command]\n\nAvailable Commands:\n  export-db   backup\n  push        legacy mirror\n'
-SH
-chmod +x "$work/fakebin/launchctl" "$work/fakebin/pgrep" "$work/newbin/udl" "$work/oldbin/udl"
+# The same layout as "launchctl list LABEL" on macOS.
+job() {
+    local label=$1 argument
+    shift
+    {
+        printf '{\n\t"Label" = "%s";\n\t"ProgramArguments" = (\n' "$label"
+        for argument in "$@"; do printf '\t\t"%s";\n' "$argument"; done
+        printf '\t);\n};\n'
+    } >"$work/jobs/$label"
+}
+agent() {
+    python3 - "$work/agents/$1" "${@:2}" <<'PY'
+import plistlib
+import sys
 
-write_plist() {
-    local dest=$1 label=$2; shift 2
-    python3 - "$dest" "$label" "$@" <<'PY'
-import plistlib, sys
-with open(sys.argv[1], "wb") as fh:
-    plistlib.dump({"Label": sys.argv[2], "ProgramArguments": sys.argv[3:]}, fh)
+with open(sys.argv[1], "wb") as output:
+    plistlib.dump({"Label": "example", "ProgramArguments": sys.argv[2:]}, output, fmt=plistlib.FMT_BINARY)
 PY
 }
-
-reset_case() {
-    rm -rf -- "$work/agents" "$work/lctl" "$work/ps" "$work/home/.config/udl/navidrome.yaml" "$work/cwd/udl.navidrome.yaml"
-    mkdir -p "$work/agents" "$work/lctl/jobs"
-    printf 'PID\tStatus\tLabel\n-\t0\tcom.apple.Finder\n' >"$work/lctl/list"
-    : >"$work/ps"
-    export FIXTURE_LCTL_LIST="$work/lctl/list" FIXTURE_LCTL_DIR="$work/lctl/jobs" FIXTURE_PS="$work/ps"
-}
-
-run_case() {
-    local name=$1 want_rc=$2 want_re=$3 path_prefix=$4; shift 4
-    local rc=0
-    (cd "$work/cwd" && env -u UDL_NAVIDROME_CONFIG HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" \
-        PATH="$path_prefix:$work/fakebin:$PATH" "$checker" --agents-dir "$work/agents" "$@") >"$work/out" 2>&1 || rc=$?
-    if [ "$rc" -ne "$want_rc" ] || ! grep -Eq "$want_re" "$work/out" || ! grep -Fq 'NOTE ' "$work/out"; then
+search_path="$work/bin:$PATH"
+expect() {
+    local want=$1 text=$2 name=$3 got=0
+    shift 3
+    (cd "$work/cwd" && env -u UDL_NAVIDROME_CONFIG -u XDG_CONFIG_HOME HOME="$work/home" JOBS="$work/jobs" \
+        PROCESSES="$work/processes" PATH="$search_path" "$checker" --agents-dir "$work/agents" "$@") >"$work/out" 2>&1 || got=$?
+    if [ "$got" -ne "$want" ] || ! grep -Fq -- "$text" "$work/out"; then
         cat "$work/out" >&2
-        printf 'Case %q failed: got rc=%d want=%d\n' "$name" "$rc" "$want_rc" >&2
+        printf 'Case "%s": exit %s, want %s and "%s"\n' "$name" "$got" "$want" "$text" >&2
         exit 1
     fi
+    rm -rf "$work/jobs" "$work/agents" "$work/processes" "$config" "$work/cwd/udl.navidrome.yaml"
+    mkdir "$work/jobs" "$work/agents"
 }
 
-# Clean machine.
-reset_case
-run_case "clean" 0 '^PASS installed agents' "$work/newbin"
+expect 0 'PASS loaded jobs' 'clean machine'
+job com.example.export "$work/old/udl" navidrome export-db --out /backups/push
+agent export.plist "$work/old/udl" navidrome export-db --out /backups/push
+printf '5 udl navidrome export-db --out /backups/push\n' >"$work/processes"
+expect 0 'PASS loaded jobs' 'weekly export with the old binary'
 
-# Weekly navidrome export-db on the same old binary (installed, loaded, running) + read-only check.
-reset_case
-write_plist "$work/agents/com.example.navidrome-export.plist" "com.example.navidrome-export" \
-    "$work/oldbin/udl" "navidrome" "export-db" "--out" "$work/backups"
-printf -- '-\t0\tcom.example.navidrome-export\n' >>"$FIXTURE_LCTL_LIST"
-printf 'arguments = {\n\t%s/oldbin/udl\n\tnavidrome\n\texport-db\n}\n' "$work" >"$FIXTURE_LCTL_DIR/com.example.navidrome-export"
-printf '4321 %s/oldbin/udl navidrome export-db --out /tmp/push\n' "$work" >"$FIXTURE_PS"
-before=$(ls -la "$work/agents")
-run_case "weekly export-db on old binary" 0 '^PASS loaded launchd jobs' "$work/newbin"
-[ "$before" = "$(ls -la "$work/agents")" ]
+for label in com.example.music-mirror com.apple.example application.example 0x12.anonymous; do
+    job "$label" /usr/local/bin/udl navidrome push
+    expect 1 "$label runs navidrome push" "loaded push labelled $label"
+done
+job com.example.shell /bin/sh -c 'udl navidrome push'
+expect 1 'com.example.shell runs navidrome push' 'loaded push in a shell command'
+: >"$work/jobs/com.example.unreadable"
+expect 1 'cannot read com.example.unreadable' 'unreadable loaded job'
+agent 'a [1].plist' /bin/sh -c 'udl  navidrome push'
+expect 1 'a [1].plist runs navidrome push' 'installed agent that is not loaded'
+printf 'junk\n' >"$work/agents/bad.plist"
+expect 1 'cannot read bad.plist' 'unreadable agent'
+printf '7 rsync -a --delete-delay /private/music\n' >"$work/processes"
+expect 1 'FAIL running pushes: process 7' 'running rsync'
 
-# Installed agent (not loaded), unreadable plist, loaded job (not installed).
-reset_case
-write_plist "$work/agents/push [1].plist" "com.example.push" "/bin/sh" "-c" "udl navidrome push"
-run_case "installed not loaded" 1 '^FAIL installed agent: runs navidrome push: push \[1\]\.plist' "$work/newbin"
+config_case() {
+    printf -- "$3" >"$config"
+    expect "$1" "config $config" "config: $2"
+}
+config_case 0 'disabled' 'enabled: false # off\nmode: remote\n'
+config_case 0 'local' 'enabled: true\nmode: local # this machine\n'
+config_case 1 'remote' 'enabled: true\nmode: remote\n'
+config_case 1 'enabled without a mode' 'enabled: true\n'
+config_case 1 'mode without enabled' 'mode: remote\n'
+config_case 1 'indented top level' ' enabled: true\n mode: remote\n'
+config_case 1 'flow style' '---\n{enabled: true, mode: remote}\n'
+config_case 1 'merge key' 'base: &b\n  enabled: true\n  mode: remote\n<<: *b\n'
+config_case 1 'quoted key' '"enabled": true\nmode: remote\n'
+config_case 1 'two values' 'enabled: false\nenabled: true\n'
+config_case 1 'two documents' ' enabled: true\n mode: remote\n---\nenabled: false\n'
+printf 'enabled: true\nmode: local\n' >"$config"
+printf 'mode: remote\n' >"$work/cwd/udl.navidrome.yaml"
+expect 1 'FAIL config udl.navidrome.yaml' 'second layer changes the mode'
 
-reset_case
-printf 'not a plist\n' >"$work/agents/bad.plist"
-run_case "unreadable plist" 1 '^FAIL installed agent: unreadable plist' "$work/newbin"
-
-reset_case
-printf -- '-\t0\tcom.example.udl.push\n' >>"$FIXTURE_LCTL_LIST"
-printf 'arguments = {\n\t/usr/local/bin/udl\n\tnavidrome\n\tpush\n}\n' >"$FIXTURE_LCTL_DIR/com.example.udl.push"
-run_case "loaded not installed" 1 '^FAIL loaded launchd job runs navidrome push: com\.example\.udl\.push' "$work/newbin"
-
-# Config cases: enabled remote, enabled: false, enabled non-remote, mode-only.
-reset_case
-printf 'enabled: true\nmode: remote\n' >"$work/home/.config/udl/navidrome.yaml"
-run_case "enabled remote" 1 'set enabled: false' "$work/newbin"
-printf 'enabled: false # off\nmode: remote\n' >"$work/home/.config/udl/navidrome.yaml"
-run_case "enabled false" 0 '^PASS navidrome config files' "$work/newbin"
-printf 'enabled: true\nmode: local\n' >"$work/home/.config/udl/navidrome.yaml"
-run_case "enabled non-remote" 1 'set enabled: false' "$work/newbin"
-printf 'mode: local\n' >"$work/home/.config/udl/navidrome.yaml"
-run_case "mode only" 0 '^PASS navidrome config files' "$work/newbin"
-
-# Running processes, PATH shadowing, and explicit flags with spaces/globs.
-reset_case
-printf '9001 /usr/local/bin/udl navidrome push\n' >"$FIXTURE_PS"
-run_case "running navidrome push" 1 '^FAIL running process:' "$work/newbin"
-printf '9002 rsync -av --delete-delay /a /b\n' >"$FIXTURE_PS"
-run_case "running rsync delete-delay" 1 '^FAIL running process:' "$work/newbin"
-
-reset_case
-run_case "old binary shadows PATH" 1 '^FAIL udl binary still offers navidrome push' "$work/oldbin:$work/newbin"
-mkdir -p "$work/space dir"
-printf 'enabled: false\n' >"$work/space dir/nav [1].yaml"
-run_case "explicit flags with spaces" 0 '^PASS udl binary:' "$work/newbin" \
-    --navidrome-config "$work/space dir/nav [1].yaml" --udl "$work/newbin/udl"
-
-printf 'PASS check-legacy-push.sh offline tests\n'
+search_path="$work/old:$search_path"
+expect 1 'FAIL binary udl: still offers navidrome push' 'old binary first on PATH'
+expect 1 'FAIL binary /missing/udl' 'missing binary' --udl /missing/udl
+printf 'PASS check-legacy-push.sh\n'

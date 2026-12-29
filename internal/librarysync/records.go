@@ -244,7 +244,6 @@ type lockedRecords struct {
 	archived    map[string]struct{}
 	recordedIDs map[string]string
 	pathOwners  map[string]string
-	hasOwner    map[string]bool
 }
 
 func openLockedRecords(l *Library, folder appendFolder, takeLock bool) (*lockedRecords, func(), error) {
@@ -323,59 +322,47 @@ func openLockedRecords(l *Library, folder appendFolder, takeLock bool) (*lockedR
 		archived:    archived,
 		recordedIDs: make(map[string]string, len(known)),
 		pathOwners:  make(map[string]string, len(known)),
-		hasOwner:    make(map[string]bool, len(known)),
 	}
 	for id, paths := range known {
 		for _, raw := range paths {
 			rel := l.recordRelative(folder, raw)
 			addUniqueMapping(lr.recordedIDs, id, rel)
 			if rel != "" {
-				key := comparisonKey(rel)
-				lr.hasOwner[key] = true
-				addUniqueMapping(lr.pathOwners, key, id)
+				addUniqueMapping(lr.pathOwners, comparisonKey(rel), id)
 			}
 		}
 	}
 	return lr, release, nil
 }
 
-func (lr *lockedRecords) validateEntry(e RecordEntry, allowEmptyID bool) (string, error) {
-	name := e.RelativePath
-	if !inSource(lr.folder.Path, name) || lr.l.state[comparisonKey(name)] {
+// recordPath checks the parts of an entry that need no record contents and
+// returns the path to store. An empty ID is valid only for a received file.
+func (l *Library) recordPath(folder appendFolder, name, id string) (string, error) {
+	if id != "" && !validProviderID(id) || !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
 		return "", errors.New("invalid provider ID or source path")
 	}
-	absolute, err := PeerPath(lr.l.root, name)
+	absolute, err := PeerPath(l.root, name)
 	if err != nil {
 		return "", err
 	}
 	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
 		return "", errors.New("path cannot be represented in state")
 	}
-	key := comparisonKey(name)
-	if e.ProviderID == "" {
-		if !allowEmptyID {
-			return "", errors.New("invalid provider ID or source path")
-		}
-		if lr.hasOwner[key] {
-			return "", fmt.Errorf("%w: path claimed by another ID", errRecordConflict)
-		}
-		return absolute, nil
-	}
-	if !validProviderID(e.ProviderID) {
-		return "", errors.New("invalid provider ID or source path")
-	}
-	if lr.hasOwner[key] && lr.pathOwners[key] != e.ProviderID {
-		return "", fmt.Errorf("%w: path claimed by another ID", errRecordConflict)
-	}
-	if path, knownID := lr.recordedIDs[e.ProviderID]; knownID {
-		if path == "" {
-			return "", fmt.Errorf("%w: ID has conflicting or unresolved paths", errRecordConflict)
-		}
-		if path != name {
-			return "", fmt.Errorf("%w: ID already recorded for another path", errRecordConflict)
-		}
-	}
 	return absolute, nil
+}
+
+// checkOwners refuses a path or ID that the records assign elsewhere.
+func (lr *lockedRecords) checkOwners(e RecordEntry) error {
+	if owner, claimed := lr.pathOwners[comparisonKey(e.RelativePath)]; claimed && (owner == "" || owner != e.ProviderID) {
+		return fmt.Errorf("%w: path claimed by another ID", errRecordConflict)
+	}
+	if name, known := lr.recordedIDs[e.ProviderID]; e.ProviderID != "" && known && name != e.RelativePath {
+		if name == "" {
+			return fmt.Errorf("%w: ID has conflicting or unresolved paths", errRecordConflict)
+		}
+		return fmt.Errorf("%w: ID already recorded for another path", errRecordConflict)
+	}
+	return nil
 }
 
 func (lr *lockedRecords) appendEntry(e RecordEntry, absolute string) error {
@@ -387,9 +374,7 @@ func (lr *lockedRecords) appendEntry(e RecordEntry, absolute string) error {
 			return err
 		}
 		lr.recordedIDs[e.ProviderID] = e.RelativePath
-		key := comparisonKey(e.RelativePath)
-		lr.hasOwner[key] = true
-		lr.pathOwners[key] = e.ProviderID
+		lr.pathOwners[comparisonKey(e.RelativePath)] = e.ProviderID
 	}
 	if _, ok := lr.archived[e.ProviderID]; !ok {
 		if err := lr.archive.append(fmt.Sprintf("soundcloud %s\n", e.ProviderID)); err != nil {
@@ -403,30 +388,18 @@ func (lr *lockedRecords) appendEntry(e RecordEntry, absolute string) error {
 // ReceiveAppendOnly stages, verifies, locks, validates records, links, and
 // appends state/archive for one incoming append-only file.
 func ReceiveAppendOnly(ctx context.Context, cfg config.Config, sourceID string, req ReceiveRequest, body io.Reader) (RecordResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return RecordResult{}, err
-	}
 	l, folder, err := recordSource(cfg, sourceID)
 	if err != nil {
 		return RecordResult{}, err
 	}
-	if req.Size < 0 || !validSHA256Hex(req.SHA256) || !inSource(folder.Path, req.RelativePath) || l.state[comparisonKey(req.RelativePath)] {
+	if req.Size < 0 || !validSHA256Hex(req.SHA256) {
 		return RecordResult{}, errors.New("invalid append-only receive request")
 	}
-	if req.ProviderID != "" && !validProviderID(req.ProviderID) {
-		return RecordResult{}, errors.New("invalid provider ID")
-	}
-	absolute, err := PeerPath(l.root, req.RelativePath)
+	absolute, err := l.recordPath(folder, req.RelativePath, req.ProviderID)
 	if err != nil {
 		return RecordResult{}, err
 	}
-	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
-		return RecordResult{}, errors.New("path cannot be represented in state")
-	}
-	return receiveAppendOnlyPlatform(ctx, l, folder, req, body)
+	return receiveAppendOnlyPlatform(ctx, l, folder, req, absolute, body)
 }
 
 // RecordAppendOnly runs only on the receiver. Check both record boundaries
@@ -444,9 +417,6 @@ func PreviewAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry
 }
 
 func recordAppendOnly(ctx context.Context, cfg config.Config, sourceID string, entries []RecordEntry, dry bool) ([]RecordResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	results := make([]RecordResult, len(entries))
 	for i, e := range entries {
 		results[i].RelativePath = e.RelativePath
@@ -496,14 +466,19 @@ func recordAppendOnly(ctx context.Context, cfg config.Config, sourceID string, e
 			results[i].IDNotRecorded = "conflict: path claimed by another ID"
 			continue
 		}
-		if _, err := l.verifyEntry(ctx, folder, e, dry); err != nil {
-			if ctx.Err() != nil {
-				return fail(ctx.Err()), ctx.Err()
-			}
-			results[i].IDNotRecorded = err.Error()
-			continue
+		absolute, err := l.recordPath(folder, e.RelativePath, e.ProviderID)
+		if err == nil && e.ProviderID == "" {
+			err = errors.New("invalid provider ID or source path")
 		}
-		absolute, err := lr.validateEntry(e, false)
+		if err == nil {
+			err = l.verifyEntry(ctx, e, dry)
+		}
+		if err == nil {
+			err = lr.checkOwners(e)
+		}
+		if ctx.Err() != nil {
+			return fail(ctx.Err()), ctx.Err()
+		}
 		if err != nil {
 			results[i].IDNotRecorded = err.Error()
 			continue
@@ -511,9 +486,6 @@ func recordAppendOnly(ctx context.Context, cfg config.Config, sourceID string, e
 		if dry {
 			results[i].WouldRecordID = e.ProviderID
 			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return fail(err), err
 		}
 		if err := lr.appendEntry(e, absolute); err != nil {
 			return fail(err), nil
@@ -539,46 +511,30 @@ func (l *Library) recordRelative(folder appendFolder, raw string) string {
 	return rel
 }
 
-func (l *Library) verifyEntry(ctx context.Context, folder appendFolder, e RecordEntry, dry bool) (string, error) {
+func (l *Library) verifyEntry(ctx context.Context, e RecordEntry, dry bool) error {
 	name := e.RelativePath
-	if !validProviderID(e.ProviderID) || !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
-		return "", errors.New("invalid provider ID or source path")
-	}
-	absolute, err := PeerPath(l.root, name)
-	if err != nil {
-		return "", err
-	}
-	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
-		return "", errors.New("path cannot be represented in state")
-	}
 	if dry {
 		if _, err := l.local.Stat(ctx, name); err != nil {
-			return "", err
+			return err
 		}
 		spelling, err := appendPathSpelling(l.root, name)
-		if err != nil {
-			return "", err
+		if err == nil && spelling != name {
+			err = errors.New("path spelling differs")
 		}
-		if spelling != name {
-			return "", errors.New("path spelling differs")
-		}
-		return absolute, nil
+		return err
 	}
 	f, err := l.local.DeleteStat(ctx, name)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if f == nil {
-		return "", errors.New("file missing or spelling differs")
+		return errors.New("file missing or spelling differs")
 	}
 	sum, err := l.local.Hash(ctx, name)
-	if err != nil {
-		return "", err
+	if err == nil && sum != e.SHA256 {
+		err = errors.New("SHA-256 mismatch")
 	}
-	if sum != e.SHA256 {
-		return "", errors.New("SHA-256 mismatch")
-	}
-	return absolute, nil
+	return err
 }
 
 type recordFile struct {

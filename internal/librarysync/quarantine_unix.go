@@ -5,13 +5,11 @@ package librarysync
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,144 +48,87 @@ func quarantineEntriesPlatform(ctx context.Context, l *Library, entries []Quaran
 }
 
 func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDir string, e QuarantineEntry) QuarantineResult {
-	if !validRelative(e.Path) || e.Path == "." {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("invalid library-relative path %q", e.Path)}
+	result := QuarantineResult{Path: e.Path, Status: quarantineStatusKept}
+	fail := func(format string, args ...any) QuarantineResult {
+		result.Error = fmt.Sprintf(format, args...)
+		return result
 	}
-	if l.protected(e.Path) {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("protected library path %q", e.Path)}
+	if !validRelative(e.Path) || e.Path == "." || l.protected(e.Path) {
+		return fail("protected or invalid library path %q", e.Path)
 	}
 	parts := strings.Split(e.Path, "/")
 	dirParts, fileName := parts[:len(parts)-1], parts[len(parts)-1]
-
-	if e.Absent {
-		origParent, closeOrig, err := walkDirsExact(ctx, rootDir, dirParts)
-		if errors.Is(err, os.ErrNotExist) {
-			return QuarantineResult{Path: e.Path, Status: quarantineStatusAbsent}
-		}
-		if err != nil {
-			return QuarantineResult{Path: e.Path, Status: quarantineStatusFailed, Error: fmt.Sprintf("verify absence of %q: %v", e.Path, err)}
-		}
-		defer closeOrig()
-		exists, err := hasExactDirEntry(origParent, fileName)
-		if err != nil {
-			return QuarantineResult{Path: e.Path, Status: quarantineStatusFailed, Error: fmt.Sprintf("verify absence of %q: %v", e.Path, err)}
-		}
-		if exists {
-			return QuarantineResult{Path: e.Path, Status: quarantineStatusFailed, Error: fmt.Sprintf("%q appeared after the delete plan was shown", e.Path)}
-		}
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusAbsent}
-	}
-
-	if e.Size < 0 || !validSHA256Hex(e.SHA256) {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("invalid quarantine manifest for %q", e.Path)}
-	}
-
+	exists := false
 	origParent, closeOrig, err := walkDirsExact(ctx, rootDir, dirParts)
-	if err != nil {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("open parent of %q: %v", e.Path, err)}
+	if err == nil {
+		defer closeOrig()
+		exists, err = hasExactDirEntry(origParent, fileName)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
 	}
-	defer closeOrig()
-
-	exists, err := hasExactDirEntry(origParent, fileName)
-	if err != nil {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("inspect %q: %v", e.Path, err)}
-	}
-	if !exists {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("%q changed after the delete plan was shown (missing)", e.Path)}
+	switch {
+	case err != nil:
+		return fail("inspect %q: %v", e.Path, err)
+	case exists == e.Absent:
+		return fail("%q changed after the delete plan was shown", e.Path)
+	case e.Absent:
+		result.Status = quarantineStatusAbsent
+		return result
 	}
 
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(origParent.Fd()), fileName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("stat %q: %v", e.Path, err)}
+		return fail("inspect %q: %v", e.Path, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("%q: %v", e.Path, errNotRegular)}
+		return fail("%q: %v", e.Path, errNotRegular)
 	}
 	if st.Size != e.Size || !time.Unix(st.Mtim.Unix()).Equal(e.ModTime) {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("%q changed after the delete plan was shown", e.Path)}
+		return fail("%q changed after the delete plan was shown", e.Path)
 	}
 
-	quarParts := make([]string, 0, 2+len(dirParts))
-	quarParts = append(quarParts, quarantineDirName, runDir)
-	quarParts = append(quarParts, dirParts...)
+	quarParts := append([]string{quarantineDirName, runDir}, dirParts...)
 	quarDir, closeQuar, err := walkDirsMode(ctx, rootDir, quarParts, true, 0o700, true)
 	if err != nil {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("create quarantine directory for %q: %v", e.Path, err)}
+		return fail("create quarantine directory for %q: %v", e.Path, err)
 	}
 	defer closeQuar()
-
-	quarFull := filepath.Join(l.root, filepath.FromSlash(strings.Join(append(quarParts, fileName), "/")))
+	location := filepath.Join(l.root, filepath.Join(quarParts...), fileName)
 
 	if hook := quarantineHookBeforeRename; hook != nil {
 		hook(l.root, e.Path)
 	}
 	if err := unix.Renameat(int(origParent.Fd()), fileName, int(quarDir.Fd()), fileName); err != nil {
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("move %q to quarantine: %v", e.Path, err)}
+		return fail("move %q to quarantine: %v", e.Path, err)
 	}
+	result.Status, result.Quarantine = quarantineStatusFailed, location
 	if hook := quarantineHookAfterRename; hook != nil {
-		hook(l.root, e.Path, quarFull)
+		hook(l.root, e.Path, location)
 	}
 
-	moved, movedInfo, openErr := openRegularFileNoFollow(quarDir, fileName)
-	if openErr != nil {
-		_ = quarDir.Sync()
-		_ = origParent.Sync()
-		return QuarantineResult{
-			Path:       e.Path,
-			Status:     quarantineStatusFailed,
-			Quarantine: quarFull,
-			Error:      fmt.Sprintf("moved %q is not a regular file; left in quarantine at %q: %v", e.Path, quarFull, openErr),
+	// Verify the moved file itself. A writer that still has it open keeps
+	// writing to the quarantined copy, so nothing here ever unlinks it.
+	matched := false
+	moved, info, err := openRegularFileNoFollow(quarDir, fileName)
+	if err == nil {
+		matched = info.ModTime().Equal(e.ModTime) && hashMatches(ctx, moved, e.Size, e.SHA256) == nil
+		_ = moved.Close()
+	}
+	if !matched {
+		// Give the original name back unless something else already took it.
+		// Dropping the quarantine link here could lose the last copy.
+		restoreErr := unix.Linkat(int(quarDir.Fd()), fileName, int(origParent.Fd()), fileName, 0)
+		_ = errors.Join(quarDir.Sync(), origParent.Sync())
+		if restoreErr != nil {
+			return fail("%q changed during delete and could not be put back (%v); it is kept at %q", e.Path, restoreErr, location)
 		}
+		return fail("%q changed during delete; restored it and kept a copy at %q", e.Path, location)
 	}
-	sum := sha256.New()
-	n, readErr := io.Copy(sum, contextReader{ctx, moved})
-	_ = moved.Close()
-
-	matched := readErr == nil &&
-		n == e.Size &&
-		movedInfo.Size() == e.Size &&
-		movedInfo.ModTime().Equal(e.ModTime) &&
-		hex.EncodeToString(sum.Sum(nil)) == e.SHA256
-
-	if matched {
-		if syncErr := errors.Join(quarDir.Sync(), origParent.Sync()); syncErr != nil {
-			return QuarantineResult{
-				Path:       e.Path,
-				Status:     quarantineStatusFailed,
-				Quarantine: quarFull,
-				Error:      fmt.Sprintf("sync quarantine for %q (at %q): %v", e.Path, quarFull, syncErr),
-			}
-		}
-		return QuarantineResult{Path: e.Path, Status: quarantineStatusQuarantined, Quarantine: quarFull}
+	if err := errors.Join(quarDir.Sync(), origParent.Sync()); err != nil {
+		return fail("flush quarantine of %q at %q: %v", e.Path, location, err)
 	}
-
-	// Content or metadata did not match the plan: restore the original name
-	// without replacing any new entry, and keep the quarantine link intact.
-	linkErr := unix.Linkat(int(quarDir.Fd()), fileName, int(origParent.Fd()), fileName, 0)
-	_ = quarDir.Sync()
-	_ = origParent.Sync()
-	if linkErr == nil {
-		return QuarantineResult{
-			Path:       e.Path,
-			Status:     quarantineStatusFailed,
-			Quarantine: quarFull,
-			Error:      fmt.Sprintf("%q changed during delete; restored original name and kept quarantine copy at %q", e.Path, quarFull),
-		}
-	}
-	if errors.Is(linkErr, unix.EEXIST) {
-		return QuarantineResult{
-			Path:       e.Path,
-			Status:     quarantineStatusFailed,
-			Quarantine: quarFull,
-			Error:      fmt.Sprintf("%q changed during delete and original name is taken; left in quarantine at %q", e.Path, quarFull),
-		}
-	}
-	return QuarantineResult{
-		Path:       e.Path,
-		Status:     quarantineStatusFailed,
-		Quarantine: quarFull,
-		Error:      fmt.Sprintf("%q changed during delete and could not restore (%v); left in quarantine at %q", e.Path, linkErr, quarFull),
-	}
+	result.Status = quarantineStatusQuarantined
+	return result
 }
 
 func hasExactDirEntry(dir *os.File, want string) (bool, error) {
@@ -201,12 +142,7 @@ func hasExactDirEntry(dir *os.File, want string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, entry := range entries {
-		if entry == want {
-			return true, nil
-		}
-	}
-	return false, nil
+	return slices.Contains(entries, want), nil
 }
 
 func walkDirsExact(ctx context.Context, root *os.File, parts []string) (*os.File, func(), error) {

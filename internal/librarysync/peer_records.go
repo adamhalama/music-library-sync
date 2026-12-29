@@ -77,64 +77,21 @@ func decodeReply(out *bytes.Buffer, result any) error {
 	return nil
 }
 
-// DecodeIDsResponse strictly validates the versioned policy handshake reply.
-func DecodeIDsResponse(r io.Reader, protectedOnly bool) (IDsResponse, error) {
-	const skewHint = "install the same udl build on both machines"
-	type rawFolder struct {
-		Source *string `json:"source"`
-		Path   *string `json:"path"`
-		Exact  *bool   `json:"exact"`
+// decodeIDs rejects every reply that an older or newer build could send.
+func decodeIDs(out *bytes.Buffer, protectedOnly bool) (IDsResponse, error) {
+	var resp IDsResponse
+	if err := decodeReply(out, &resp); err != nil || resp.Version != PolicyVersion ||
+		resp.Paths == nil || resp.AppendFolders == nil || resp.ArchiveOnly == nil || resp.Unresolved == nil ||
+		protectedOnly && len(resp.ArchiveOnly)+len(resp.Unresolved) != 0 {
+		return IDsResponse{}, errors.New("unexpected peer policy reply; install the same udl build on both machines")
 	}
-	type rawResponse struct {
-		Version       *int                        `json:"version"`
-		Paths         *map[string]ProviderMapping `json:"paths"`
-		AppendFolders *[]rawFolder                `json:"append_folders"`
-		ArchiveOnly   *[]string                   `json:"archive_only"`
-		Unresolved    *[]string                   `json:"unresolved"`
-	}
-	var raw rawResponse
-	dec := json.NewDecoder(r)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return IDsResponse{}, fmt.Errorf("invalid peer policy response (%v): %s", err, skewHint)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return IDsResponse{}, fmt.Errorf("trailing data in peer policy response: %s", skewHint)
-	}
-	if raw.Version == nil {
-		return IDsResponse{}, fmt.Errorf("missing version in peer policy response: %s", skewHint)
-	}
-	if *raw.Version != PolicyVersion {
-		return IDsResponse{}, fmt.Errorf("unsupported peer policy version %d (expected %d): %s", *raw.Version, PolicyVersion, skewHint)
-	}
-	if raw.Paths == nil || *raw.Paths == nil ||
-		raw.AppendFolders == nil || *raw.AppendFolders == nil ||
-		raw.ArchiveOnly == nil || *raw.ArchiveOnly == nil ||
-		raw.Unresolved == nil || *raw.Unresolved == nil {
-		return IDsResponse{}, fmt.Errorf("missing or null collection in peer policy response: %s", skewHint)
-	}
-	folders := make([]AppendFolderPolicy, 0, len(*raw.AppendFolders))
-	seenFolderPaths := make(map[string]string, len(*raw.AppendFolders))
-	for _, f := range *raw.AppendFolders {
-		if f.Source == nil || *f.Source == "" || f.Path == nil || !validRelative(*f.Path) || f.Exact == nil {
-			return IDsResponse{}, fmt.Errorf("invalid append_folders entry in peer policy response: %s", skewHint)
+	folders := make(map[string]bool)
+	for _, folder := range resp.AppendFolders {
+		key := comparisonKey(folder.Path)
+		if folder.Source == "" || !validRelative(folder.Path) || folders[key] {
+			return IDsResponse{}, errors.New("invalid or duplicate append-only folder in peer policy")
 		}
-		key := comparisonKey(*f.Path)
-		if prev, dup := seenFolderPaths[key]; dup {
-			return IDsResponse{}, fmt.Errorf("peer append-only sources %q and %q resolve to the same library folder %q", prev, *f.Source, *f.Path)
-		}
-		seenFolderPaths[key] = *f.Source
-		folders = append(folders, AppendFolderPolicy{Source: *f.Source, Path: *f.Path, Exact: *f.Exact})
-	}
-	resp := IDsResponse{
-		Version:       *raw.Version,
-		Paths:         *raw.Paths,
-		AppendFolders: folders,
-		ArchiveOnly:   *raw.ArchiveOnly,
-		Unresolved:    *raw.Unresolved,
-	}
-	if protectedOnly && (len(resp.ArchiveOnly) != 0 || len(resp.Unresolved) != 0) {
-		return IDsResponse{}, fmt.Errorf("unexpected archive_only or unresolved entries in protected-only peer response: %s", skewHint)
+		folders[key] = true
 	}
 	seen := make(map[string]bool)
 	for path, id := range resp.Paths {
@@ -155,16 +112,6 @@ func DecodeIDsResponse(r io.Reader, protectedOnly bool) (IDsResponse, error) {
 		}
 		seen[id.ProviderID] = true
 	}
-	for _, id := range resp.ArchiveOnly {
-		if id == "" {
-			return IDsResponse{}, fmt.Errorf("invalid empty archive_only ID in peer response: %s", skewHint)
-		}
-	}
-	for _, id := range resp.Unresolved {
-		if id == "" {
-			return IDsResponse{}, fmt.Errorf("invalid empty unresolved ID in peer response: %s", skewHint)
-		}
-	}
 	return resp, nil
 }
 
@@ -179,7 +126,7 @@ func (p recordPeer) ids(ctx context.Context, source string) (IDsResponse, error)
 	if err := p.command(ctx, sshSmallTimeout, "ids", source, nil, &out); err != nil {
 		return IDsResponse{}, err
 	}
-	return DecodeIDsResponse(&out, source == "")
+	return decodeIDs(&out, source == "")
 }
 
 func (p recordPeer) record(ctx context.Context, source string, entries []RecordEntry, dry bool) ([]RecordResult, error) {

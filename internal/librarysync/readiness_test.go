@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,9 +41,9 @@ func TestPolicyHandshakeVersionSkewBothDirections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := DecodeIDsResponse(strings.NewReader(tc.body), tc.protectedOnly)
+			_, err := decodeIDs(bytes.NewBufferString(tc.body), tc.protectedOnly)
 			if err == nil || !strings.Contains(err.Error(), "install the same udl build on both machines") {
-				t.Fatalf("DecodeIDsResponse(%s) = %v, want skew hint", tc.name, err)
+				t.Fatalf("decodeIDs(%s) = %v, want skew hint", tc.name, err)
 			}
 		})
 	}
@@ -72,7 +73,7 @@ func TestPolicyRequiresPeerConfigAndMatchesFoldersBothDirections(t *testing.T) {
 		cfg, _ := recordPair(t)
 		cfg.LibrarySync.Peer.UDLConfig = ""
 		l := fixtureLibrary(t, cfg)
-		if _, err := l.Status(ctx); err == nil {
+		if _, err := l.Status(ctx, false); err == nil {
 			t.Fatal("Status accepted missing peer.udl_config")
 		}
 		if _, err := l.PlanDelete(ctx, []string{"song.mp3"}); err == nil {
@@ -88,7 +89,7 @@ func TestPolicyRequiresPeerConfigAndMatchesFoldersBothDirections(t *testing.T) {
 		cfg.LibrarySync.Peer.SSHHost = "remote-host"
 		cfg.LibrarySync.Peer.UDLPath = ""
 		l := fixtureLibrary(t, cfg)
-		if _, err := l.Status(ctx); err == nil {
+		if _, err := l.Status(ctx, false); err == nil {
 			t.Fatal("Status accepted ssh_host without peer.udl_path")
 		}
 	})
@@ -168,7 +169,7 @@ func TestPolicyRequiresPeerConfigAndMatchesFoldersBothDirections(t *testing.T) {
 					}
 				}
 			}
-			_, err = l.Status(ctx)
+			_, err = l.Status(ctx, false)
 			checkErr("Status", err)
 			_, err = l.PlanDelete(ctx, []string{"plain.mp3"})
 			checkErr("PlanDelete", err)
@@ -479,7 +480,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		if err != nil || len(results) != 1 || results[0].Status != quarantineStatusFailed || results[0].Quarantine == "" {
 			t.Fatalf("Quarantine = %+v, %v", results, err)
 		}
-		if !strings.Contains(results[0].Error, "original name is taken") {
+		if !strings.Contains(results[0].Error, "could not be put back") {
 			t.Fatalf("unexpected error: %q", results[0].Error)
 		}
 		if readFile(t, full) != "newcomer" {
@@ -509,7 +510,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		}
 		// Direct Quarantine call with Absent=true also fails when file exists.
 		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: rel, Absent: true}})
-		if err != nil || len(results) != 1 || results[0].Status != quarantineStatusFailed || !strings.Contains(results[0].Error, "appeared") {
+		if err != nil || len(results) != 1 || results[0].Status != quarantineStatusKept || !strings.Contains(results[0].Error, "changed after the delete plan") {
 			t.Fatalf("Quarantine(absent) = %+v, %v", results, err)
 		}
 	})
@@ -666,7 +667,7 @@ func TestFixture27Files24Rows25ArchiveIDs(t *testing.T) {
 	l := fixtureLibrary(t, local)
 
 	// 1. Plain status: exit 0 (Changed() == false), still lists 3 unmapped, 1 archive-only, 24 missing mappings.
-	plain, err := l.Status(ctx)
+	plain, err := l.Status(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,27 +675,30 @@ func TestFixture27Files24Rows25ArchiveIDs(t *testing.T) {
 		t.Fatalf("plain status should not be changed: %+v", plain)
 	}
 	wantUnmapped := []string{"archive/track-25.mp3", "archive/track-26.mp3", "archive/track-27.mp3"}
-	if !reflect.DeepEqual(plain.UnmappedFiles, wantUnmapped) {
-		t.Fatalf("plain UnmappedFiles = %v, want %v", plain.UnmappedFiles, wantUnmapped)
+	checkNotes := func(status Status) {
+		t.Helper()
+		if got := findingPaths(status.Notes, kindNoRecord); !reflect.DeepEqual(got, wantUnmapped) {
+			t.Fatalf("files without a record = %v, want %v", got, wantUnmapped)
+		}
+		if got := findingPaths(status.Notes, kindIDMissing); len(got) != 24 {
+			t.Fatalf("IDs missing on the peer = %v, want 24", got)
+		}
+		archived := slices.DeleteFunc(slices.Clone(status.Notes), func(f StatusFinding) bool { return f.Kind != kindArchiveOnly })
+		if len(archived) != 1 || archived[0].ProviderID != "9999" || archived[0].Side != "local" {
+			t.Fatalf("archive-only IDs = %+v", archived)
+		}
 	}
-	if len(plain.ArchiveOnly) != 1 || plain.ArchiveOnly[0].ProviderID != "9999" {
-		t.Fatalf("plain ArchiveOnly = %+v", plain.ArchiveOnly)
-	}
-	if len(plain.MissingMappings) != 24 {
-		t.Fatalf("plain MissingMappings = %d, want 24", len(plain.MissingMappings))
-	}
+	checkNotes(plain)
 
 	// 2. Deep status: exit 5 (Changed() == true), names the 3 unmapped files and archive-only ID.
-	deep, err := l.StatusWithOptions(ctx, StatusOptions{Deep: true})
+	deep, err := l.Status(ctx, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !deep.Changed() {
 		t.Fatalf("deep status should be changed: %+v", deep)
 	}
-	if !reflect.DeepEqual(deep.UnmappedFiles, wantUnmapped) || len(deep.ArchiveOnly) != 1 || deep.ArchiveOnly[0].ProviderID != "9999" {
-		t.Fatalf("deep status details = %+v", deep)
-	}
+	checkNotes(deep)
 
 	// 3. Dry run: 0 copied, 24 would_record, 3 unmapped.
 	dry, err := l.SyncAppendOnly(ctx, "", true)
@@ -979,12 +983,12 @@ func TestUnreadableFileDoesNotBlockOtherFilesOrSources(t *testing.T) {
 	ctx := context.Background()
 
 	// Deep status reports the unreadable file and marks Changed().
-	deep, err := l.StatusWithOptions(ctx, StatusOptions{Deep: true})
+	deep, err := l.Status(ctx, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !deep.Changed() || len(deep.UnreadableFiles) != 1 || deep.UnreadableFiles[0].Path != "archive/locked.mp3" {
-		t.Fatalf("deep status unreadable = %+v", deep.UnreadableFiles)
+	if !deep.Changed() || !slices.Contains(findingPaths(deep.Problems, kindUnreadable), "archive/locked.mp3") {
+		t.Fatalf("deep status unreadable = %+v", deep.Problems)
 	}
 
 	// Sync fails only the unreadable file and copies both good files across sources.
@@ -1298,7 +1302,17 @@ func TestEverySSHCallSetsContextDeadline(t *testing.T) {
 	}
 }
 
-func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t *testing.T) {
+func findingPaths(findings []StatusFinding, kind string) []string {
+	var paths []string
+	for _, finding := range findings {
+		if finding.Kind == kind {
+			paths = append(paths, finding.Path)
+		}
+	}
+	return paths
+}
+
+func TestStatusReportsDifferencesAndRecordProblems(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("append-only size difference fails plain status", func(t *testing.T) {
@@ -1306,7 +1320,7 @@ func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t
 		putFile(t, local.LibrarySync.Root, "archive/diff.mp3", "short")
 		putFile(t, peer.LibrarySync.Root, "archive/diff.mp3", "much-longer")
 		l := fixtureLibrary(t, local)
-		st, err := l.Status(ctx)
+		st, err := l.Status(ctx, false)
 		if err != nil || !st.Changed() || len(st.SizeDifferences) != 1 || st.SizeDifferences[0].Path != "archive/diff.mp3" {
 			t.Fatalf("status = %+v, %v", st, err)
 		}
@@ -1317,12 +1331,12 @@ func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t
 		putFile(t, local.LibrarySync.Root, "same-size.mp3", "AAAA")
 		putFile(t, peer.LibrarySync.Root, "same-size.mp3", "BBBB")
 		l := fixtureLibrary(t, local)
-		plain, err := l.Status(ctx)
+		plain, err := l.Status(ctx, false)
 		if err != nil || plain.Changed() {
 			t.Fatalf("plain status = %+v, %v", plain, err)
 		}
-		deep, err := l.StatusWithOptions(ctx, StatusOptions{Deep: true})
-		if err != nil || !deep.Changed() || len(deep.ContentDifferences) != 1 || deep.ContentDifferences[0].Path != "same-size.mp3" {
+		deep, err := l.Status(ctx, true)
+		if err != nil || !deep.Changed() || len(deep.ContentDifferences) != 1 || deep.ContentDifferences[0] != "same-size.mp3" {
 			t.Fatalf("deep status = %+v, %v", deep, err)
 		}
 	})
@@ -1338,21 +1352,19 @@ func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t
 		_ = os.WriteFile(ps, []byte(fmt.Sprintf("soundcloud 1 %s\nsoundcloud 2 %s\n", pp, filepath.Join(peer.LibrarySync.Root, "archive/gone-peer.mp3"))), 0o600)
 
 		l := fixtureLibrary(t, local)
-		st, err := l.Status(ctx)
+		st, err := l.Status(ctx, false)
 		if err != nil || !st.Changed() {
 			t.Fatalf("status = %+v, %v", st, err)
 		}
-		foundBoth, foundPeer := false, false
-		for _, m := range st.MissingRecorded {
-			if m.Path == "archive/gone-both.mp3" && m.Side == "both" {
-				foundBoth = true
-			}
-			if m.Path == "archive/gone-peer.mp3" && m.Side == "peer" {
-				foundPeer = true
+		want := []string{"archive/gone-both.mp3 local", "archive/gone-both.mp3 peer", "archive/gone-peer.mp3 peer"}
+		var got []string
+		for _, finding := range st.Problems {
+			if finding.Kind == kindMissingFile {
+				got = append(got, finding.Path+" "+finding.Side)
 			}
 		}
-		if !foundBoth || !foundPeer {
-			t.Fatalf("MissingRecorded = %+v, want both and peer", st.MissingRecorded)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("missing recorded tracks = %v, want %v", got, want)
 		}
 	})
 
@@ -1366,21 +1378,21 @@ func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t
 		_ = os.WriteFile(ps, []byte("soundcloud 20 a.mp3\n"), 0o600)
 
 		l := fixtureLibrary(t, local)
-		st, err := l.Status(ctx)
+		st, err := l.Status(ctx, false)
 		if err != nil || !st.Changed() {
 			t.Fatalf("status = %+v, %v", st, err)
 		}
 		sawUnresolved, sawConflict := false, false
-		for _, issue := range st.RecordIssues {
-			if issue.Kind == "unresolved" && issue.ProviderID == "77" {
+		for _, issue := range st.Problems {
+			if issue.Kind == kindUnresolved && issue.ProviderID == "77" {
 				sawUnresolved = true
 			}
-			if issue.Kind == "conflict" && issue.Path == "archive/a.mp3" {
+			if issue.Kind == kindConflict && issue.Path == "archive/a.mp3" {
 				sawConflict = true
 			}
 		}
 		if !sawUnresolved || !sawConflict {
-			t.Fatalf("RecordIssues = %+v, want unresolved + conflict", st.RecordIssues)
+			t.Fatalf("problems = %+v, want unresolved + conflict", st.Problems)
 		}
 	})
 }

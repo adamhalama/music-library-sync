@@ -86,7 +86,7 @@ func TestLibraryProtectsRecordTargets(t *testing.T) {
 			if _, err := l.PlanDelete(ctx, []string{name}); err == nil || !strings.Contains(err.Error(), "protected library path") {
 				t.Errorf("delete protection: %v", err)
 			}
-			if status, err := l.Status(ctx); err != nil || status.Changed() {
+			if status, err := l.Status(ctx, false); err != nil || status.Changed() {
 				t.Errorf("status: %+v, %v", status, err)
 			}
 			cfg.Sources[0].Sync.AppendOnly = true
@@ -98,7 +98,7 @@ func TestLibraryProtectsRecordTargets(t *testing.T) {
 			}
 			assertMissing(t, filepath.Join(peer, name))
 			putFile(t, peer, name, "different peer bytes")
-			if status, err := l.Status(ctx); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
+			if status, err := l.Status(ctx, false); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
 				len(status.AppendLocalOnly) != 0 || len(status.AppendPeerOnly) != 0 || len(status.SizeDifferences) != 0 {
 				t.Errorf("append status leaked protected record: %+v, %v", status, err)
 			}
@@ -116,7 +116,7 @@ func TestLibraryProtectsMissingRecordTargetFromPeer(t *testing.T) {
 	linkFixture(t, target, filepath.Join(cfg.Defaults.StateDir, cfg.Sources[0].StateFile))
 	putFile(t, cfg.LibrarySync.Peer.Root, name, "peer file")
 	l := fixtureLibrary(t, cfg)
-	if status, err := l.Status(context.Background()); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
+	if status, err := l.Status(context.Background(), false); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
 		len(status.AppendLocalOnly) != 0 || len(status.AppendPeerOnly) != 0 || len(status.SizeDifferences) != 0 {
 		t.Errorf("status leaked protected record: %+v, %v", status, err)
 	}
@@ -409,9 +409,9 @@ func TestConfiguredPeerRecordTargets(t *testing.T) {
 	if _, err := l.PlanDelete(ctx, []string{"ordinary/metadata"}); err == nil || !strings.Contains(err.Error(), "protected library path") {
 		t.Errorf("peer deletion plan: %v", err)
 	}
-	if got, err := l.Status(ctx); err != nil || len(got.LocalOnly) != 0 || len(got.PeerOnly) != 0 ||
+	if got, err := l.Status(ctx, false); err != nil || len(got.LocalOnly) != 0 || len(got.PeerOnly) != 0 ||
 		len(got.AppendLocalOnly) != 0 || len(got.AppendPeerOnly) != 0 || len(got.SizeDifferences) != 0 ||
-		len(got.MissingRecorded) != 1 || got.MissingRecorded[0].Path != "archive/old.mp3" {
+		len(got.Problems) != 1 || got.Problems[0].Kind != kindMissingFile || got.Problems[0].Path != "archive/old.mp3" {
 		t.Errorf("peer status: %+v %v", got, err)
 	}
 	if got, err := l.SyncAppendOnly(ctx, "", true); err != nil || got.WouldCopy != 0 {

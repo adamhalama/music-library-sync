@@ -1,6 +1,7 @@
 package librarysync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,20 +56,12 @@ type transferPair struct {
 }
 
 func (r *TransferReport) record(item TransferItem) {
-	if item.OtherPath != "" {
-		pair := transferPair{item.Path, item.OtherPath, item.Outcome}
+	// Both directions can report the same pair or the same unreadable file.
+	if item.OtherPath != "" || item.Outcome == outcomeFailed {
+		pair := transferPair{item.Path, cmp.Or(item.OtherPath, item.Path), item.Outcome}
 		if item.Direction == "peer_to_local" {
 			pair.local, pair.peer = pair.peer, pair.local
 		}
-		if r.seen[pair] {
-			return
-		}
-		if r.seen == nil {
-			r.seen = make(map[transferPair]bool)
-		}
-		r.seen[pair] = true
-	} else if item.Outcome == outcomeFailed {
-		pair := transferPair{item.Path, item.Path, outcomeFailed}
 		if r.seen[pair] {
 			return
 		}
@@ -151,38 +144,18 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 			}
 		}
 
+		// Never act on half a listing. Skip this source and its files, and
+		// continue with the others.
 		local, err := scoped.inventory(ctx, scoped.local, folder.Path, handledFolders)
+		var peer *inventory
+		if err == nil {
+			peer, err = scoped.inventory(ctx, scoped.peer, folder.Path, handledFolders)
+		}
+		if isTransportError(err) {
+			return report, err
+		}
 		if err != nil {
-			if isTransportError(err) {
-				return report, err
-			}
-			sourceErrs = append(sourceErrs, fmt.Errorf("list local append-only source %q: %w", folder.ID, err))
-			handledFolders[comparisonKey(folder.Path)] = true
-			continue
-		}
-		peer, err := scoped.inventory(ctx, scoped.peer, folder.Path, handledFolders)
-		if err != nil {
-			if isTransportError(err) {
-				return report, err
-			}
-			sourceErrs = append(sourceErrs, fmt.Errorf("list peer append-only source %q: %w", folder.ID, err))
-			handledFolders[comparisonKey(folder.Path)] = true
-			continue
-		}
-
-		if err := local.hashAll(ctx); err != nil {
-			if isTransportError(err) {
-				return report, err
-			}
-			sourceErrs = append(sourceErrs, fmt.Errorf("hash local append-only source %q: %w", folder.ID, err))
-			handledFolders[comparisonKey(folder.Path)] = true
-			continue
-		}
-		if err := peer.hashAll(ctx); err != nil {
-			if isTransportError(err) {
-				return report, err
-			}
-			sourceErrs = append(sourceErrs, fmt.Errorf("hash peer append-only source %q: %w", folder.ID, err))
+			sourceErrs = append(sourceErrs, fmt.Errorf("list or hash append-only source %q: %w", folder.ID, err))
 			handledFolders[comparisonKey(folder.Path)] = true
 			continue
 		}
@@ -255,7 +228,7 @@ filesLoop:
 			inv.files = append(inv.files, entry)
 		}
 	}
-	return inv, nil
+	return inv, inv.hashAll(ctx)
 }
 
 func (i *inventory) add(file *inventoryFile) {
@@ -265,9 +238,6 @@ func (i *inventory) add(file *inventoryFile) {
 }
 
 func (i *inventory) hashAll(ctx context.Context) error {
-	if len(i.all) == 0 {
-		return nil
-	}
 	paths := make([]string, len(i.all))
 	for idx, f := range i.all {
 		paths[idx] = f.Path
@@ -277,13 +247,7 @@ func (i *inventory) hashAll(ctx context.Context) error {
 		return err
 	}
 	for _, f := range i.all {
-		if sum, ok := hashes[f.Path]; ok {
-			f.hash = sum
-		} else if ferr, ok := errs[f.Path]; ok {
-			f.hashErr = ferr
-		} else {
-			f.hashErr = fmt.Errorf("missing SHA-256 for %q", f.Path)
-		}
+		f.hash, f.hashErr = hashes[f.Path], errs[f.Path]
 	}
 	return nil
 }
@@ -308,9 +272,7 @@ func (l *Library) transferDirection(ctx context.Context, report *TransferReport,
 			continue
 		}
 		item.sum = file.hash
-		if err := matchTransfer(to, file, &item); err != nil {
-			return err
-		}
+		matchTransfer(to, file, &item)
 		if item.Outcome != "" {
 			report.record(item)
 			continue
@@ -382,17 +344,17 @@ func (l *Library) transferDirection(ctx context.Context, report *TransferReport,
 	return nil
 }
 
-func matchTransfer(to *inventory, file *inventoryFile, item *TransferItem) error {
+func matchTransfer(to *inventory, file *inventoryFile, item *TransferItem) {
 	candidates := to.byName[comparisonKey(file.Path)]
 	for _, other := range candidates {
 		if other.hashErr != nil {
 			item.Outcome = outcomeFailed
 			item.Error = other.hashErr.Error()
-			return nil
+			return
 		}
 		if other.hash != file.hash {
 			item.Outcome, item.OtherPath = outcomeCollision, other.Path
-			return nil
+			return
 		}
 		if other.Path == file.Path || item.Outcome == "" {
 			item.Outcome, item.OtherPath = outcomeRename, other.Path
@@ -402,7 +364,7 @@ func matchTransfer(to *inventory, file *inventoryFile, item *TransferItem) error
 		}
 	}
 	if item.Outcome != "" {
-		return nil
+		return
 	}
 	var sameSizeErr error
 	for _, other := range to.bySize[file.Size] {
@@ -414,14 +376,13 @@ func matchTransfer(to *inventory, file *inventoryFile, item *TransferItem) error
 		}
 		if other.hash == file.hash {
 			item.Outcome, item.OtherPath = outcomeRename, other.Path
-			return nil
+			return
 		}
 	}
 	if sameSizeErr != nil {
 		item.Outcome = outcomeFailed
 		item.Error = sameSizeErr.Error()
 	}
-	return nil
 }
 
 func checkUploadRecordConflict(relPath string, senderIDs, receiverIDs sourceIDs) string {
@@ -493,17 +454,12 @@ func streamToReceive(ctx context.Context, from filesystem, req ReceiveRequest, r
 	res, recvErr := receive(ctx, req, reader)
 	_ = reader.Close()
 	readErr := <-readDone
-	if isTransportError(readErr) {
+	// A failed read also ends the receiver's input, so report its cause.
+	if isTransportError(readErr) || recvErr == nil && readErr != nil {
 		return RecordResult{}, readErr
-	}
-	if isTransportError(recvErr) {
-		return RecordResult{}, recvErr
 	}
 	if recvErr != nil {
 		return RecordResult{}, recvErr
-	}
-	if readErr != nil {
-		return RecordResult{}, readErr
 	}
 	return res, nil
 }

@@ -64,9 +64,6 @@ func (l *Library) protected(path string) bool {
 // Quarantine validates expectedRoot and moves each planned file into this
 // machine's .udl-quarantine directory, verifying planned absences too.
 func Quarantine(ctx context.Context, cfg config.Config, expectedRoot string, entries []QuarantineEntry) ([]QuarantineResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	l, err := localRecords(cfg)
 	if err != nil {
 		return nil, err
@@ -174,19 +171,11 @@ func quarantineEntryFromFile(path string, file *File) QuarantineEntry {
 }
 
 func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteResult, error) {
-	failAll := func(err error, peerUnknown bool) ([]DeleteResult, error) {
-		results := make([]DeleteResult, 0, len(plan))
-		for _, item := range plan {
-			ps := initialSideStatus(item.Peer)
-			if peerUnknown {
-				ps = quarantineStatusUnknown
-			}
-			results = append(results, DeleteResult{
-				DeleteItem:  item,
-				LocalStatus: initialSideStatus(item.Local),
-				PeerStatus:  ps,
-				Error:       err.Error(),
-			})
+	// Nothing has moved yet when this runs.
+	failAll := func(err error) ([]DeleteResult, error) {
+		results := make([]DeleteResult, len(plan))
+		for i, item := range plan {
+			results[i] = DeleteResult{DeleteItem: item, LocalStatus: initialSideStatus(item.Local), PeerStatus: initialSideStatus(item.Peer), Error: err.Error()}
 		}
 		return results, err
 	}
@@ -194,33 +183,33 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 	// Rebuild local protections from disk and re-fetch peer policy before moving anything.
 	fresh, err := newLocalLibrary(l.cfg, l.settings, l.peer)
 	if err != nil {
-		return failAll(err, false)
+		return failAll(err)
 	}
 	if _, isDefault := l.local.(localFS); !isDefault {
 		fresh.local = l.local
 	}
 	scoped, peer, err := fresh.withPeerPolicy(ctx)
 	if err != nil {
-		return failAll(err, false)
+		return failAll(err)
 	}
 	if err := scoped.local.Check(ctx); err != nil {
-		return failAll(fmt.Errorf("access local library before quarantine: %w", err), false)
+		return failAll(fmt.Errorf("access local library before quarantine: %w", err))
 	}
 	if err := scoped.peer.Check(ctx); err != nil {
-		return failAll(fmt.Errorf("access peer library before quarantine: %w", err), false)
+		return failAll(fmt.Errorf("access peer library before quarantine: %w", err))
 	}
 
 	// Re-check protection and planned state (presence/absence, size, mtime, hash)
 	// for every planned item before moving anything.
 	for _, item := range plan {
 		if !validRelative(item.Path) || item.Path == "." || scoped.protected(item.Path) {
-			return failAll(fmt.Errorf("protected library path %q", item.Path), false)
+			return failAll(fmt.Errorf("protected library path %q", item.Path))
 		}
 		if err := unchangedWithHash(ctx, scoped.local, item.Path, item.Local); err != nil {
-			return failAll(err, false)
+			return failAll(err)
 		}
 		if err := unchangedWithHash(ctx, scoped.peer, item.Path, item.Peer); err != nil {
-			return failAll(err, false)
+			return failAll(err)
 		}
 	}
 
@@ -232,51 +221,23 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 			LocalStatus: initialSideStatus(item.Local),
 			PeerStatus:  initialSideStatus(item.Peer),
 		}
-		peerEntry := quarantineEntryFromFile(item.Path, item.Peer)
-		peerRes, peerErr := peer.quarantine(ctx, []QuarantineEntry{peerEntry})
-		if peerErr != nil {
+		moved, err := peer.quarantine(ctx, []QuarantineEntry{quarantineEntryFromFile(item.Path, item.Peer)})
+		if err != nil {
 			result.PeerStatus = quarantineStatusUnknown
-			result.Error = fmt.Sprintf("peer quarantine outcome unknown: %v", peerErr)
-			failed++
-			results = append(results, result)
-			continue
+			result.Error = fmt.Sprintf("peer quarantine outcome unknown: %v", err)
+		} else {
+			result.PeerStatus, result.PeerQuarantine, result.Error = moved[0].Status, moved[0].Quarantine, moved[0].Error
 		}
-		pr := peerRes[0]
-		result.PeerStatus = pr.Status
-		result.PeerQuarantine = pr.Quarantine
-		peerOK := (item.Peer == nil && pr.Status == quarantineStatusAbsent) ||
-			(item.Peer != nil && pr.Status == quarantineStatusQuarantined)
-		if !peerOK || pr.Error != "" {
-			if pr.Error != "" {
-				result.Error = pr.Error
+		// Keep the local file unless the peer finished.
+		if result.Error == "" {
+			moved, err = quarantineEntriesPlatform(ctx, scoped, []QuarantineEntry{quarantineEntryFromFile(item.Path, item.Local)})
+			if err != nil {
+				result.Error = err.Error()
 			} else {
-				result.Error = fmt.Sprintf("peer quarantine did not complete for %q (status %s)", item.Path, pr.Status)
+				result.LocalStatus, result.LocalQuarantine, result.Error = moved[0].Status, moved[0].Quarantine, moved[0].Error
 			}
-			failed++
-			results = append(results, result)
-			continue
 		}
-
-		localEntry := quarantineEntryFromFile(item.Path, item.Local)
-		localRes, localErr := quarantineEntriesPlatform(ctx, scoped, []QuarantineEntry{localEntry})
-		if localErr != nil {
-			result.LocalStatus = quarantineStatusFailed
-			result.Error = localErr.Error()
-			failed++
-			results = append(results, result)
-			continue
-		}
-		lr := localRes[0]
-		result.LocalStatus = lr.Status
-		result.LocalQuarantine = lr.Quarantine
-		localOK := (item.Local == nil && lr.Status == quarantineStatusAbsent) ||
-			(item.Local != nil && lr.Status == quarantineStatusQuarantined)
-		if !localOK || lr.Error != "" {
-			if lr.Error != "" {
-				result.Error = lr.Error
-			} else {
-				result.Error = fmt.Sprintf("local quarantine did not complete for %q (status %s)", item.Path, lr.Status)
-			}
+		if result.Error != "" {
 			failed++
 		}
 		results = append(results, result)

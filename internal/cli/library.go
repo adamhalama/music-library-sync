@@ -76,7 +76,7 @@ func newLibraryStatusCommand(app *AppContext) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
-			status, err := library.StatusWithOptions(ctx, librarysync.StatusOptions{Deep: deep})
+			status, err := library.Status(ctx, deep)
 			if err != nil {
 				return libraryRunError(err)
 			}
@@ -89,7 +89,7 @@ func newLibraryStatusCommand(app *AppContext) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&deep, "deep", false, "Hash every visible file on both sides and fail on unmapped files, archive-only IDs, or missing mappings")
+	cmd.Flags().BoolVar(&deep, "deep", false, "Also hash every file on both machines and fail on missing download records")
 	return cmd
 }
 
@@ -117,56 +117,45 @@ func libraryStatusText(status librarysync.Status) string {
 	for _, different := range status.SizeDifferences {
 		lines = append(lines, fmt.Sprintf("Different size for %q (local %d, peer %d bytes)", different.Path, different.LocalSize, different.PeerSize))
 	}
-	for _, diff := range status.ContentDifferences {
-		lines = append(lines, fmt.Sprintf("Different content (same size %d bytes) for %q (local %s, peer %s)", diff.Size, diff.Path, diff.LocalSHA256, diff.PeerSHA256))
-	}
-	for _, unreadable := range status.UnreadableFiles {
-		lines = append(lines, fmt.Sprintf("Unreadable %s file %q: %s", unreadable.Side, unreadable.Path, unreadable.Error))
+	for _, path := range status.ContentDifferences {
+		lines = append(lines, fmt.Sprintf("Same size but different content for %q", path))
 	}
 	for _, variants := range status.Variants {
 		lines = append(lines, fmt.Sprintf("Case or Unicode variants (local %q, peer %q)", variants.Local, variants.Peer))
 	}
-	for _, missing := range status.MissingRecorded {
-		lines = append(lines, fmt.Sprintf("Recorded track missing on %s (source %q, ID %s): %q", missing.Side, missing.SourceID, missing.ProviderID, missing.Path))
-	}
-	for _, issue := range status.RecordIssues {
-		msg := fmt.Sprintf("Record issue (%s, %s, source %q)", issue.Kind, issue.Side, issue.SourceID)
-		if issue.Path != "" {
-			msg += fmt.Sprintf(" %q", issue.Path)
-		}
-		if issue.ProviderID != "" {
-			msg += fmt.Sprintf(" ID %s", issue.ProviderID)
-		}
-		if issue.Detail != "" {
-			msg += ": " + issue.Detail
-		}
-		lines = append(lines, msg)
+	for _, finding := range status.Problems {
+		lines = append(lines, "Problem: "+libraryFindingText(finding))
 	}
 	if !status.Changed() {
 		lines = append(lines, "No library differences")
 	}
-	if len(status.UnmappedFiles) > 0 {
-		lines = append(lines, "Files with no record")
-		for _, path := range status.UnmappedFiles {
-			lines = append(lines, fmt.Sprintf("  %q", path))
-		}
-	}
-	if len(status.ArchiveOnly) > 0 {
-		lines = append(lines, "Archive-only IDs")
-		for _, entry := range status.ArchiveOnly {
-			lines = append(lines, fmt.Sprintf("  %s (%s, source %q)", entry.ProviderID, entry.Side, entry.SourceID))
-		}
-	}
-	if len(status.MissingMappings) > 0 {
-		lines = append(lines, "Mappings missing on one side")
-		for _, entry := range status.MissingMappings {
-			lines = append(lines, fmt.Sprintf("  %q (ID %s missing on %s, source %q)", entry.Path, entry.ProviderID, entry.MissingOn, entry.SourceID))
-		}
+	for _, finding := range status.Notes {
+		lines = append(lines, "Note: "+libraryFindingText(finding))
 	}
 	if len(status.AppendFolders) > 0 {
 		lines = append(lines, fmt.Sprintf("Append-only folders: %q", status.AppendFolders))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func libraryFindingText(finding librarysync.StatusFinding) string {
+	text := finding.Kind
+	if finding.Path != "" {
+		text += fmt.Sprintf(" %q", finding.Path)
+	}
+	if finding.ProviderID != "" {
+		text += " ID " + finding.ProviderID
+	}
+	if finding.Side != "" {
+		text += " (" + finding.Side + ")"
+	}
+	if finding.SourceID != "" {
+		text += fmt.Sprintf(" in source %q", finding.SourceID)
+	}
+	if finding.Detail != "" {
+		text += ": " + finding.Detail
+	}
+	return text
 }
 
 func newLibraryDeleteCommand(app *AppContext) *cobra.Command {
@@ -493,14 +482,18 @@ func newLibraryReceiveCommand(app *AppContext) *cobra.Command {
 			if err != nil {
 				return withExitCode(exitcode.InvalidConfig, err)
 			}
-			br := bufio.NewReader(app.IO.In)
-			req, err := readReceiveHeader(br)
-			if err != nil {
-				return withExitCode(exitcode.InvalidUsage, err)
+			// One JSON line, then the file. A ReceiveAppendOnly call checks every field.
+			in := bufio.NewReaderSize(app.IO.In, 64*1024)
+			header, err := in.ReadSlice('\n')
+			var req librarysync.ReceiveRequest
+			decoder := json.NewDecoder(bytes.NewReader(header))
+			decoder.DisallowUnknownFields()
+			if err != nil || decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF {
+				return withExitCode(exitcode.InvalidUsage, errors.New("invalid append-only receive header"))
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), interruptSignals()...)
 			defer stop()
-			res, err := librarysync.ReceiveAppendOnly(ctx, cfg, source, req, br)
+			res, err := librarysync.ReceiveAppendOnly(ctx, cfg, source, req, in)
 			if err != nil {
 				return libraryRunError(err)
 			}
@@ -515,43 +508,6 @@ func newLibraryReceiveCommand(app *AppContext) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&source, "source", "", "Append-only source ID")
 	return cmd
-}
-
-func readReceiveHeader(br *bufio.Reader) (librarysync.ReceiveRequest, error) {
-	const maxHeader = 64 * 1024
-	var line []byte
-	for {
-		chunk, err := br.ReadSlice('\n')
-		line = append(line, chunk...)
-		if len(line) > maxHeader {
-			return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
-		}
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
-		}
-	}
-	type rawReceive struct {
-		RelativePath *string `json:"relative_path"`
-		SHA256       *string `json:"sha256"`
-		Size         *int64  `json:"size"`
-		ProviderID   *string `json:"provider_id"`
-	}
-	var raw rawReceive
-	dec := json.NewDecoder(bytes.NewReader(line))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&raw) != nil || dec.Decode(new(any)) != io.EOF ||
-		raw.RelativePath == nil || raw.SHA256 == nil || raw.Size == nil || raw.ProviderID == nil {
-		return librarysync.ReceiveRequest{}, errors.New("invalid append-only receive header")
-	}
-	return librarysync.ReceiveRequest{
-		RelativePath: *raw.RelativePath,
-		SHA256:       *raw.SHA256,
-		Size:         *raw.Size,
-		ProviderID:   *raw.ProviderID,
-	}, nil
 }
 
 func newLibraryPublicationCommand(app *AppContext, action string) *cobra.Command {

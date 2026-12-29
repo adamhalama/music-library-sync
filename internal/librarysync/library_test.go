@@ -151,7 +151,7 @@ func TestStatusExplainsOneSidedFilesAndVariants(t *testing.T) {
 		".stignore", ".DS_Store", "folder/._track", "x.part", "x.partial", "x.tmp", "x.ytdl"} {
 		putFile(t, peer, name, "ignored")
 	}
-	status, err := library.Status(context.Background())
+	status, err := library.Status(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestAppendOnlyTargetUsesDiskSpelling(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	status, err := library.Status(ctx)
+	status, err := library.Status(ctx, false)
 	if err != nil || !reflect.DeepEqual(status.AppendFolders, []string{"Archive/Live"}) ||
 		!reflect.DeepEqual(status.AppendLocalOnly, []string{track}) {
 		t.Fatalf("status = %+v, %v", status, err)

@@ -21,7 +21,8 @@ type installOptions struct {
 	allowEmpty bool
 	applyMode  bool
 	fileMode   uint32
-	beforeLink func() (release func(), afterLink func(added bool) error, err error)
+	// beforeLink can refuse the verified file. done runs after the link attempt.
+	beforeLink func() (done func(linked bool), err error)
 }
 
 func publishTrackPlatform(ctx context.Context, scratch, library string, relParts, destParts []string, sha256Hex string) (bool, error) {
@@ -68,7 +69,7 @@ func publishTrackPlatform(ctx context.Context, scratch, library string, relParts
 		if err := hashMatches(ctx, src, srcInfo.Size(), sha256Hex); err != nil {
 			return false, fmt.Errorf("scratch track %q: %w", rel, err)
 		}
-		if err := verifyDestFile(ctx, destParent, fileName, sha256Hex); err != nil {
+		if err := verifyDestFile(ctx, destParent, fileName, sha256Hex, false); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -77,7 +78,7 @@ func publishTrackPlatform(ctx context.Context, scratch, library string, relParts
 	return copyAndInstall(ctx, destParent, fileName, src, srcInfo.Size(), sha256Hex, installOptions{})
 }
 
-func receiveAppendOnlyPlatform(ctx context.Context, l *Library, folder appendFolder, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+func receiveAppendOnlyPlatform(ctx context.Context, l *Library, folder appendFolder, req ReceiveRequest, absolute string, body io.Reader) (RecordResult, error) {
 	rootDir, err := openDirNoFollow(unix.AT_FDCWD, l.root)
 	if err != nil {
 		return RecordResult{}, fmt.Errorf("open library root %q: %w", l.root, err)
@@ -110,30 +111,29 @@ func receiveAppendOnlyPlatform(ctx context.Context, l *Library, folder appendFol
 		allowEmpty: true,
 		applyMode:  true,
 		fileMode:   fileMode,
-		beforeLink: func() (func(), func(bool) error, error) {
-			lr, release, err := openLockedRecords(l, folder, true)
+		beforeLink: func() (func(bool), error) {
+			records, release, err := openLockedRecords(l, folder, true)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
-			absolute, err := lr.validateEntry(entry, true)
-			if err != nil {
+			if err := records.checkOwners(entry); err != nil {
 				release()
-				return nil, nil, err
+				return nil, err
 			}
-			afterLink := func(_ bool) error {
-				result = RecordResult{RelativePath: req.RelativePath}
+			return func(linked bool) {
+				defer release()
+				if !linked {
+					return
+				}
+				result.RelativePath = req.RelativePath
 				if req.ProviderID == "" {
 					result.IDNotRecorded = "no id"
-					return nil
-				}
-				if err := lr.appendEntry(entry, absolute); err != nil {
+				} else if err := records.appendEntry(entry, absolute); err != nil {
 					result.IDNotRecorded = err.Error()
-					return nil
+				} else {
+					result.RecordedID = req.ProviderID
 				}
-				result.RecordedID = req.ProviderID
-				return nil
-			}
-			return release, afterLink, nil
+			}, nil
 		},
 	}
 	if _, err := copyAndInstall(ctx, destParent, fileName, body, req.Size, req.SHA256, opts); err != nil {
@@ -170,7 +170,7 @@ func verifyPublishedFile(ctx context.Context, library, sourceID, relative, sum s
 	} else if !exists {
 		return os.ErrNotExist
 	}
-	if err := verifyDestFile(ctx, destParent, name, sum); errors.Is(err, errDigestMismatch) || errors.Is(err, errEmptyMedia) || errors.Is(err, errNotRegular) {
+	if err := verifyDestFile(ctx, destParent, name, sum, false); errors.Is(err, errDigestMismatch) || errors.Is(err, errEmptyMedia) || errors.Is(err, errNotRegular) {
 		return engine.ErrLikeDestinationConflict
 	} else if err != nil {
 		return err
@@ -286,16 +286,13 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 		return false, err
 	}
 
-	var afterLink func(added bool) error
+	linked := false
 	if opts.beforeLink != nil {
-		var release func()
-		release, afterLink, err = opts.beforeLink()
-		if release != nil {
-			defer release()
-		}
+		done, err := opts.beforeLink()
 		if err != nil {
 			return false, err
 		}
+		defer func() { done(linked) }()
 	}
 
 	if _, err := inspectDirEntry(destParent, fileName); err != nil {
@@ -310,17 +307,10 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 		} else if !hasExact {
 			return false, fmt.Errorf("%w: destination %q collided with an on-disk alias", errCollision, fileName)
 		}
-		if verifyErr := verifyDestFileOpts(ctx, destParent, fileName, wantSize, wantSHA, opts.allowEmpty); verifyErr != nil {
+		if verifyErr := verifyDestFile(ctx, destParent, fileName, wantSHA, opts.allowEmpty); verifyErr != nil {
 			return false, fmt.Errorf("%w: %w", errCollision, verifyErr)
 		}
-		if unlinkErr := unix.Unlinkat(int(destParent.Fd()), tmpName, 0); unlinkErr == nil {
-			tmpName = ""
-		}
-		if afterLink != nil {
-			if err := afterLink(false); err != nil {
-				return false, err
-			}
-		}
+		linked = true
 		return false, nil
 	}
 	unlinkErr := unix.Unlinkat(int(destParent.Fd()), tmpName, 0)
@@ -330,11 +320,7 @@ func copyAndInstall(ctx context.Context, destParent *os.File, fileName string, s
 	if err := errors.Join(destParent.Sync(), unlinkErr); err != nil {
 		return true, fmt.Errorf("finalize %q: %w", fileName, err)
 	}
-	if afterLink != nil {
-		if err := afterLink(true); err != nil {
-			return true, err
-		}
-	}
+	linked = true
 	return true, nil
 }
 
@@ -382,37 +368,17 @@ func openRegularNoFollow(parent *os.File, name string) (*os.File, os.FileInfo, e
 	return f, info, nil
 }
 
-func verifyDestFile(ctx context.Context, destParent *os.File, fileName, wantSHA string) error {
-	f, info, err := openRegularNoFollow(destParent, fileName)
+func verifyDestFile(ctx context.Context, destParent *os.File, fileName, wantSHA string, allowEmpty bool) error {
+	open := openRegularNoFollow
+	if allowEmpty {
+		open = openRegularFileNoFollow
+	}
+	f, info, err := open(destParent, fileName)
 	if err != nil {
 		return fmt.Errorf("destination %q: %w", fileName, err)
 	}
 	defer f.Close()
 	if err := hashMatches(ctx, f, info.Size(), wantSHA); err != nil {
-		return fmt.Errorf("destination %q: %w", fileName, err)
-	}
-	return nil
-}
-
-func verifyDestFileOpts(ctx context.Context, destParent *os.File, fileName string, wantSize int64, wantSHA string, allowEmpty bool) error {
-	var (
-		f    *os.File
-		info os.FileInfo
-		err  error
-	)
-	if allowEmpty {
-		f, info, err = openRegularFileNoFollow(destParent, fileName)
-	} else {
-		f, info, err = openRegularNoFollow(destParent, fileName)
-	}
-	if err != nil {
-		return fmt.Errorf("destination %q: %w", fileName, err)
-	}
-	defer f.Close()
-	if info.Size() != wantSize {
-		return fmt.Errorf("destination %q: %w", fileName, errDigestMismatch)
-	}
-	if err := hashMatches(ctx, f, wantSize, wantSHA); err != nil {
 		return fmt.Errorf("destination %q: %w", fileName, err)
 	}
 	return nil
