@@ -60,7 +60,7 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 	dirParts, fileName := parts[:len(parts)-1], parts[len(parts)-1]
 
 	if e.Absent {
-		origParent, closeOrig, err := walkDirs(ctx, rootDir, dirParts, false)
+		origParent, closeOrig, err := walkDirsExact(ctx, rootDir, dirParts)
 		if errors.Is(err, os.ErrNotExist) {
 			return QuarantineResult{Path: e.Path, Status: quarantineStatusAbsent}
 		}
@@ -68,7 +68,7 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 			return QuarantineResult{Path: e.Path, Status: quarantineStatusFailed, Error: fmt.Sprintf("verify absence of %q: %v", e.Path, err)}
 		}
 		defer closeOrig()
-		exists, err := inspectDirEntry(origParent, fileName)
+		exists, err := hasExactDirEntry(origParent, fileName)
 		if err != nil {
 			return QuarantineResult{Path: e.Path, Status: quarantineStatusFailed, Error: fmt.Sprintf("verify absence of %q: %v", e.Path, err)}
 		}
@@ -82,13 +82,13 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("invalid quarantine manifest for %q", e.Path)}
 	}
 
-	origParent, closeOrig, err := walkDirs(ctx, rootDir, dirParts, false)
+	origParent, closeOrig, err := walkDirsExact(ctx, rootDir, dirParts)
 	if err != nil {
 		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("open parent of %q: %v", e.Path, err)}
 	}
 	defer closeOrig()
 
-	exists, err := inspectDirEntry(origParent, fileName)
+	exists, err := hasExactDirEntry(origParent, fileName)
 	if err != nil {
 		return QuarantineResult{Path: e.Path, Status: quarantineStatusKept, Error: fmt.Sprintf("inspect %q: %v", e.Path, err)}
 	}
@@ -188,4 +188,53 @@ func quarantineOneEntry(ctx context.Context, l *Library, rootDir *os.File, runDi
 		Quarantine: quarFull,
 		Error:      fmt.Sprintf("%q changed during delete and could not restore (%v); left in quarantine at %q", e.Path, linkErr, quarFull),
 	}
+}
+
+func hasExactDirEntry(dir *os.File, want string) (bool, error) {
+	fd, err := unix.Openat(int(dir.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	f := os.NewFile(uintptr(fd), ".")
+	entries, err := f.Readdirnames(-1)
+	_ = f.Close()
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func walkDirsExact(ctx context.Context, root *os.File, parts []string) (*os.File, func(), error) {
+	cur := root
+	closeDir := func() {
+		if cur != root {
+			_ = cur.Close()
+		}
+	}
+	for _, name := range parts {
+		if err := ctx.Err(); err != nil {
+			closeDir()
+			return nil, nil, err
+		}
+		exists, err := hasExactDirEntry(cur, name)
+		if err == nil && !exists {
+			err = os.ErrNotExist
+		}
+		if err != nil {
+			closeDir()
+			return nil, nil, err
+		}
+		next, err := openDirNoFollow(int(cur.Fd()), name)
+		closeDir()
+		if err != nil {
+			return nil, nil, err
+		}
+		cur = next
+	}
+	return cur, closeDir, nil
 }

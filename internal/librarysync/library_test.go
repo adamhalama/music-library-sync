@@ -19,11 +19,26 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
+func canonicalPath(t *testing.T, p string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(resolved)
+}
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	return canonicalPath(t, t.TempDir())
+}
+
 func baseLocalConfig(t *testing.T) config.Config {
 	t.Helper()
+	root := canonicalTempDir(t)
 	cfg := config.DefaultConfig()
-	cfg.Defaults.StateDir = t.TempDir()
-	cfg.LibrarySync = &config.LibrarySyncConfig{Root: t.TempDir(), Peer: config.LibraryPeer{Root: t.TempDir()}}
+	cfg.Defaults.StateDir = canonicalTempDir(t)
+	cfg.LibrarySync = &config.LibrarySyncConfig{Root: root, Peer: config.LibraryPeer{Root: canonicalTempDir(t)}}
 	cfg.Sources = []config.Source{{
 		ID: "archive", Type: config.SourceTypeSoundCloud, Adapter: config.AdapterSpec{Kind: "scdl"}, URL: "https://soundcloud.com/example/sets/fixture", StateFile: "archive.sync.scdl", TargetDir: filepath.Join(cfg.LibrarySync.Root, "archive"),
 		Sync: config.SyncPolicy{AppendOnly: true},
@@ -200,11 +215,12 @@ func TestDeleteOrderAndPartialFailure(t *testing.T) {
 	}
 	online = true
 
+	peerCanonical := canonicalPath(t, peer)
 	prevHook := quarantineHookBeforeRename
 	t.Cleanup(func() { quarantineHookBeforeRename = prevHook })
 	quarantineHookBeforeRename = func(root, rel string) {
 		side := "local"
-		if root == peer {
+		if root == peerCanonical {
 			side = "peer"
 		}
 		calls = append(calls, side+":"+rel)
@@ -353,10 +369,11 @@ func TestDeletePreservesReplacementDuringPeerDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	peerCanonical := canonicalPath(t, cfg.LibrarySync.Peer.Root)
 	prevHook := quarantineHookBeforeRename
 	t.Cleanup(func() { quarantineHookBeforeRename = prevHook })
 	quarantineHookBeforeRename = func(root, rel string) {
-		if root == cfg.LibrarySync.Peer.Root && rel == name {
+		if root == peerCanonical && rel == name {
 			if err := os.Rename(replacement, local); err != nil {
 				t.Errorf("replace local file: %v", err)
 			}

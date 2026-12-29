@@ -238,6 +238,9 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("same size and mtime replacement before rename via SSH shim", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("requires GNU coreutils for SSH shell shim")
+		}
 		local, peer := recordPair(t)
 		const rel = "mix/track-a.mp3"
 		localFile := putFile(t, local.LibrarySync.Root, rel, "AAAAAAAA")
@@ -255,7 +258,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		local.LibrarySync.Peer.SSHHost = "peer-box"
 		local.LibrarySync.Peer.UDLPath = "/usr/local/bin/udl"
 		l := fixtureLibrary(t, local)
-		peerLocalFS := localFS{root: peer.LibrarySync.Root}
+		peerCanonical := canonicalPath(t, peer.LibrarySync.Root)
 		injected := false
 		l.peer = sshFS{
 			host: "peer-box",
@@ -277,7 +280,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 					prev := quarantineHookBeforeRename
 					defer func() { quarantineHookBeforeRename = prev }()
 					quarantineHookBeforeRename = func(root, relPath string) {
-						if root == peer.LibrarySync.Root && relPath == rel && !injected {
+						if root == peerCanonical && relPath == rel && !injected {
 							injected = true
 							if err := os.Rename(replacement, peerFile); err != nil {
 								t.Errorf("inject replacement: %v", err)
@@ -298,14 +301,9 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 					}
 					return nil
 				default:
-					// Read-only commands: run shell locally against peer root on Linux,
-					// or serve Stat/Hash/Check via peerLocalFS.
-					if runtime.GOOS == "linux" {
-						c := exec.CommandContext(callCtx, "sh", "-c", cmd)
-						c.Stdin, c.Stdout = in, out
-						return c.Run()
-					}
-					return peerLocalFS.Check(callCtx)
+					c := exec.CommandContext(callCtx, "sh", "-c", cmd)
+					c.Stdin, c.Stdout = in, out
+					return c.Run()
 				}
 			},
 		}
@@ -349,10 +347,11 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		}
 		stamp := plan[0].Peer.ModTime
 
+		peerCanonical := canonicalPath(t, cfg.LibrarySync.Peer.Root)
 		prev := quarantineHookAfterRename
 		defer func() { quarantineHookAfterRename = prev }()
 		quarantineHookAfterRename = func(root, relPath, quarPath string) {
-			if root == cfg.LibrarySync.Peer.Root && relPath == rel {
+			if root == peerCanonical && relPath == rel {
 				if err := os.WriteFile(quarPath, []byte("22222222"), 0o600); err != nil {
 					t.Errorf("mutate moved file: %v", err)
 				}
@@ -423,18 +422,19 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		rootCanonical := canonicalPath(t, cfg.LibrarySync.Root)
 		prevBefore, prevAfter := quarantineHookBeforeRename, quarantineHookAfterRename
 		defer func() {
 			quarantineHookBeforeRename = prevBefore
 			quarantineHookAfterRename = prevAfter
 		}()
 		quarantineHookBeforeRename = func(root, relPath string) {
-			if root == cfg.LibrarySync.Root && relPath == rel {
+			if root == rootCanonical && relPath == rel {
 				_ = os.Rename(replacement, full)
 			}
 		}
 		quarantineHookAfterRename = func(root, relPath, _ string) {
-			if root == cfg.LibrarySync.Root && relPath == rel {
+			if root == rootCanonical && relPath == rel {
 				putFile(t, cfg.LibrarySync.Root, rel, "newcomer")
 			}
 		}
@@ -524,6 +524,36 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		assertMissing(t, full)
 		if got := readFile(t, results[0].Quarantine); got != "" {
 			t.Fatalf("quarantined zero-byte file = %q", got)
+		}
+	})
+
+	t.Run("exact spelling preserves case-variant aliases on absence and move", func(t *testing.T) {
+		cfg := baseLocalConfig(t)
+		original := putFile(t, cfg.LibrarySync.Root, "music/song.mp3", "local")
+		info, err := os.Stat(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Absence verification succeeds for case-variant paths when only exact "music/song.mp3" exists.
+		absRes, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{
+			{Path: "music/Song.mp3", Absent: true},
+			{Path: "Music/song.mp3", Absent: true},
+		})
+		if err != nil || len(absRes) != 2 ||
+			absRes[0].Status != quarantineStatusAbsent || absRes[1].Status != quarantineStatusAbsent {
+			t.Fatalf("absent exact-spelling check = %+v, %v", absRes, err)
+		}
+		// Quarantine of a different-case alias refuses and leaves "music/song.mp3" untouched.
+		moveRes, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{
+			{Path: "music/Song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("local"))},
+			{Path: "Music/song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("local"))},
+		})
+		if err != nil || len(moveRes) != 2 ||
+			moveRes[0].Status != quarantineStatusKept || moveRes[1].Status != quarantineStatusKept {
+			t.Fatalf("alias quarantine must refuse: %+v, %v", moveRes, err)
+		}
+		if readFile(t, original) != "local" {
+			t.Fatal("original file was modified")
 		}
 	})
 }
