@@ -70,6 +70,8 @@ func runLibraryCLI(configPath, input string, args ...string) (int, string, strin
 	out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
 	app := &AppContext{IO: IOStreams{In: strings.NewReader(input), Out: out, ErrOut: errOut}}
 	root := newRootCommand(app)
+	root.SetOut(out)
+	root.SetErr(errOut)
 	root.SetArgs(append([]string{"--config", configPath, "library"}, args...))
 	err := root.Execute()
 	return mapExitCode(err), out.String(), errOut.String(), err
@@ -360,5 +362,18 @@ func TestLibraryAppendBusyAndRetry(t *testing.T) {
 	code, out, _, err = runLibraryCLI(file, "", "append-only", "sync")
 	if code != 0 || !strings.Contains(out, "Copied 1") || !strings.Contains(out, "(peer) recorded_id: 123") {
 		t.Fatalf("retry %d %s %v", code, out, err)
+	}
+}
+
+func TestLibraryScanHelpDescribesVisibleFileFingerprint(t *testing.T) {
+	code, out, _, err := runLibraryCLI("", "", "scan", "--help")
+	if code != 0 || err != nil {
+		t.Fatalf("scan --help failed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(out, "visible-file fingerprint") {
+		t.Fatalf("scan --help should describe visible-file fingerprint:\n%s", out)
+	}
+	if strings.Contains(out, "Syncthing sequence") || strings.Contains(out, "local staging") {
+		t.Fatalf("scan --help still mentions stale Syncthing/staging wording:\n%s", out)
 	}
 }

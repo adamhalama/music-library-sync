@@ -1,6 +1,7 @@
 package librarysync
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,7 +98,11 @@ func TestReceiverRefusesTwoIDsForOneBatchPath(t *testing.T) {
 	entries := []RecordEntry{trackEntry(), trackEntry()}
 	entries[1].ProviderID = "456"
 	for _, dry := range []bool{true, false} {
-		for _, got := range recordAppendOnly(cfg, "archive", entries, dry) {
+		results, err := recordAppendOnly(context.Background(), cfg, "archive", entries, dry)
+		if err != nil {
+			t.Fatalf("dry=%t: unexpected err %v", dry, err)
+		}
+		for _, got := range results {
 			if got.RecordedID != "" || got.WouldRecordID != "" || got.IDNotRecorded == "" {
 				t.Errorf("dry=%t: %+v", dry, got)
 			}

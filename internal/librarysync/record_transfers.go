@@ -87,11 +87,18 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 		}
 	}
 	if len(localBatch.entries) > 0 {
-		localBatch.apply(report, recordAppendOnly(l.cfg, source, localBatch.entries, dry), nil)
+		results, err := recordAppendOnly(ctx, l.cfg, source, localBatch.entries, dry)
+		localBatch.apply(report, results, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if len(peerBatch.entries) > 0 {
 		results, err := peer.record(ctx, source, peerBatch.entries, dry)
 		if isTransportError(err) {
+			if len(results) == len(peerBatch.entries) {
+				peerBatch.apply(report, results, nil)
+			}
 			return err
 		}
 		peerBatch.apply(report, results, err)

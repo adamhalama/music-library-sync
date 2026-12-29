@@ -182,6 +182,9 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (IDsResponse, error) {
 				unresolvedSet[id] = true
 			}
 		}
+		if len(distinct) > 1 && id != "" {
+			unresolvedSet[id] = true
+		}
 		for name := range distinct {
 			if !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
 				continue
@@ -191,7 +194,13 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (IDsResponse, error) {
 			if !validProviderID(id) {
 				value = ProviderMapping{Reason: "no id"}
 			}
-			if _, exists := ids[name]; exists || len(distinct) != 1 {
+			if prev, exists := ids[name]; exists || len(distinct) != 1 {
+				if prev.ProviderID != "" {
+					unresolvedSet[prev.ProviderID] = true
+				}
+				if id != "" {
+					unresolvedSet[id] = true
+				}
 				value = ProviderMapping{Reason: "ambiguous"}
 			}
 			ids[name] = value
@@ -423,16 +432,21 @@ func ReceiveAppendOnly(ctx context.Context, cfg config.Config, sourceID string, 
 // RecordAppendOnly runs only on the receiver. Check both record boundaries
 // before the first append. A partial pair is safe to finish on the next run.
 func RecordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry) []RecordResult {
-	return recordAppendOnly(cfg, sourceID, entries, false)
+	results, _ := recordAppendOnly(context.Background(), cfg, sourceID, entries, false)
+	return results
 }
 
 // PreviewAppendOnly checks the receiver's records before the files exist.
 // It does not create a source lock or write either record.
 func PreviewAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry) []RecordResult {
-	return recordAppendOnly(cfg, sourceID, entries, true)
+	results, _ := recordAppendOnly(context.Background(), cfg, sourceID, entries, true)
+	return results
 }
 
-func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry, dry bool) []RecordResult {
+func recordAppendOnly(ctx context.Context, cfg config.Config, sourceID string, entries []RecordEntry, dry bool) ([]RecordResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	results := make([]RecordResult, len(entries))
 	for i, e := range entries {
 		results[i].RelativePath = e.RelativePath
@@ -446,15 +460,18 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 		return results
 	}
 	if len(entries) == 0 {
-		return results
+		return results, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err), err
 	}
 	l, folder, err := recordSource(cfg, sourceID)
 	if err != nil {
-		return fail(err)
+		return fail(err), nil
 	}
 	lr, release, err := openLockedRecords(l, folder, !dry)
 	if err != nil {
-		return fail(err)
+		return fail(err), nil
 	}
 	if release != nil {
 		defer release()
@@ -468,6 +485,9 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 	}
 
 	for i, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return fail(err), err
+		}
 		if batch[e.ProviderID] == "" {
 			results[i].IDNotRecorded = "ambiguous: ID appears for more than one path"
 			continue
@@ -476,7 +496,10 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 			results[i].IDNotRecorded = "conflict: path claimed by another ID"
 			continue
 		}
-		if _, err := l.verifyEntry(folder, e, dry); err != nil {
+		if _, err := l.verifyEntry(ctx, folder, e, dry); err != nil {
+			if ctx.Err() != nil {
+				return fail(ctx.Err()), ctx.Err()
+			}
 			results[i].IDNotRecorded = err.Error()
 			continue
 		}
@@ -489,12 +512,15 @@ func recordAppendOnly(cfg config.Config, sourceID string, entries []RecordEntry,
 			results[i].WouldRecordID = e.ProviderID
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return fail(err), err
+		}
 		if err := lr.appendEntry(e, absolute); err != nil {
-			return fail(err)
+			return fail(err), nil
 		}
 		results[i].RecordedID = e.ProviderID
 	}
-	return results
+	return results, nil
 }
 
 // recordRelative maps a state path to its library-relative name, or "".
@@ -513,7 +539,7 @@ func (l *Library) recordRelative(folder appendFolder, raw string) string {
 	return rel
 }
 
-func (l *Library) verifyEntry(folder appendFolder, e RecordEntry, dry bool) (string, error) {
+func (l *Library) verifyEntry(ctx context.Context, folder appendFolder, e RecordEntry, dry bool) (string, error) {
 	name := e.RelativePath
 	if !validProviderID(e.ProviderID) || !inSource(folder.Path, name) || l.state[comparisonKey(name)] {
 		return "", errors.New("invalid provider ID or source path")
@@ -525,7 +551,6 @@ func (l *Library) verifyEntry(folder appendFolder, e RecordEntry, dry bool) (str
 	if !utf8.ValidString(absolute) || strings.ContainsAny(absolute, "\r\n") || strings.TrimSpace(absolute) != absolute {
 		return "", errors.New("path cannot be represented in state")
 	}
-	ctx := context.Background()
 	if dry {
 		if _, err := l.local.Stat(ctx, name); err != nil {
 			return "", err

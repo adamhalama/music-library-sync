@@ -137,7 +137,7 @@ func (l *Library) SyncAppendOnly(ctx context.Context, sourceID string, dryRun bo
 	var sourceErrs []error
 	handledFolders := make(map[string]bool)
 	for _, folder := range scoped.folders {
-		if sourceID != "" && folder.ID != sourceID || handledFolders[comparisonKey(folder.Path)] || ignoredPath(folder.Path) {
+		if sourceID != "" && folder.ID != sourceID || ignoredPath(folder.Path) {
 			continue
 		}
 		localResp, localErr := AppendOnlyIDs(scoped.cfg, folder.ID)
@@ -455,10 +455,10 @@ func checkUploadRecordConflict(relPath string, senderIDs, receiverIDs sourceIDs)
 	}
 	id := senderMap.ProviderID
 	if slices.Contains(senderIDs.resp.Unresolved, id) {
-		return "conflict: ID has unresolved row on sender"
+		return "conflict: ID has unresolved or ambiguous row on sender"
 	}
 	if slices.Contains(receiverIDs.resp.Unresolved, id) {
-		return "conflict: ID has unresolved row on receiver"
+		return "conflict: ID has unresolved or ambiguous row on receiver"
 	}
 	for recPath, recMap := range receiverIDs.resp.Paths {
 		if recMap.Reason == "protected" {

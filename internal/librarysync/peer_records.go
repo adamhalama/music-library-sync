@@ -114,10 +114,16 @@ func DecodeIDsResponse(r io.Reader, protectedOnly bool) (IDsResponse, error) {
 		return IDsResponse{}, fmt.Errorf("missing or null collection in peer policy response: %s", skewHint)
 	}
 	folders := make([]AppendFolderPolicy, 0, len(*raw.AppendFolders))
+	seenFolderPaths := make(map[string]string, len(*raw.AppendFolders))
 	for _, f := range *raw.AppendFolders {
 		if f.Source == nil || *f.Source == "" || f.Path == nil || !validRelative(*f.Path) || f.Exact == nil {
 			return IDsResponse{}, fmt.Errorf("invalid append_folders entry in peer policy response: %s", skewHint)
 		}
+		key := comparisonKey(*f.Path)
+		if prev, dup := seenFolderPaths[key]; dup {
+			return IDsResponse{}, fmt.Errorf("peer append-only sources %q and %q resolve to the same library folder %q", prev, *f.Source, *f.Path)
+		}
+		seenFolderPaths[key] = *f.Source
 		folders = append(folders, AppendFolderPolicy{Source: *f.Source, Path: *f.Path, Exact: *f.Exact})
 	}
 	resp := IDsResponse{
@@ -178,7 +184,7 @@ func (p recordPeer) ids(ctx context.Context, source string) (IDsResponse, error)
 
 func (p recordPeer) record(ctx context.Context, source string, entries []RecordEntry, dry bool) ([]RecordResult, error) {
 	if p.run == nil {
-		return recordAppendOnly(p.cfg, source, entries, dry), nil
+		return recordAppendOnly(ctx, p.cfg, source, entries, dry)
 	}
 	body, err := json.Marshal(entries)
 	if err != nil {

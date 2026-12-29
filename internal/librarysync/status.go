@@ -212,7 +212,7 @@ func (l *Library) StatusWithOptions(ctx context.Context, opts StatusOptions) (St
 func (l *Library) inspectStatusRecords(ctx context.Context, status *Status, peerRec recordPeer, local, peer []File, localFiles, peerFiles map[string]File) error {
 	handledFolders := make(map[string]bool)
 	for _, folder := range l.folders {
-		if handledFolders[comparisonKey(folder.Path)] || ignoredPath(folder.Path) {
+		if ignoredPath(folder.Path) {
 			continue
 		}
 		localResp, localErr := AppendOnlyIDs(l.cfg, folder.ID)

@@ -232,6 +232,37 @@ func TestPolicyExactFlagAndEscapingTargetDir(t *testing.T) {
 			}
 		})
 	}
+
+	for _, viaAlias := range []bool{false, true} {
+		name := "duplicate resolved append-only target"
+		if viaAlias {
+			name = "duplicate resolved append-only target via alias"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := baseLocalConfig(t)
+			dupTarget := cfg.Sources[0].TargetDir
+			if viaAlias {
+				if err := os.MkdirAll(dupTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				dupTarget = filepath.Join(cfg.LibrarySync.Root, "archive-alias")
+				if err := os.Symlink(cfg.Sources[0].TargetDir, dupTarget); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.Sources = append(cfg.Sources, config.Source{
+				ID: "archive-second", Type: config.SourceTypeSoundCloud, Adapter: config.AdapterSpec{Kind: "scdl"},
+				URL: "https://soundcloud.com/example/sets/second", StateFile: "archive-second.sync.scdl",
+				TargetDir: dupTarget, Sync: config.SyncPolicy{AppendOnly: true},
+			})
+			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "same library folder") {
+				t.Fatalf("New should reject duplicate append-only target, got %v", err)
+			}
+			if _, err := ProtectedRecordPaths(cfg, cfg.LibrarySync.Root); err == nil || !strings.Contains(err.Error(), "same library folder") {
+				t.Fatalf("ProtectedRecordPaths should reject duplicate append-only target, got %v", err)
+			}
+		})
+	}
 }
 
 func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
@@ -556,6 +587,30 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatal("original file was modified")
 		}
 	})
+
+	t.Run("redirected local state symlink after plan blocks apply", func(t *testing.T) {
+		local, peer := recordPair(t)
+		localFile := putFile(t, local.LibrarySync.Root, "target.mp3", "state-data\n")
+		peerFile := putFile(t, peer.LibrarySync.Root, "target.mp3", "state-data\n")
+		l := fixtureLibrary(t, local)
+		plan, err := l.PlanDelete(ctx, []string{"target.mp3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath, _ := recordPaths(local)
+		if err := os.Symlink(localFile, statePath); err != nil {
+			t.Fatal(err)
+		}
+		if outcomes, err := l.ApplyDelete(ctx, plan); err == nil || !strings.Contains(err.Error(), "protected library path") {
+			t.Fatalf("expected protected path error after symlink redirect, got %+v, %v", outcomes, err)
+		}
+		if readFile(t, localFile) != "state-data\n" || readFile(t, peerFile) != "state-data\n" {
+			t.Fatal("planned files were moved despite redirected state symlink")
+		}
+		if _, err := os.Stat(statePath); err != nil {
+			t.Fatalf("state symlink left dangling: %v", err)
+		}
+	})
 }
 
 func TestFixture27Files24Rows25ArchiveIDs(t *testing.T) {
@@ -728,6 +783,16 @@ func TestPreUploadRecordConflictCopiesNothing(t *testing.T) {
 			localState: "soundcloud 101 new.mp3\n",
 			peerState:  "soundcloud 101 /outside/elsewhere.mp3\n",
 		},
+		{
+			name:       "ambiguous ID across two other paths on receiver",
+			localState: "soundcloud 101 new.mp3\n",
+			peerState:  "soundcloud 101 other-a.mp3\nsoundcloud 101 other-b.mp3\n",
+		},
+		{
+			name:       "ambiguous path with two IDs on receiver",
+			localState: "soundcloud 101 new.mp3\n",
+			peerState:  "soundcloud 101 other.mp3\nsoundcloud 202 other.mp3\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -746,6 +811,10 @@ func TestPreUploadRecordConflictCopiesNothing(t *testing.T) {
 				}
 			}
 			l := fixtureLibrary(t, local)
+			dry, err := l.SyncAppendOnly(ctx, "", true)
+			if err != nil || dry.WouldCopy != 0 || dry.RecordConflicts != 1 {
+				t.Fatalf("dry-run = %+v, %v, want 0 would_copy and 1 record_conflict", dry, err)
+			}
 			report, err := l.SyncAppendOnly(ctx, "", false)
 			if err != nil {
 				t.Fatalf("unexpected source error: %v", err)
@@ -1314,4 +1383,55 @@ func TestStatusDetectsAppendSizeDiffMissingRecordedSameSizeDiffAndRecordIssues(t
 			t.Fatalf("RecordIssues = %+v, want unresolved + conflict", st.RecordIssues)
 		}
 	})
+}
+
+func TestLocalRecordingRepairsRespectContextCancellation(t *testing.T) {
+	local, peer := recordPair(t)
+	var peerState, peerArchive strings.Builder
+	var report TransferReport
+	for i := 1; i <= 20; i++ {
+		rel := fmt.Sprintf("archive/cancel-%02d.mp3", i)
+		body := fmt.Sprintf("payload-%02d", i)
+		putFile(t, local.LibrarySync.Root, rel, body)
+		pp := putFile(t, peer.LibrarySync.Root, rel, body)
+		id := fmt.Sprintf("%d", 8000+i)
+		fmt.Fprintf(&peerState, "soundcloud %s %s\n", id, pp)
+		fmt.Fprintf(&peerArchive, "soundcloud %s\n", id)
+		report.Items = append(report.Items, TransferItem{
+			SourceID: "archive",
+			Path:     rel,
+			Outcome:  outcomePresent,
+			sum:      sumBytes([]byte(body)),
+		})
+	}
+	ps, pa := recordPaths(peer)
+	if err := os.WriteFile(ps, []byte(peerState.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pa, []byte(peerArchive.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l := fixtureLibrary(t, local)
+	recPeer, err := l.recordPeer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localResp, err := AppendOnlyIDs(local, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerResp, err := AppendOnlyIDs(peer, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := l.recordTransfers(ctx, &report, 0, "archive", false, recPeer, sourceIDs{resp: localResp}, sourceIDs{resp: peerResp}); err != context.Canceled {
+		t.Fatalf("recordTransfers err = %v, want context.Canceled", err)
+	}
+	ls, la := recordPaths(local)
+	assertMissing(t, ls)
+	assertMissing(t, la)
 }

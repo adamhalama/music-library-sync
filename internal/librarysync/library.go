@@ -62,6 +62,7 @@ func newLocalLibrary(cfg config.Config, settings config.LibrarySyncConfig, peer 
 		return nil, err
 	}
 	library := &Library{cfg: cfg, settings: settings, root: root, local: localFS{root}, peer: peer, state: make(map[string]bool)}
+	seenFolders := make(map[string]string)
 	for _, source := range cfg.Sources {
 		state, err := config.ResolveStateFile(cfg.Defaults.StateDir, source.StateFile)
 		if err != nil {
@@ -93,6 +94,11 @@ func newLocalLibrary(cfg config.Config, settings config.LibrarySyncConfig, peer 
 			return nil, err
 		}
 		if relative != "" {
+			key := comparisonKey(relative)
+			if existing, dup := seenFolders[key]; dup {
+				return nil, fmt.Errorf("append-only sources %q and %q resolve to the same library folder %q", existing, source.ID, relative)
+			}
+			seenFolders[key] = source.ID
 			library.folders = append(library.folders, appendFolder{source.ID, relative, exact, configuredState, resolved, resolvedArchive})
 		}
 	}

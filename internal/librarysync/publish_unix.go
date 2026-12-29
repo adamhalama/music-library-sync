@@ -218,7 +218,11 @@ func walkDirsMode(ctx context.Context, root *os.File, parts []string, create boo
 		next, err := openDirNoFollow(int(cur.Fd()), name)
 		if err == nil && created {
 			if applyMode {
-				err = unix.Fchmod(int(next.Fd()), dirMode)
+				var st unix.Stat_t
+				if err = unix.Fstat(int(next.Fd()), &st); err == nil {
+					mode := dirMode | (uint32(st.Mode) & uint32(unix.S_ISGID))
+					err = unix.Fchmod(int(next.Fd()), mode)
+				}
 			}
 			if err == nil {
 				err = errors.Join(cur.Sync(), next.Sync())

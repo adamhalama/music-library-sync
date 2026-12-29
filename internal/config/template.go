@@ -77,7 +77,7 @@ sources:
 #     ssh_host: "server"
 #     root: "/srv/music"
 #     udl_path: "/usr/local/bin/udl"
-#     udl_config: "/etc/udl/config.yaml"
+#     udl_config: "/srv/udl/config.yaml"
 #   syncthing:
 #     folder_id: "udl-music"
 #     api_url: "http://127.0.0.1:8384"

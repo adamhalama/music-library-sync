@@ -398,7 +398,7 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 			}
 			message := "Navidrome scan complete"
 			if result.Skipped {
-				message = "Navidrome scan skipped because the Syncthing sequence and append-only files are unchanged"
+				message = "Navidrome scan skipped because the visible-file fingerprint is unchanged"
 			}
 			if result.Warning != "" && !app.Opts.JSON {
 				fmt.Fprintln(app.IO.ErrOut, "WARN:", result.Warning)
@@ -406,8 +406,8 @@ func newLibraryScanCommand(app *AppContext) *cobra.Command {
 			return emitLibrary(app, "library_scan", message, map[string]any{"result": result})
 		},
 	}
-	cmd.Flags().BoolVar(&options.WaitSettled, "wait-settled", false, "Wait for the Syncthing folder and local staging to settle")
-	cmd.Flags().BoolVar(&options.IfChanged, "if-changed", false, "Skip if the Syncthing sequence and append-only files match the last successful scan")
+	cmd.Flags().BoolVar(&options.WaitSettled, "wait-settled", false, "Wait for the visible-file fingerprint to settle before scanning")
+	cmd.Flags().BoolVar(&options.IfChanged, "if-changed", false, "Skip if the visible-file fingerprint matches the last successful scan")
 	cmd.Flags().DurationVar(&options.Timeout, "timeout", librarysync.DefaultScanTimeout, "Total time allowed for lock, settle wait, and scan")
 	return cmd
 }

@@ -191,8 +191,15 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 		return results, err
 	}
 
-	// Re-fetch and compare peer policy before moving anything.
-	scoped, peer, err := l.withPeerPolicy(ctx)
+	// Rebuild local protections from disk and re-fetch peer policy before moving anything.
+	fresh, err := newLocalLibrary(l.cfg, l.settings, l.peer)
+	if err != nil {
+		return failAll(err, false)
+	}
+	if _, isDefault := l.local.(localFS); !isDefault {
+		fresh.local = l.local
+	}
+	scoped, peer, err := fresh.withPeerPolicy(ctx)
 	if err != nil {
 		return failAll(err, false)
 	}
