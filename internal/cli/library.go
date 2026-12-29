@@ -286,7 +286,7 @@ func newLibraryQuarantineCommand(app *AppContext) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&expectedRoot, "expect-root", "", "Check the peer library root before moving files to quarantine")
+	cmd.Flags().StringVar(&expectedRoot, "expect-root", "", "Resolved library root that the delete plan was made for")
 	return cmd
 }
 

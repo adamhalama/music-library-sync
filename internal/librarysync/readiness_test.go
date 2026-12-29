@@ -29,20 +29,22 @@ func TestPolicyHandshakeVersionSkewBothDirections(t *testing.T) {
 	}{
 		{"old map reply", `{"archive/a.mp3":{"provider_id":"101"}}`, false},
 		{"empty object", `{}`, true},
-		{"wrong version", `{"version":2,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
-		{"missing version", `{"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
-		{"null paths", `{"version":1,"paths":null,"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
-		{"null append_folders", `{"version":1,"paths":{},"append_folders":null,"archive_only":[],"unresolved":[]}`, true},
-		{"null archive_only", `{"version":1,"paths":{},"append_folders":[],"archive_only":null,"unresolved":[]}`, true},
-		{"null unresolved", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":null}`, true},
-		{"unknown field", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[],"extra":1}`, true},
-		{"trailing data", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]} {"extra":1}`, true},
-		{"missing exact", `{"version":1,"paths":{},"append_folders":[{"source":"a","path":"a"}],"archive_only":[],"unresolved":[]}`, true},
-		{"null exact", `{"version":1,"paths":{},"append_folders":[{"source":"a","path":"a","exact":null}],"archive_only":[],"unresolved":[]}`, true},
-		{"empty archive ID", `{"version":1,"paths":{},"append_folders":[],"archive_only":[null],"unresolved":[]}`, false},
-		{"empty unresolved ID", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[""]}`, false},
-		{"protected only with archive_only", `{"version":1,"paths":{},"append_folders":[],"archive_only":["1"],"unresolved":[]}`, true},
-		{"protected only with unresolved", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":["1"]}`, true},
+		{"wrong version", `{"version":2,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
+		{"missing root", `{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
+		{"relative root", `{"version":1,"root":"music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
+		{"missing version", `{"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
+		{"null paths", `{"version":1,"root":"/srv/music","paths":null,"append_folders":[],"archive_only":[],"unresolved":[]}`, true},
+		{"null append_folders", `{"version":1,"root":"/srv/music","paths":{},"append_folders":null,"archive_only":[],"unresolved":[]}`, true},
+		{"null archive_only", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":null,"unresolved":[]}`, true},
+		{"null unresolved", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":null}`, true},
+		{"unknown field", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[],"extra":1}`, true},
+		{"trailing data", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[]} {"extra":1}`, true},
+		{"missing exact", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[{"source":"a","path":"a"}],"archive_only":[],"unresolved":[]}`, true},
+		{"null exact", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[{"source":"a","path":"a","exact":null}],"archive_only":[],"unresolved":[]}`, true},
+		{"empty archive ID", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[null],"unresolved":[]}`, false},
+		{"empty unresolved ID", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":[""]}`, false},
+		{"protected only with archive_only", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":["1"],"unresolved":[]}`, true},
+		{"protected only with unresolved", `{"version":1,"root":"/srv/music","paths":{},"append_folders":[],"archive_only":[],"unresolved":["1"]}`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,7 +55,7 @@ func TestPolicyHandshakeVersionSkewBothDirections(t *testing.T) {
 		})
 	}
 
-	inexact, err := decodeIDs(bytes.NewBufferString(`{"version":1,"paths":{},"append_folders":[{"source":"a","path":"b","exact":false}],"archive_only":[],"unresolved":[]}`), true)
+	inexact, err := decodeIDs(bytes.NewBufferString(`{"version":1,"root":"/srv/music","paths":{},"append_folders":[{"source":"a","path":"b","exact":false}],"archive_only":[],"unresolved":[]}`), true)
 	if err != nil || !reflect.DeepEqual(inexact.AppendFolders, []AppendFolderPolicy{{Source: "a", Path: "b"}}) {
 		t.Fatalf("explicit exact=false = %+v, %v", inexact, err)
 	}
@@ -329,7 +331,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 							}
 						}
 					}
-					results, err := Quarantine(callCtx, peer, peer.LibrarySync.Root, entries)
+					results, err := Quarantine(callCtx, peer, peerCanonical, entries)
 					if err != nil {
 						return err
 					}
@@ -430,7 +432,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		}
 		defer writer.Close()
 
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{
 			Path:    rel,
 			Size:    info.Size(),
 			ModTime: info.ModTime(),
@@ -481,7 +483,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			}
 		}
 
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{
 			Path:    rel,
 			Size:    info.Size(),
 			ModTime: info.ModTime(),
@@ -519,7 +521,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("audio"))}})
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("audio"))}})
 		if err != nil || results[0].Status != quarantineStatusFailed || results[0].Quarantine == "" || !strings.Contains(results[0].Error, results[0].Quarantine) {
 			t.Fatalf("Quarantine = %+v, %v", results, err)
 		}
@@ -537,7 +539,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, sum := range []string{"", "abc", strings.Repeat("Z", 64)} {
-			results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sum}})
+			results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{Path: "song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sum}})
 			if err != nil || results[0].Status != quarantineStatusKept || results[0].Error == "" {
 				t.Fatalf("Quarantine(%q) = %+v, %v", sum, results, err)
 			}
@@ -595,7 +597,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatal("files were unexpectedly modified")
 		}
 		// Direct Quarantine call with Absent=true also fails when file exists.
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{Path: rel, Absent: true}})
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{Path: rel, Absent: true}})
 		if err != nil || len(results) != 1 || results[0].Status != quarantineStatusKept || !strings.Contains(results[0].Error, "changed after the delete plan") {
 			t.Fatalf("Quarantine(absent) = %+v, %v", results, err)
 		}
@@ -605,7 +607,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		cfg := baseLocalConfig(t)
 		putFile(t, cfg.LibrarySync.Root, "archive/protected.mp3", "keep")
 		putFile(t, cfg.LibrarySync.Root, ".stfolder/marker", "keep")
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{
 			{Path: "archive/protected.mp3", Size: 4, SHA256: sumBytes([]byte("keep"))},
 			{Path: ".stfolder/marker", Size: 4, SHA256: sumBytes([]byte("keep"))},
 		})
@@ -630,7 +632,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		results, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{{
+		results, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{{
 			Path:    rel,
 			Size:    0,
 			ModTime: info.ModTime(),
@@ -653,7 +655,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Absence verification succeeds for case-variant paths when only exact "music/song.mp3" exists.
-		absRes, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{
+		absRes, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{
 			{Path: "music/Song.mp3", Absent: true},
 			{Path: "Music/song.mp3", Absent: true},
 		})
@@ -662,7 +664,7 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatalf("absent exact-spelling check = %+v, %v", absRes, err)
 		}
 		// Quarantine of a different-case alias refuses and leaves "music/song.mp3" untouched.
-		moveRes, err := Quarantine(ctx, cfg, cfg.LibrarySync.Root, []QuarantineEntry{
+		moveRes, err := Quarantine(ctx, cfg, canonicalPath(t, cfg.LibrarySync.Root), []QuarantineEntry{
 			{Path: "music/Song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("local"))},
 			{Path: "Music/song.mp3", Size: info.Size(), ModTime: info.ModTime(), SHA256: sumBytes([]byte("local"))},
 		})
@@ -698,6 +700,107 @@ func TestDeleteQuarantineRacesRestoreAbsenceAndProtection(t *testing.T) {
 			t.Fatalf("state symlink left dangling: %v", err)
 		}
 	})
+}
+
+// The other folder holds a different file with the same bytes and time, so
+// only the approved root itself can tell them apart.
+func TestDeleteRefusesRedirectedPeerRoot(t *testing.T) {
+	const alias, replaced, late = "alias redirected", "approved folder replaced by a symlink", "redirected after the last check"
+	for _, test := range []struct {
+		change string
+		ssh    bool
+	}{{alias, false}, {replaced, false}, {alias, true}, {replaced, true}, {late, true}} {
+		t.Run(fmt.Sprintf("%s, ssh %v", test.change, test.ssh), func(t *testing.T) {
+			if test.ssh && runtime.GOOS != "linux" {
+				t.Skip("shell shim requires GNU tools")
+			}
+			ctx := context.Background()
+			local, peer := baseLocalConfig(t), baseLocalConfig(t)
+			parent := canonicalPath(t, t.TempDir())
+			approved, other, root := filepath.Join(parent, "approved"), filepath.Join(parent, "other"), filepath.Join(parent, "alias")
+			stamp := time.Unix(1_710_000_000, 0)
+			for _, dir := range []string{local.LibrarySync.Root, approved, other} {
+				if err := os.Chtimes(putFile(t, dir, "song.mp3", "audio"), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(approved, root); err != nil {
+				t.Fatal(err)
+			}
+			redirect := func() {
+				if err := errors.Join(os.Remove(root), os.Symlink(other, root)); err != nil {
+					t.Error(err)
+				}
+			}
+			kept := approved
+			if test.change == replaced {
+				root, kept = approved, approved+".saved"
+				redirect = func() {
+					if err := errors.Join(os.Rename(approved, kept), os.Symlink(other, approved)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			peer.LibrarySync.Root = root
+			peer.Sources[0].TargetDir = filepath.Join(root, "archive")
+			body, err := config.MarshalCanonical(peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local.LibrarySync.Peer = config.LibraryPeer{Root: root, UDLConfig: putFile(t, t.TempDir(), "peer.yaml", string(body))}
+			if test.ssh {
+				local.LibrarySync.Peer.SSHHost, local.LibrarySync.Peer.UDLPath = "peer-box", "/usr/local/bin/udl"
+			}
+			l := fixtureLibrary(t, local)
+			if test.ssh {
+				l.peer = sshFS{host: "peer-box", root: root, run: func(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+					command := args[len(args)-1]
+					_, expected, _ := strings.Cut(command, "--expect-root ")
+					expected = strings.Trim(strings.TrimSuffix(expected, " --json"), "'")
+					switch {
+					case strings.Contains(command, " ids --protected-only "):
+						reply, err := ProtectedRecordPaths(peer, expected)
+						return errors.Join(err, json.NewEncoder(out).Encode(reply))
+					case strings.Contains(command, " library quarantine "):
+						if test.change == late {
+							redirect()
+						}
+						var entries []QuarantineEntry
+						if err := json.NewDecoder(in).Decode(&entries); err != nil {
+							return err
+						}
+						results, err := Quarantine(ctx, peer, expected, entries)
+						if err != nil {
+							return err
+						}
+						return json.NewEncoder(out).Encode(results)
+					}
+					cmd := exec.CommandContext(ctx, "sh", "-c", command)
+					cmd.Stdin, cmd.Stdout = in, out
+					return cmd.Run()
+				}}
+			}
+			plan, err := l.PlanDelete(ctx, []string{"song.mp3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.change != late {
+				redirect()
+			}
+			results, err := l.ApplyDelete(ctx, plan)
+			if err == nil {
+				t.Errorf("delete through a redirected peer root = %+v", results)
+			}
+			for _, dir := range []string{local.LibrarySync.Root, kept, other} {
+				if data, err := os.ReadFile(filepath.Join(dir, "song.mp3")); err != nil || string(data) != "audio" {
+					t.Errorf("file moved from %s: %v", filepath.Base(dir), err)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, quarantineDirName)); !os.IsNotExist(err) {
+					t.Errorf("quarantine created in %s", filepath.Base(dir))
+				}
+			}
+		})
+	}
 }
 
 func TestFixture27Files24Rows25ArchiveIDs(t *testing.T) {
@@ -1331,7 +1434,7 @@ func TestEverySSHCallSetsContextDeadline(t *testing.T) {
 				_, _ = io.WriteString(out, strings.Repeat("a", 64)+"  a.mp3\x00")
 			case "ids":
 				_ = json.NewEncoder(out).Encode(IDsResponse{
-					Version: PolicyVersion, Paths: map[string]ProviderMapping{},
+					Version: PolicyVersion, Root: "/srv/music", Paths: map[string]ProviderMapping{},
 					AppendFolders: []AppendFolderPolicy{}, ArchiveOnly: []string{}, Unresolved: []string{},
 				})
 			case "record":
@@ -1369,7 +1472,7 @@ func TestEverySSHCallSetsContextDeadline(t *testing.T) {
 	_, _ = makePeer("record").record(ctx, "archive", []RecordEntry{{RelativePath: "archive/a.mp3", SHA256: strings.Repeat("a", 64), ProviderID: "1"}}, false)
 	_, _ = makePeer("check-record").record(ctx, "archive", []RecordEntry{{RelativePath: "archive/a.mp3", SHA256: strings.Repeat("a", 64), ProviderID: "1"}}, true)
 	_, _ = makePeer("receive").receive(ctx, "archive", ReceiveRequest{RelativePath: "archive/a.mp3", SHA256: strings.Repeat("a", 64), Size: 1, ProviderID: "1"}, strings.NewReader("x"))
-	_, _ = makePeer("quarantine").quarantine(ctx, []QuarantineEntry{{Path: "a.mp3", Absent: true}})
+	_, _ = makePeer("quarantine").quarantine(ctx, "/srv/music", []QuarantineEntry{{Path: "a.mp3", Absent: true}})
 
 	if len(recorded) != 12 {
 		t.Fatalf("expected 12 SSH calls recorded, got %d: %+v", len(recorded), recorded)

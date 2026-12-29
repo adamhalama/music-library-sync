@@ -36,6 +36,7 @@ func TestPeerRecordSSH(t *testing.T) {
 		case cmd == prefix+"ids --protected-only --expect-root '/srv/music library' --json" && in == nil:
 			return json.NewEncoder(out).Encode(IDsResponse{
 				Version:       PolicyVersion,
+				Root:          "/srv/music library",
 				Paths:         map[string]ProviderMapping{"metadata": {Reason: "protected"}},
 				AppendFolders: []AppendFolderPolicy{{Source: "archive", Path: "archive", Exact: true}},
 				ArchiveOnly:   []string{},
@@ -44,6 +45,7 @@ func TestPeerRecordSSH(t *testing.T) {
 		case cmd == prefix+"ids --source 'archive' --json" && in == nil:
 			return json.NewEncoder(out).Encode(IDsResponse{
 				Version:       PolicyVersion,
+				Root:          "/srv/music library",
 				Paths:         map[string]ProviderMapping{trackName: {ProviderID: "123"}},
 				AppendFolders: []AppendFolderPolicy{{Source: "archive", Path: "archive", Exact: true}},
 				ArchiveOnly:   []string{},
@@ -107,7 +109,7 @@ func TestPeerRecordSSH(t *testing.T) {
 	if err != nil || recv.RecordedID != "123" {
 		t.Fatalf("receive: %+v %v", recv, err)
 	}
-	qres, err := peer.quarantine(context.Background(), []QuarantineEntry{{Path: "sets/a.mp3", Size: 5, SHA256: trackEntry().SHA256}})
+	qres, err := peer.quarantine(context.Background(), "/srv/music library", []QuarantineEntry{{Path: "sets/a.mp3", Size: 5, SHA256: trackEntry().SHA256}})
 	if err != nil || len(qres) != 1 || qres[0].Status != "quarantined" || calls != 6 {
 		t.Fatalf("quarantine: %+v %v calls %d", qres, err, calls)
 	}
@@ -159,7 +161,7 @@ func TestAppendSyncRejectsInvalidPeerProtectionsBeforeListing(t *testing.T) {
 		cmd := args[len(args)-1]
 		switch {
 		case calls == 1 && strings.Contains(cmd, "ids --protected-only --expect-root "):
-			_, err := io.WriteString(out, `{"version":1,"paths":{"archive/file":{"provider_id":"123"}},"append_folders":[{"source":"archive","path":"archive","exact":true}],"archive_only":[],"unresolved":[]}`)
+			_, err := io.WriteString(out, `{"version":1,"root":"/srv/music","paths":{"archive/file":{"provider_id":"123"}},"append_folders":[{"source":"archive","path":"archive","exact":true}],"archive_only":[],"unresolved":[]}`)
 			return err
 		default:
 			t.Fatalf("unexpected peer command: %s", cmd)

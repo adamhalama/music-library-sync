@@ -16,6 +16,7 @@ type Library struct {
 	root     string
 	local    filesystem
 	peer     filesystem
+	peerRoot string // as resolved by the peer when its policy was read
 	folders  []appendFolder
 	state    map[string]bool
 }

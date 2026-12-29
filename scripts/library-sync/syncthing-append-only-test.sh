@@ -75,7 +75,7 @@ make_policy() {
     local paths_json=${2:-"{}"}
     local version=${3:-1}
     jq -nc --argjson v "$version" --argjson p "$paths_json" --argjson f "$folders_json" \
-        '{version: $v, paths: $p, append_folders: $f, archive_only: [], unresolved: []}'
+        '{version: $v, root: "/srv/music", paths: $p, append_folders: $f, archive_only: [], unresolved: []}'
 }
 
 run_configure() {

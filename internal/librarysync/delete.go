@@ -32,6 +32,7 @@ type DeleteItem struct {
 	PeerPath  string `json:"peer_path"`
 	Local     *File  `json:"local"`
 	Peer      *File  `json:"peer"`
+	peerRoot  string
 }
 
 type DeleteResult struct {
@@ -62,15 +63,17 @@ func (l *Library) protected(path string) bool {
 	return hiddenPath(path) || l.appendOnly(path) || l.state[comparisonKey(path)]
 }
 
-// Quarantine validates expectedRoot and moves each planned file into this
-// machine's .udl-quarantine directory, verifying planned absences too.
+// Quarantine moves each planned file into this machine's .udl-quarantine
+// directory, verifying planned absences too. It requires the exact resolved
+// root of the plan, because a redirected root can hold another file with the
+// same bytes and time.
 func Quarantine(ctx context.Context, cfg config.Config, expectedRoot string, entries []QuarantineEntry) ([]QuarantineResult, error) {
 	l, err := localRecords(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkExpectedRoot(l.root, expectedRoot); err != nil {
-		return nil, err
+	if l.root != expectedRoot {
+		return nil, errors.New("library root changed after the delete plan was shown")
 	}
 	return quarantineEntriesPlatform(ctx, l, entries)
 }
@@ -109,7 +112,7 @@ func (l *Library) PlanDelete(ctx context.Context, paths []string) ([]DeleteItem,
 		seen[relative] = true
 		localPath, _ := PeerPath(l.settings.Root, relative)
 		peerPath, _ := PeerPath(l.settings.Peer.Root, relative)
-		plan = append(plan, DeleteItem{Path: relative, LocalPath: localPath, PeerPath: peerPath})
+		plan = append(plan, DeleteItem{Path: relative, LocalPath: localPath, PeerPath: peerPath, peerRoot: l.peerRoot})
 	}
 	if err := l.local.Check(ctx); err != nil {
 		return nil, fmt.Errorf("access local library: %w", err)
@@ -212,6 +215,9 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 	// Re-check protection and planned state (presence/absence, size, mtime, hash)
 	// for every planned item before moving anything.
 	for _, item := range plan {
+		if item.peerRoot != scoped.peerRoot {
+			return failAll(errors.New("peer library root changed after the delete plan was shown"))
+		}
 		if !validRelative(item.Path) || item.Path == "." || scoped.protected(item.Path) {
 			return failAll(fmt.Errorf("protected library path %q", item.Path))
 		}
@@ -231,7 +237,7 @@ func (l *Library) ApplyDelete(ctx context.Context, plan []DeleteItem) ([]DeleteR
 			LocalStatus: initialSideStatus(item.Local),
 			PeerStatus:  initialSideStatus(item.Peer),
 		}
-		moved, err := peer.quarantine(ctx, []QuarantineEntry{quarantineEntryFromFile(item.Path, item.Peer)})
+		moved, err := peer.quarantine(ctx, item.peerRoot, []QuarantineEntry{quarantineEntryFromFile(item.Path, item.Peer)})
 		if err != nil {
 			result.PeerStatus = quarantineStatusUnknown
 			result.Error = fmt.Sprintf("peer quarantine outcome unknown: %v", err)

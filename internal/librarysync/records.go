@@ -31,6 +31,7 @@ type AppendFolderPolicy struct {
 
 type IDsResponse struct {
 	Version       int                        `json:"version"`
+	Root          string                     `json:"root"` // resolved, without symlinks
 	Paths         map[string]ProviderMapping `json:"paths"`
 	AppendFolders []AppendFolderPolicy       `json:"append_folders"`
 	ArchiveOnly   []string                   `json:"archive_only"`
@@ -98,6 +99,7 @@ func ProtectedRecordPaths(cfg config.Config, expectedRoot string) (IDsResponse, 
 	}
 	return IDsResponse{
 		Version:       PolicyVersion,
+		Root:          l.root,
 		Paths:         l.reservedNames(),
 		AppendFolders: l.appendFolderPolicies(),
 		ArchiveOnly:   []string{},
@@ -220,6 +222,7 @@ func AppendOnlyIDs(cfg config.Config, sourceID string) (IDsResponse, error) {
 	sort.Strings(unresolved)
 	return IDsResponse{
 		Version:       PolicyVersion,
+		Root:          l.root,
 		Paths:         ids,
 		AppendFolders: l.appendFolderPolicies(),
 		ArchiveOnly:   archiveOnly,

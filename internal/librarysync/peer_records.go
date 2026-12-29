@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -91,7 +92,7 @@ func decodeIDs(out *bytes.Buffer, protectedOnly bool) (IDsResponse, error) {
 	}
 	err := decodeReply(out, &wire)
 	resp := wire.IDsResponse
-	if err != nil || resp.Version != PolicyVersion ||
+	if err != nil || resp.Version != PolicyVersion || !filepath.IsAbs(resp.Root) ||
 		resp.Paths == nil || wire.AppendFolders == nil || resp.ArchiveOnly == nil || resp.Unresolved == nil ||
 		slices.Contains(resp.ArchiveOnly, "") || slices.Contains(resp.Unresolved, "") ||
 		protectedOnly && len(resp.ArchiveOnly)+len(resp.Unresolved) != 0 {
@@ -221,16 +222,16 @@ func (p recordPeer) receive(ctx context.Context, source string, req ReceiveReque
 	return res, nil
 }
 
-func (p recordPeer) quarantine(ctx context.Context, entries []QuarantineEntry) ([]QuarantineResult, error) {
+func (p recordPeer) quarantine(ctx context.Context, root string, entries []QuarantineEntry) ([]QuarantineResult, error) {
 	if p.run == nil {
-		return Quarantine(ctx, p.cfg, p.settings.Root, entries)
+		return Quarantine(ctx, p.cfg, root, entries)
 	}
 	body, err := json.Marshal(entries)
 	if err != nil {
 		return nil, err
 	}
 	var out bytes.Buffer
-	subcmd := "quarantine --expect-root " + shellQuote(p.settings.Root)
+	subcmd := "quarantine --expect-root " + shellQuote(root)
 	err = p.runUDL(ctx, sshSmallTimeout, subcmd, bytes.NewReader(body), &out)
 	if err != nil {
 		if isTransportError(err) {
@@ -333,6 +334,7 @@ func (l *Library) withPeerProtections(ctx context.Context, peer recordPeer) (*Li
 		return nil, err
 	}
 	scoped := *l
+	scoped.peerRoot = resp.Root
 	scoped.state = maps.Clone(l.state)
 	for name := range resp.Paths {
 		scoped.state[comparisonKey(name)] = true
