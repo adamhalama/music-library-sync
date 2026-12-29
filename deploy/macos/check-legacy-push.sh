@@ -115,5 +115,5 @@ for bin in ${udls[@]+"${udls[@]}"}; do
     fi
 done
 
-printf 'NOTE Cannot see shell aliases, other accounts, or wrapper scripts.\n'
+printf 'NOTE Cannot see shell aliases, wrapper scripts, other accounts, or loaded jobs without udl or navidrome in their label.\n'
 exit "$failed"

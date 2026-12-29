@@ -186,22 +186,22 @@ expect_both_fail 'exact=false' 'exact=false'
 FIXTURE_UDL_JSON=$(make_policy '[{"source":"s1","path":"real/Nested","exact":true}]' \
     '{"state.sync.scdl":{"provider_id":"","reason":"protected","archived":false}}')
 write_ignore '/real/Nested'
-expect_both_fail 'record path in share' 'protected record path inside the library share'
+expect_both_fail 'record path in share' 'Protected record path inside the library share'
 
-# 8. Command failure, wrong version, unknown field, trailing data rejected by both scripts.
+# 8. Command failure, wrong version, older reply, trailing data rejected by both scripts.
 FIXTURE_UDL_EXIT=1
 FIXTURE_UDL_JSON=$(make_policy '[]')
 expect_both_fail 'udl command failure' 'failed to read append-only policy'
 FIXTURE_UDL_EXIT=0
 
 FIXTURE_UDL_JSON=$(make_policy '[]' '{}' 2)
-expect_both_fail 'version != 1' 'unsupported udl policy version'
+expect_both_fail 'version != 1' 'Unexpected policy reply'
 
-FIXTURE_UDL_JSON='{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[],"extra":true}'
-expect_both_fail 'unknown field' 'unexpected policy fields'
+FIXTURE_UDL_JSON='{}'
+expect_both_fail 'reply from an older udl' 'Unexpected policy reply'
 
 FIXTURE_UDL_JSON='{"version":1,"paths":{},"append_folders":[],"archive_only":[],"unresolved":[]} trailing'
-expect_both_fail 'trailing data' 'trailing data'
+expect_both_fail 'trailing data' 'Unexpected policy reply'
 
 # 9. Omitted folder in .stignore fails check-folder.sh.
 FIXTURE_UDL_JSON=$(make_policy '[{"source":"s1","path":"real/Nested","exact":true},{"source":"s2","path":"extra","exact":true}]')

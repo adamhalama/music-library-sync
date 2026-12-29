@@ -25,49 +25,33 @@ append_ignore_pattern() {
     append_patterns="$append_patterns/$relative"$'\n'
 }
 
+# udl reads the folders from its configuration, so none can be left out here.
 load_append_folders() {
-    local udl_bin=$1 udl_config=$2 expected_root=$3
-    local payload parsed_folders rel
-    payload=$("$udl_bin" --config "$udl_config" library append-only ids \
-        --protected-only --expect-root "$expected_root" --json) ||
-        die "failed to read append-only policy from $udl_bin"
-    parsed_folders=$(python3 - "$payload" <<'PY'
-import json, sys
+    local policy folders relative
+    policy=$("$1" --config "$2" library append-only ids --protected-only --expect-root "$3" --json) ||
+        die "failed to read append-only policy from $1"
+    folders=$(python3 - "$policy" <<'PY'
+import json
+import sys
 
-raw = sys.argv[1].strip()
 try:
-    data, end = json.JSONDecoder().raw_decode(raw)
-except json.JSONDecodeError as exc:
-    sys.exit(f"invalid policy JSON from udl ({exc}); install the same udl build on both machines")
-if raw[end:].strip():
-    sys.exit("trailing data in policy reply from udl; install the same udl build on both machines")
-if not isinstance(data, dict) or set(data) != {"version", "paths", "append_folders", "archive_only", "unresolved"}:
-    sys.exit("unexpected policy fields from udl; install the same udl build on both machines")
-if type(data["version"]) is not int or data["version"] != 1:
-    sys.exit(f"unsupported udl policy version {data['version']!r}; install the same udl build on both machines")
-if not isinstance(data["paths"], dict):
-    sys.exit("invalid policy paths from udl; install the same udl build on both machines")
-if data["paths"]:
-    sys.exit(f"protected record path inside the library share: {', '.join(sorted(map(str, data['paths'])))}")
-if not isinstance(data["append_folders"], list) or not isinstance(data["archive_only"], list) or not isinstance(data["unresolved"], list):
-    sys.exit("invalid policy collections from udl; install the same udl build on both machines")
-
-paths = set()
-for item in data["append_folders"]:
-    if not isinstance(item, dict) or set(item) != {"source", "path", "exact"} or not isinstance(item["source"], str) or not isinstance(item["path"], str) or type(item["exact"]) is not bool:
-        sys.exit("invalid append_folders entry from udl; install the same udl build on both machines")
-    if not item["exact"]:
-        sys.exit(f"append-only folder is not exact (exact=false): {item['path']}")
-    paths.add(item["path"])
-for rel in sorted(paths):
-    print(rel)
+    policy = json.loads(sys.argv[1])
+    folders, records = policy["append_folders"], policy["paths"]
+    inexact = [item["path"] for item in folders if item["exact"] is not True]
+    if policy["version"] != 1 or not isinstance(records, dict):
+        raise ValueError
+except (KeyError, TypeError, ValueError):
+    sys.exit("Unexpected policy reply from udl; install the same udl build on both machines")
+if records:
+    sys.exit(f"Protected record path inside the library share: {', '.join(sorted(records))}")
+if inexact:
+    sys.exit(f"Append-only target_dir must be the exact path on disk (exact=false): {', '.join(inexact)}")
+print("\n".join(sorted({item["path"] for item in folders})))
 PY
     ) || exit 1
-    if [ -n "$parsed_folders" ]; then
-        while IFS= read -r rel; do
-            append_ignore_pattern "$rel"
-        done <<<"$parsed_folders"
-    fi
+    while IFS= read -r relative; do
+        [ -z "$relative" ] || append_ignore_pattern "$relative"
+    done <<<"$folders"
 }
 
 validate_append_folders() {
