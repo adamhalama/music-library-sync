@@ -205,7 +205,7 @@ func (s Service) BuildCapturePlanForPlaylist(ctx context.Context, main config.Co
 
 // BuildPromotionPlan matches a run's downloads to library files. playlistID is
 // the scope of the capture; empty means an ordinary capture, which may match
-// the whole library by title. The saved plan must agree with that scope.
+// the whole library by title. A saved plan must agree with the run and scope.
 func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job Job, runID, playlistID, targetFormat string) (PromotionPlan, error) {
 	protected, err := cfg.AppendOnlyTargets()
 	if err != nil {
@@ -234,7 +234,7 @@ func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job 
 	if err != nil {
 		return PromotionPlan{}, fmt.Errorf("resolve log_dir: %w", err)
 	}
-	capturePlan, err := loadPromotionCapturePlan(filepath.Join(logDir, runID, "capture-plan.json"), playlistID)
+	capturePlan, err := loadPromotionCapturePlan(filepath.Join(logDir, runID, "capture-plan.json"), runID, playlistID)
 	if err != nil {
 		return PromotionPlan{}, err
 	}
@@ -754,7 +754,7 @@ func buildIdentityAssignments(libraryFiles, freeFiles []mediaFile, plan CaptureP
 // loadPromotionCapturePlan fails rather than let a lost or damaged plan widen a
 // playlist promotion to the whole library. Only an ordinary capture may go
 // without a plan.
-func loadPromotionCapturePlan(path, playlistID string) (CapturePlan, error) {
+func loadPromotionCapturePlan(path, runID, playlistID string) (CapturePlan, error) {
 	playlistID = strings.TrimSpace(playlistID)
 	plan, err := readCapturePlan(path)
 	if playlistID == "" && errors.Is(err, os.ErrNotExist) {
@@ -762,6 +762,9 @@ func loadPromotionCapturePlan(path, playlistID string) (CapturePlan, error) {
 	}
 	if err != nil {
 		return CapturePlan{}, fmt.Errorf("read capture plan %s: %w; run the capture again before promoting", path, err)
+	}
+	if plan.RunID != runID {
+		return CapturePlan{}, fmt.Errorf("capture plan %s has run ID %q, expected %q; run the capture again before promoting", path, plan.RunID, runID)
 	}
 	if saved := strings.TrimSpace(plan.PlaylistID); saved != playlistID {
 		return CapturePlan{}, fmt.Errorf("capture plan %s has playlist scope %q, expected %q; run the capture again before promoting", path, saved, playlistID)

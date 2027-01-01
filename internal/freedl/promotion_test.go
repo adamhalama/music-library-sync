@@ -52,7 +52,7 @@ func BenchmarkPlaylistPromotion(b *testing.B) {
 		writePromotionFile(b, filepath.Join(job.LibraryDir, fmt.Sprintf("track-%d.mp3", i)), "audio")
 	}
 	writePromotionFile(b, filepath.Join(job.BufferDir, "run", "downloads", "master.wav"), "audio")
-	plan := CapturePlan{PlaylistID: "favorites", Rows: []PlanRow{{RemoteID: "1", LocalPath: filepath.Join(job.LibraryDir, "track-1.mp3")}}}
+	plan := CapturePlan{RunID: "run", PlaylistID: "favorites", Rows: []PlanRow{{RemoteID: "1", LocalPath: filepath.Join(job.LibraryDir, "track-1.mp3")}}}
 	if err := WriteJSON(filepath.Join(job.LogDir, "run", "capture-plan.json"), plan); err != nil {
 		b.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestPlaylistPromotionProbesOnlyMatchedFiles(t *testing.T) {
 		filepath.Join(downloads, "unused.wav"), filepath.Join(downloads, ".udl-stage", "hidden.wav")} {
 		writePromotionFile(t, path, "audio")
 	}
-	capture := CapturePlan{PlaylistID: "favorites", Rows: []PlanRow{
+	capture := CapturePlan{RunID: "run", PlaylistID: "favorites", Rows: []PlanRow{
 		{RemoteID: "1", LocalPath: decoy},
 		{RemoteID: "1", LocalPath: local}, // Last nonempty path for an ID wins.
 		{RemoteID: "2", LocalPath: decoy},
@@ -148,7 +148,7 @@ func TestPromotionWithoutCaptureState(t *testing.T) {
 	local := filepath.Join(job.LibraryDir, "track.mp3")
 	writePromotionFile(t, local, "audio")
 	writePromotionFile(t, filepath.Join(job.BufferDir, "run", "downloads", "track.wav"), "audio")
-	capture := CapturePlan{PlaylistID: "favorites", Rows: []PlanRow{{RemoteID: "1", LocalPath: local}}}
+	capture := CapturePlan{RunID: "run", PlaylistID: "favorites", Rows: []PlanRow{{RemoteID: "1", LocalPath: local}}}
 	if err := WriteJSON(filepath.Join(log, "capture-plan.json"), capture); err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +203,17 @@ func TestPromotionCapturePlanScope(t *testing.T) {
 		{"playlist truncated", "favorites", write(`{"playlist_id":"favorites","rows":[`), "unexpected end of JSON"},
 		{"playlist invalid JSON", "favorites", write("not json"), "invalid character"},
 		{"playlist wrong type", "favorites", write(`{"playlist_id":"favorites","rows":"x"}`), "cannot unmarshal"},
-		{"playlist scope lost", "favorites", write(`{}`), `playlist scope "", expected "favorites"`},
-		{"playlist null", "favorites", write(`null`), `playlist scope "", expected "favorites"`},
-		{"playlist scope changed", "favorites", write(`{"playlist_id":"other"}`), `playlist scope "other"`},
+		{"playlist empty object", "favorites", write(`{}`), `run ID "", expected "run"`},
+		{"playlist null", "favorites", write(`null`), `run ID "", expected "run"`},
+		{"playlist other run", "favorites", write(`{"run_id":"old","playlist_id":"favorites"}`), `run ID "old"`},
+		{"playlist scope lost", "favorites", write(`{"run_id":"run"}`), `playlist scope "", expected "favorites"`},
+		{"playlist scope changed", "favorites", write(`{"run_id":"run","playlist_id":"other"}`), `playlist scope "other"`},
 		{"ordinary without plan", "", missing, ""},
 		{"ordinary with plan", "", write(`{"run_id":"run","rows":[]}`), ""},
 		{"ordinary corrupt", "", write("not json"), "invalid character"},
-		{"ordinary with playlist plan", "", write(`{"playlist_id":"favorites"}`), `playlist scope "favorites"`},
+		{"ordinary empty object", "", write(`{}`), `run ID "", expected "run"`},
+		{"ordinary null", "", write(`null`), `run ID "", expected "run"`},
+		{"ordinary with playlist plan", "", write(`{"run_id":"run","playlist_id":"favorites"}`), `playlist scope "favorites"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := promotionFixture(t)

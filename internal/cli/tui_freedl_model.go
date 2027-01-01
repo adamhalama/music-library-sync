@@ -416,9 +416,12 @@ func (m tuiFreeDLModel) startPlan() (tuiFreeDLModel, tea.Cmd) {
 	m.plan = nil
 	m.planningStages = map[string]string{}
 	m.selectionOverrides = map[string]bool{}
-	events := freedl.Service{}.BuildCapturePlanProgress(ctx, m.mainConfig, job)
+	// Each call starts a planner that writes the run's capture-plan.json.
+	var events <-chan freedl.CapturePlanEvent
 	if m.playlistSnapshot != nil {
 		events = freedl.Service{}.BuildCapturePlanProgressForPlaylist(ctx, m.mainConfig, job, *m.playlistSnapshot)
+	} else {
+		events = freedl.Service{}.BuildCapturePlanProgress(ctx, m.mainConfig, job)
 	}
 	return m, waitFreeDLPlanEvent(events)
 }
