@@ -6,6 +6,10 @@ die() {
     exit 1
 }
 
+validate_device_id() {
+    [[ $1 =~ ^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$ ]] || die "invalid peer device ID format"
+}
+
 append_ignore_pattern() {
     local relative=$1
     case "$relative" in
@@ -21,9 +25,38 @@ append_ignore_pattern() {
     append_patterns="$append_patterns/$relative"$'\n'
 }
 
+# udl reads the folders from its configuration, so none can be left out here.
+load_append_folders() {
+    local policy folders relative
+    policy=$("$1" --config "$2" library append-only ids --protected-only --expect-root "$3" --json) ||
+        die "failed to read append-only policy from $1"
+    folders=$(python3 - "$policy" <<'PY'
+import json
+import sys
+
+try:
+    policy = json.loads(sys.argv[1])
+    folders, records = policy["append_folders"], policy["paths"]
+    inexact = [item["path"] for item in folders if item["exact"] is not True]
+    if policy["version"] != 1 or not isinstance(records, dict):
+        raise ValueError
+except (KeyError, TypeError, ValueError):
+    sys.exit("Unexpected policy reply from udl; install the same udl build on both machines")
+if records:
+    sys.exit(f"Protected record path inside the library share: {', '.join(sorted(records))}")
+if inexact:
+    sys.exit(f"Append-only target_dir must be the exact path on disk (exact=false): {', '.join(inexact)}")
+print("\n".join(sorted({item["path"] for item in folders})))
+PY
+    ) || exit 1
+    while IFS= read -r relative; do
+        [ -z "$relative" ] || append_ignore_pattern "$relative"
+    done <<<"$folders"
+}
+
 validate_append_folders() {
     [ -n "$append_patterns" ] || return 0
-    python3 - "$root" "${append_folders[@]}" <<'PY'
+    python3 - "$root" ${append_folders[@]+"${append_folders[@]}"} <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -41,6 +74,8 @@ for relative in sys.argv[2:]:
                 sys.exit(f"Append-only folder does not exist yet; create it under the library root first: {relative}")
             sys.exit(f"Append-only folder must use the exact spelling on disk: {relative}")
         parent /= name
+    if not path.is_dir():
+        sys.exit(f"Append-only folder must be a directory under the library root: {relative}")
 PY
 }
 

@@ -6,8 +6,8 @@ import (
 )
 
 type sourceIDs struct {
-	ids map[string]ProviderMapping
-	err error
+	resp IDsResponse
+	err  error
 }
 
 type recordBatch struct {
@@ -16,8 +16,9 @@ type recordBatch struct {
 }
 
 // A matching pair appears in both inventories. Count it once, then use the
-// pre-transfer snapshots to repair only the side missing a record.
-func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, start int, source string, dry bool, peer recordPeer, localIDs, peerIDs sourceIDs) {
+// pre-transfer snapshots to repair only the side missing a record, and classify
+// genuinely absent pairs as unmapped.
+func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, start int, source string, dry bool, peer recordPeer, localIDs, peerIDs sourceIDs) error {
 	var localBatch, peerBatch recordBatch
 	queue := func(i int, toPeer bool) {
 		item := &report.Items[i]
@@ -27,7 +28,7 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 			sender, batch = localIDs, &peerBatch
 			item.Direction, item.Receiver = "local_to_peer", "peer"
 		}
-		mapping := sender.ids[item.Path]
+		mapping := sender.resp.Paths[item.Path]
 		item.ProviderID = mapping.ProviderID
 		switch {
 		case peerIDs.err != nil:
@@ -46,17 +47,30 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 	for i, end := start, len(report.Items); i < end; i++ {
 		item := &report.Items[i]
 		switch item.Outcome {
-		case outcomeCopy, outcomeWouldCopy:
+		case outcomeWouldCopy:
 			queue(i, item.Direction == "local_to_peer")
 		case outcomePresent:
-			a, b := localIDs.ids[item.Path], peerIDs.ids[item.Path]
+			a, b := localIDs.resp.Paths[item.Path], peerIDs.resp.Paths[item.Path]
 			switch {
 			case peerIDs.err != nil:
 				queue(i, false)
 			case localIDs.err != nil:
 				queue(i, true)
-			case a.Reason == "ambiguous" || b.Reason == "ambiguous" || a.ProviderID != "" && b.ProviderID != "" && a.ProviderID != b.ProviderID:
+			case a.Reason == "ambiguous" || b.Reason == "ambiguous" || (a.ProviderID != "" && b.ProviderID != "" && a.ProviderID != b.ProviderID):
 				item.Receiver, item.IDNotRecorded = "both", "ambiguous"
+			case a.Reason != "":
+				item.Receiver, item.IDNotRecorded = "local", a.Reason
+			case b.Reason != "":
+				item.Receiver, item.IDNotRecorded = "peer", b.Reason
+			case a.ProviderID == "" && b.ProviderID == "":
+				if len(localIDs.resp.Unresolved) > 0 || len(peerIDs.resp.Unresolved) > 0 {
+					item.Receiver, item.IDNotRecorded = "both", "unresolved state row"
+				} else {
+					item.Outcome = outcomeUnmapped
+					item.Direction = ""
+					report.AlreadyPresent--
+					report.Unmapped++
+				}
 			case a.ProviderID == "":
 				queue(i, false)
 			case b.ProviderID == "":
@@ -73,13 +87,24 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 		}
 	}
 	if len(localBatch.entries) > 0 {
-		localBatch.apply(report, recordAppendOnly(l.cfg, source, localBatch.entries, dry), nil)
+		results, err := recordAppendOnly(ctx, l.cfg, source, localBatch.entries, dry)
+		localBatch.apply(report, results, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if len(peerBatch.entries) > 0 {
 		results, err := peer.record(ctx, source, peerBatch.entries, dry)
+		if isTransportError(err) {
+			if len(results) == len(peerBatch.entries) {
+				peerBatch.apply(report, results, nil)
+			}
+			return err
+		}
 		peerBatch.apply(report, results, err)
 	}
-	// Keep clean reruns compact even for large libraries.
+	// Keep clean reruns compact even for large libraries. Unmapped items remain
+	// listed so callers can inspect them.
 	remaining := slices.DeleteFunc(report.Items[start:], func(item TransferItem) bool {
 		return item.Outcome == outcomePresent && item.Receiver == ""
 	})
@@ -89,6 +114,7 @@ func (l *Library) recordTransfers(ctx context.Context, report *TransferReport, s
 			report.Unrecorded++
 		}
 	}
+	return nil
 }
 
 func (b recordBatch) apply(report *TransferReport, results []RecordResult, err error) {

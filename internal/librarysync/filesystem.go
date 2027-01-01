@@ -20,6 +20,7 @@ type File struct {
 	Path    string    `json:"path"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"mtime"`
+	SHA256  string    `json:"sha256,omitempty"`
 	info    fs.FileInfo
 }
 
@@ -34,12 +35,8 @@ type filesystem interface {
 	Stat(ctx context.Context, path string) (*File, error)
 	DeleteStat(ctx context.Context, path string) (*File, error)
 	Hash(ctx context.Context, path string) (string, error)
+	HashMany(ctx context.Context, paths []string) (map[string]string, map[string]error, error)
 	Read(ctx context.Context, path string, dst io.Writer) error
-	Delete(ctx context.Context, path string, planned *File) error
-	Mkdir(ctx context.Context, path string, parents bool) error
-	Write(ctx context.Context, path string, src io.Reader) error
-	Link(ctx context.Context, from, to string) error
-	RemoveStage(ctx context.Context, folder string) error
 }
 
 type localFS struct{ root string }
@@ -174,6 +171,26 @@ func (l localFS) Hash(ctx context.Context, path string) (string, error) {
 	return fmt.Sprintf("%x", sum.Sum(nil)), nil
 }
 
+func (l localFS) HashMany(ctx context.Context, paths []string) (map[string]string, map[string]error, error) {
+	hashes := make(map[string]string, len(paths))
+	errs := make(map[string]error)
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		sum, err := l.Hash(ctx, p)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			errs[p] = err
+			continue
+		}
+		hashes[p] = sum
+	}
+	return hashes, errs, nil
+}
+
 func (l localFS) Read(ctx context.Context, path string, dst io.Writer) error {
 	file, err := l.Stat(ctx, path)
 	if err != nil {
@@ -190,70 +207,6 @@ func (l localFS) Read(ctx context.Context, path string, dst io.Writer) error {
 	defer reader.Close()
 	_, err = io.Copy(dst, contextReader{ctx, reader})
 	return err
-}
-
-func (l localFS) Delete(ctx context.Context, path string, planned *File) error {
-	if planned == nil {
-		return fmt.Errorf("%q: %w", path, fs.ErrNotExist)
-	}
-	if err := unchanged(ctx, l, path, planned); err != nil {
-		return err
-	}
-	full, _ := PeerPath(l.root, path)
-	return unlinkFile(full)
-}
-
-func (l localFS) Mkdir(ctx context.Context, path string, parents bool) error {
-	full, err := l.path(path)
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if parents {
-		return os.MkdirAll(full, 0o755)
-	}
-	return os.Mkdir(full, 0o700)
-}
-
-func (l localFS) Write(ctx context.Context, path string, src io.Reader) error {
-	full, err := l.path(path)
-	if err != nil {
-		return err
-	}
-	out, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, contextReader{ctx, src})
-	return errors.Join(copyErr, out.Close())
-}
-
-func (l localFS) Link(ctx context.Context, from, to string) error {
-	src, err := l.path(from)
-	if err != nil {
-		return err
-	}
-	dst, err := l.path(to)
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return os.Link(src, dst)
-}
-
-func (l localFS) RemoveStage(_ context.Context, folder string) error {
-	full, err := l.path(folder)
-	if err != nil {
-		return err
-	}
-	if err := unlinkFile(filepath.Join(full, "payload")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return os.Remove(full)
 }
 
 type contextReader struct {

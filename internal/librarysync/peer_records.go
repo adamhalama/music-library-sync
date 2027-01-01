@@ -9,10 +9,14 @@ import (
 	"io"
 	"maps"
 	"os/exec"
-
-	"github.com/jaa/update-downloads/internal/exitcode"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/exitcode"
 )
 
 // A local peer uses its own explicit config. Never substitute this machine's
@@ -46,17 +50,24 @@ func (l *Library) recordPeer() (recordPeer, error) {
 	return p, nil
 }
 
-func (p recordPeer) command(ctx context.Context, action, source string, in io.Reader, out *bytes.Buffer) error {
-	cmd := shellQuote(p.settings.UDLPath) + " --config " + shellQuote(p.settings.UDLConfig) + " library append-only " + action
+func (p recordPeer) runUDL(ctx context.Context, timeout time.Duration, subcmd string, in io.Reader, out *bytes.Buffer) error {
+	cmd := shellQuote(p.settings.UDLPath) + " --config " + shellQuote(p.settings.UDLConfig) + " library " + subcmd
+	callCtx, cancel := withSSHDeadline(ctx, timeout)
+	defer cancel()
+	return p.run(callCtx, append(sshBaseArgs(p.settings.SSHHost), cmd), in, out)
+}
+
+func (p recordPeer) command(ctx context.Context, timeout time.Duration, action, source string, in io.Reader, out *bytes.Buffer) error {
+	subcmd := "append-only " + action
 	if source == "" && action == "ids" {
-		cmd += " --protected-only --expect-root " + shellQuote(p.settings.Root)
+		subcmd += " --protected-only --expect-root " + shellQuote(p.settings.Root)
 	} else {
-		cmd += " --source " + shellQuote(source)
+		subcmd += " --source " + shellQuote(source)
 	}
 	if action == "ids" {
-		cmd += " --json"
+		subcmd += " --json"
 	}
-	return p.run(ctx, []string{"-o", "BatchMode=yes", p.settings.SSHHost, "--", cmd}, in, out)
+	return p.runUDL(ctx, timeout, subcmd, in, out)
 }
 
 func decodeReply(out *bytes.Buffer, result any) error {
@@ -68,7 +79,58 @@ func decodeReply(out *bytes.Buffer, result any) error {
 	return nil
 }
 
-func (p recordPeer) ids(ctx context.Context, source string) (map[string]ProviderMapping, error) {
+// decodeIDs rejects every reply that an older or newer build could send.
+func decodeIDs(out *bytes.Buffer, protectedOnly bool) (IDsResponse, error) {
+	// The outer field replaces the embedded one, so a missing exact stays nil.
+	var wire struct {
+		IDsResponse
+		AppendFolders []struct {
+			Source string `json:"source"`
+			Path   string `json:"path"`
+			Exact  *bool  `json:"exact"`
+		} `json:"append_folders"`
+	}
+	err := decodeReply(out, &wire)
+	resp := wire.IDsResponse
+	if err != nil || resp.Version != PolicyVersion || !filepath.IsAbs(resp.Root) ||
+		resp.Paths == nil || wire.AppendFolders == nil || resp.ArchiveOnly == nil || resp.Unresolved == nil ||
+		slices.Contains(resp.ArchiveOnly, "") || slices.Contains(resp.Unresolved, "") ||
+		protectedOnly && len(resp.ArchiveOnly)+len(resp.Unresolved) != 0 {
+		return IDsResponse{}, errors.New("unexpected peer policy reply; install the same udl build on both machines")
+	}
+	folders := make(map[string]bool)
+	resp.AppendFolders = make([]AppendFolderPolicy, 0, len(wire.AppendFolders))
+	for _, folder := range wire.AppendFolders {
+		key := comparisonKey(folder.Path)
+		if folder.Source == "" || folder.Exact == nil || !validRelative(folder.Path) || folders[key] {
+			return IDsResponse{}, errors.New("invalid or duplicate append-only folder in peer policy; check its configuration and install the same udl build on both machines")
+		}
+		folders[key] = true
+		resp.AppendFolders = append(resp.AppendFolders, AppendFolderPolicy{folder.Source, folder.Path, *folder.Exact})
+	}
+	seen := make(map[string]bool)
+	for path, id := range resp.Paths {
+		if !validRelative(path) || path == "." {
+			return IDsResponse{}, errors.New("invalid peer ids path")
+		}
+		if id == (ProviderMapping{Reason: "protected"}) {
+			continue
+		}
+		if protectedOnly {
+			return IDsResponse{}, errors.New("invalid peer protected path response")
+		}
+		if id.ProviderID == "" && (id.Reason == "ambiguous" || id.Reason == "no id") && !id.Archived {
+			continue
+		}
+		if !validProviderID(id.ProviderID) || id.Reason != "" || seen[id.ProviderID] {
+			return IDsResponse{}, errors.New("invalid peer provider mapping")
+		}
+		seen[id.ProviderID] = true
+	}
+	return resp, nil
+}
+
+func (p recordPeer) ids(ctx context.Context, source string) (IDsResponse, error) {
 	if p.run == nil {
 		if source == "" {
 			return ProtectedRecordPaths(p.cfg, p.settings.Root)
@@ -76,38 +138,15 @@ func (p recordPeer) ids(ctx context.Context, source string) (map[string]Provider
 		return AppendOnlyIDs(p.cfg, source)
 	}
 	var out bytes.Buffer
-	if err := p.command(ctx, "ids", source, nil, &out); err != nil {
-		return nil, err
+	if err := p.command(ctx, sshSmallTimeout, "ids", source, nil, &out); err != nil {
+		return IDsResponse{}, err
 	}
-	var ids map[string]ProviderMapping
-	if err := decodeReply(&out, &ids); err != nil || ids == nil {
-		return nil, errors.New("invalid peer ids response")
-	}
-	seen := map[string]bool{}
-	for path, id := range ids {
-		if !validRelative(path) || path == "." {
-			return nil, errors.New("invalid peer ids path")
-		}
-		if id == (ProviderMapping{Reason: "protected"}) {
-			continue
-		}
-		if source == "" {
-			return nil, errors.New("invalid peer protected path response")
-		}
-		if id.ProviderID == "" && (id.Reason == "ambiguous" || id.Reason == "no id") && !id.Archived {
-			continue
-		}
-		if !validProviderID(id.ProviderID) || id.Reason != "" || seen[id.ProviderID] {
-			return nil, errors.New("invalid peer provider mapping")
-		}
-		seen[id.ProviderID] = true
-	}
-	return ids, nil
+	return decodeIDs(&out, source == "")
 }
 
 func (p recordPeer) record(ctx context.Context, source string, entries []RecordEntry, dry bool) ([]RecordResult, error) {
 	if p.run == nil {
-		return recordAppendOnly(p.cfg, source, entries, dry), nil
+		return recordAppendOnly(ctx, p.cfg, source, entries, dry)
 	}
 	body, err := json.Marshal(entries)
 	if err != nil {
@@ -118,7 +157,7 @@ func (p recordPeer) record(ctx context.Context, source string, entries []RecordE
 	if dry {
 		action = "check-record"
 	}
-	err = p.command(ctx, action, source, bytes.NewReader(body), &out)
+	err = p.command(ctx, sshSmallTimeout, action, source, bytes.NewReader(body), &out)
 	// The plumbing returns per-entry details even for partial success.
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != exitcode.PartialSuccess) {
@@ -145,25 +184,159 @@ func (p recordPeer) record(ctx context.Context, source string, entries []RecordE
 	return results, nil
 }
 
-func (l *Library) withPeerRecords(ctx context.Context) (*Library, error) {
-	peer, err := l.recordPeer()
-	if errors.Is(err, errPeerNotConfigured) {
-		return l, nil
+func (p recordPeer) receive(ctx context.Context, source string, req ReceiveRequest, body io.Reader) (RecordResult, error) {
+	if p.run == nil {
+		return ReceiveAppendOnly(ctx, p.cfg, source, req, body)
 	}
+	header, err := json.Marshal(req)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	header = append(header, '\n')
+	var out bytes.Buffer
+	err = p.command(ctx, sshTransferTimeout, "receive", source, io.MultiReader(bytes.NewReader(header), body), &out)
+	if err != nil {
+		if isTransportError(err) {
+			return RecordResult{}, err
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == exitcode.PartialSuccess {
+			var res RecordResult
+			if decodeReply(&out, &res) != nil || res.RelativePath != req.RelativePath || res.RecordedID != "" || res.WouldRecordID != "" || res.IDNotRecorded == "" {
+				return RecordResult{}, errors.New("invalid peer receive response")
+			}
+			return res, nil
+		}
+		if strings.Contains(err.Error(), errCollision.Error()) {
+			return RecordResult{}, fmt.Errorf("%w: %v", errCollision, err)
+		}
+		if strings.Contains(err.Error(), errRecordConflict.Error()) {
+			return RecordResult{}, fmt.Errorf("%w: %v", errRecordConflict, err)
+		}
+		return RecordResult{}, err
+	}
+	var res RecordResult
+	if decodeReply(&out, &res) != nil || res.RelativePath != req.RelativePath || res.WouldRecordID != "" || res.IDNotRecorded != "" || res.RecordedID == "" || res.RecordedID != req.ProviderID {
+		return RecordResult{}, errors.New("invalid peer receive response")
+	}
+	return res, nil
+}
+
+func (p recordPeer) quarantine(ctx context.Context, root string, entries []QuarantineEntry) ([]QuarantineResult, error) {
+	if p.run == nil {
+		return Quarantine(ctx, p.cfg, root, entries)
+	}
+	body, err := json.Marshal(entries)
 	if err != nil {
 		return nil, err
 	}
-	return l.withPeerProtections(ctx, peer)
+	var out bytes.Buffer
+	subcmd := "quarantine --expect-root " + shellQuote(root)
+	err = p.runUDL(ctx, sshSmallTimeout, subcmd, bytes.NewReader(body), &out)
+	if err != nil {
+		if isTransportError(err) {
+			return nil, err
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != exitcode.PartialSuccess {
+			return nil, err
+		}
+	}
+	var results []QuarantineResult
+	if decodeReply(&out, &results) != nil || results == nil || len(results) != len(entries) {
+		return nil, errors.New("invalid peer quarantine response")
+	}
+	failed := false
+	for i, r := range results {
+		if r.Path != entries[i].Path {
+			return nil, fmt.Errorf("invalid peer quarantine result path %q", r.Path)
+		}
+		switch r.Status {
+		case quarantineStatusQuarantined:
+			if entries[i].Absent || r.Quarantine == "" || r.Error != "" {
+				return nil, fmt.Errorf("invalid peer quarantine result for %q", r.Path)
+			}
+		case quarantineStatusAbsent:
+			if !entries[i].Absent || r.Error != "" {
+				return nil, fmt.Errorf("invalid peer quarantine result for %q", r.Path)
+			}
+		case quarantineStatusKept, quarantineStatusFailed:
+			if r.Error == "" {
+				return nil, fmt.Errorf("invalid peer quarantine error for %q", r.Path)
+			}
+			failed = true
+		default:
+			return nil, fmt.Errorf("invalid peer quarantine status %q for %q", r.Status, r.Path)
+		}
+	}
+	if err != nil && !failed {
+		return nil, err
+	}
+	return results, nil
+}
+
+func compareAppendFolders(local, peer []AppendFolderPolicy) error {
+	type pair struct {
+		source, path string
+	}
+	localSet := make(map[pair]bool, len(local))
+	for _, f := range local {
+		localSet[pair{f.Source, f.Path}] = true
+	}
+	peerSet := make(map[pair]bool, len(peer))
+	for _, f := range peer {
+		peerSet[pair{f.Source, f.Path}] = true
+	}
+	var localOnly, peerOnly []string
+	for p := range localSet {
+		if !peerSet[p] {
+			localOnly = append(localOnly, fmt.Sprintf("%s=%q", p.source, p.path))
+		}
+	}
+	for p := range peerSet {
+		if !localSet[p] {
+			peerOnly = append(peerOnly, fmt.Sprintf("%s=%q", p.source, p.path))
+		}
+	}
+	if len(localOnly) == 0 && len(peerOnly) == 0 {
+		return nil
+	}
+	sort.Strings(localOnly)
+	sort.Strings(peerOnly)
+	var parts []string
+	if len(localOnly) > 0 {
+		parts = append(parts, "local only: "+strings.Join(localOnly, ", "))
+	}
+	if len(peerOnly) > 0 {
+		parts = append(parts, "peer only: "+strings.Join(peerOnly, ", "))
+	}
+	return fmt.Errorf("append-only folder policy mismatch (%s)", strings.Join(parts, "; "))
+}
+
+func (l *Library) withPeerPolicy(ctx context.Context) (*Library, recordPeer, error) {
+	peer, err := l.recordPeer()
+	if err != nil {
+		return nil, peer, err
+	}
+	scoped, err := l.withPeerProtections(ctx, peer)
+	if err != nil {
+		return nil, peer, err
+	}
+	return scoped, peer, nil
 }
 
 func (l *Library) withPeerProtections(ctx context.Context, peer recordPeer) (*Library, error) {
-	names, err := peer.ids(ctx, "")
+	resp, err := peer.ids(ctx, "")
 	if err != nil {
-		return nil, fmt.Errorf("read peer protected paths: %w", err)
+		return nil, fmt.Errorf("read peer policy: %w", err)
+	}
+	if err := compareAppendFolders(l.appendFolderPolicies(), resp.AppendFolders); err != nil {
+		return nil, err
 	}
 	scoped := *l
+	scoped.peerRoot = resp.Root
 	scoped.state = maps.Clone(l.state)
-	for name := range names {
+	for name := range resp.Paths {
 		scoped.state[comparisonKey(name)] = true
 	}
 	return &scoped, nil

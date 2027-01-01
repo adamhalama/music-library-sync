@@ -3,6 +3,7 @@ package librarysync
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -18,15 +19,36 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 )
 
-func libraryFixture(t *testing.T) (config.Config, *Library) {
+func canonicalPath(t *testing.T, p string) string {
 	t.Helper()
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(resolved)
+}
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	return canonicalPath(t, t.TempDir())
+}
+
+func baseLocalConfig(t *testing.T) config.Config {
+	t.Helper()
+	root := canonicalTempDir(t)
 	cfg := config.DefaultConfig()
-	cfg.Defaults.StateDir = t.TempDir()
-	cfg.LibrarySync = &config.LibrarySyncConfig{Root: t.TempDir(), Peer: config.LibraryPeer{Root: t.TempDir()}}
+	cfg.Defaults.StateDir = canonicalTempDir(t)
+	cfg.LibrarySync = &config.LibrarySyncConfig{Root: root, Peer: config.LibraryPeer{Root: canonicalTempDir(t)}}
 	cfg.Sources = []config.Source{{
 		ID: "archive", Type: config.SourceTypeSoundCloud, Adapter: config.AdapterSpec{Kind: "scdl"}, URL: "https://soundcloud.com/example/sets/fixture", StateFile: "archive.sync.scdl", TargetDir: filepath.Join(cfg.LibrarySync.Root, "archive"),
 		Sync: config.SyncPolicy{AppendOnly: true},
 	}}
+	return cfg
+}
+
+func libraryFixture(t *testing.T) (config.Config, *Library) {
+	t.Helper()
+	cfg, _ := recordPair(t)
 	library, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +82,10 @@ func assertMissing(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("%q should be absent, got %v", path, err)
 	}
+}
+
+func sumBytes(data []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 func TestPathMapping(t *testing.T) {
@@ -125,7 +151,7 @@ func TestStatusExplainsOneSidedFilesAndVariants(t *testing.T) {
 		".stignore", ".DS_Store", "folder/._track", "x.part", "x.partial", "x.tmp", "x.ytdl"} {
 		putFile(t, peer, name, "ignored")
 	}
-	status, err := library.Status(context.Background())
+	status, err := library.Status(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,8 +172,7 @@ func TestStatusExplainsOneSidedFilesAndVariants(t *testing.T) {
 
 type recordedFS struct {
 	filesystem
-	beforeDelete func(string) error
-	beforeCheck  func() error
+	beforeCheck func() error
 }
 
 func (f recordedFS) Check(ctx context.Context) error {
@@ -157,13 +182,6 @@ func (f recordedFS) Check(ctx context.Context) error {
 		}
 	}
 	return f.filesystem.Check(ctx)
-}
-
-func (f recordedFS) Delete(ctx context.Context, path string, planned *File) error {
-	if err := f.beforeDelete(path); err != nil {
-		return err
-	}
-	return f.filesystem.Delete(ctx, path, planned)
 }
 
 func TestDeleteOrderAndPartialFailure(t *testing.T) {
@@ -176,27 +194,16 @@ func TestDeleteOrderAndPartialFailure(t *testing.T) {
 	}
 	putFile(t, local, "only-local.mp3", "local")
 	putFile(t, peer, "only-peer.mp3", "peer")
+
 	var calls []string
 	online := true
-	library.local = recordedFS{filesystem: library.local, beforeDelete: func(path string) error {
-		calls = append(calls, "local:"+path)
-		if path == "local-fails.mp3" {
-			return errors.New("local denied")
-		}
-		return nil
-	}}
 	library.peer = recordedFS{filesystem: library.peer, beforeCheck: func() error {
 		if !online {
 			return errors.New("peer offline")
 		}
 		return nil
-	}, beforeDelete: func(path string) error {
-		calls = append(calls, "peer:"+path)
-		if path == "peer-fails.mp3" {
-			return errors.New("peer denied")
-		}
-		return nil
 	}}
+
 	ctx := context.Background()
 	plan, err := library.PlanDelete(ctx, []string{filepath.Join(local, "both.mp3"), "peer-fails.mp3", "local-fails.mp3", "./only-local.mp3", "only-peer.mp3"})
 	if err != nil {
@@ -207,10 +214,31 @@ func TestDeleteOrderAndPartialFailure(t *testing.T) {
 		t.Fatalf("offline peer allowed deletes: %v, %v", err, calls)
 	}
 	online = true
+
+	peerCanonical := canonicalPath(t, peer)
+	prevHook := quarantineHookBeforeRename
+	t.Cleanup(func() { quarantineHookBeforeRename = prevHook })
+	quarantineHookBeforeRename = func(root, rel string) {
+		side := "local"
+		if root == peerCanonical {
+			side = "peer"
+		}
+		calls = append(calls, side+":"+rel)
+		if side == "peer" && rel == "peer-fails.mp3" {
+			putFile(t, peer, rel, "changed-peer")
+		}
+		if side == "local" && rel == "local-fails.mp3" {
+			putFile(t, local, rel, "changed-local")
+		}
+	}
+
 	outcomes, err := library.ApplyDelete(ctx, plan)
-	if err == nil || len(outcomes) != 5 || !outcomes[0].PeerDeleted || !outcomes[0].LocalDeleted ||
-		outcomes[1].LocalDeleted || outcomes[1].PeerDeleted || outcomes[2].LocalDeleted || !outcomes[2].PeerDeleted ||
-		!outcomes[3].LocalDeleted || outcomes[3].PeerDeleted || outcomes[4].LocalDeleted || !outcomes[4].PeerDeleted {
+	if err == nil || len(outcomes) != 5 ||
+		outcomes[0].PeerStatus != quarantineStatusQuarantined || outcomes[0].LocalStatus != quarantineStatusQuarantined ||
+		outcomes[1].PeerStatus == quarantineStatusQuarantined || outcomes[1].LocalStatus != quarantineStatusKept ||
+		outcomes[2].PeerStatus != quarantineStatusQuarantined || outcomes[2].LocalStatus == quarantineStatusQuarantined ||
+		outcomes[3].PeerStatus != quarantineStatusAbsent || outcomes[3].LocalStatus != quarantineStatusQuarantined ||
+		outcomes[4].PeerStatus != quarantineStatusQuarantined || outcomes[4].LocalStatus != quarantineStatusAbsent {
 		t.Fatalf("outcomes = %+v, %v", outcomes, err)
 	}
 	want := []string{"peer:both.mp3", "local:both.mp3", "peer:peer-fails.mp3", "peer:local-fails.mp3", "local:local-fails.mp3", "local:only-local.mp3", "peer:only-peer.mp3"}
@@ -219,6 +247,18 @@ func TestDeleteOrderAndPartialFailure(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(local, "peer-fails.mp3")); got != "original" {
 		t.Fatal(got)
+	}
+	if got := readFile(t, filepath.Join(local, "local-fails.mp3")); got != "changed-local" {
+		t.Fatal(got)
+	}
+	if got := readFile(t, filepath.Join(peer, "peer-fails.mp3")); got != "changed-peer" {
+		t.Fatal(got)
+	}
+	if outcomes[0].LocalQuarantine == "" || readFile(t, outcomes[0].LocalQuarantine) != "original" {
+		t.Fatalf("local quarantine missing: %+v", outcomes[0])
+	}
+	if outcomes[0].PeerQuarantine == "" || readFile(t, outcomes[0].PeerQuarantine) != "original" {
+		t.Fatalf("peer quarantine missing: %+v", outcomes[0])
 	}
 }
 
@@ -250,13 +290,13 @@ func TestDeleteRefusesProtectedPathsAndChangedFiles(t *testing.T) {
 	}
 	putFile(t, local, "safe.mp3", "changed after prompt")
 	outcomes, err := library.ApplyDelete(ctx, plan)
-	if err == nil || outcomes[0].PeerDeleted || outcomes[0].LocalDeleted {
+	if err == nil || outcomes[0].PeerStatus == quarantineStatusQuarantined || outcomes[0].LocalStatus == quarantineStatusQuarantined {
 		t.Fatalf("modified file was not preserved: %+v %v", outcomes, err)
 	}
 }
 
 func TestAppendOnlyTargetUsesDiskSpelling(t *testing.T) {
-	cfg, _ := libraryFixture(t)
+	cfg, peerCfg := recordPair(t)
 	parent := cfg.LibrarySync.Root
 	cfg.LibrarySync.Root = filepath.Join(parent, "Music")
 	const track = "Archive/Live/track.mp3"
@@ -268,12 +308,17 @@ func TestAppendOnlyTargetUsesDiskSpelling(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Sources[0].TargetDir = target
+	peerCfg.Sources[0].TargetDir = filepath.Join(peerCfg.LibrarySync.Root, "Archive", "Live")
+	if err := os.MkdirAll(peerCfg.Sources[0].TargetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePeerConfig(t, cfg.LibrarySync.Peer.UDLConfig, peerCfg)
 	library, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	status, err := library.Status(ctx)
+	status, err := library.Status(ctx, false)
 	if err != nil || !reflect.DeepEqual(status.AppendFolders, []string{"Archive/Live"}) ||
 		!reflect.DeepEqual(status.AppendLocalOnly, []string{track}) {
 		t.Fatalf("status = %+v, %v", status, err)
@@ -301,7 +346,7 @@ func TestDeleteRequiresExactLocalSpelling(t *testing.T) {
 				t.Fatalf("plan = %+v, %v", plan, err)
 			}
 			outcomes, err := library.ApplyDelete(ctx, plan)
-			if err != nil || outcomes[0].LocalDeleted || !outcomes[0].PeerDeleted {
+			if err != nil || outcomes[0].LocalStatus != quarantineStatusAbsent || outcomes[0].PeerStatus != quarantineStatusQuarantined {
 				t.Fatalf("outcomes = %+v, %v", outcomes, err)
 			}
 			assertMissing(t, peerFile)
@@ -324,21 +369,31 @@ func TestDeletePreservesReplacementDuringPeerDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	library.peer = recordedFS{filesystem: library.peer, beforeDelete: func(string) error {
-		return os.Rename(replacement, local)
-	}}
+	peerCanonical := canonicalPath(t, cfg.LibrarySync.Peer.Root)
+	prevHook := quarantineHookBeforeRename
+	t.Cleanup(func() { quarantineHookBeforeRename = prevHook })
+	quarantineHookBeforeRename = func(root, rel string) {
+		if root == peerCanonical && rel == name {
+			if err := os.Rename(replacement, local); err != nil {
+				t.Errorf("replace local file: %v", err)
+			}
+		}
+	}
 	ctx := context.Background()
 	plan, err := library.PlanDelete(ctx, []string{name})
 	if err != nil {
 		t.Fatal(err)
 	}
 	outcomes, err := library.ApplyDelete(ctx, plan)
-	if err == nil || outcomes[0].LocalDeleted || !outcomes[0].PeerDeleted || !strings.Contains(outcomes[0].Error, "changed") {
+	if err == nil || outcomes[0].LocalStatus == quarantineStatusQuarantined || outcomes[0].PeerStatus != quarantineStatusQuarantined || outcomes[0].LocalQuarantine == "" {
 		t.Fatalf("outcomes = %+v, %v", outcomes, err)
 	}
 	assertMissing(t, peer)
 	if got := readFile(t, local); got != "replaced" {
 		t.Fatalf("replacement bytes = %q", got)
+	}
+	if got := readFile(t, outcomes[0].LocalQuarantine); got != "replaced" {
+		t.Fatalf("quarantine copy bytes = %q", got)
 	}
 }
 
@@ -362,8 +417,8 @@ func TestAppendOnlyProviderIDsUseRecordedPaths(t *testing.T) {
 	putFile(t, cfg.Defaults.StateDir, "archive.sync.scdl", fmt.Sprintf("soundcloud 101 %s\nsoundcloud 102 relative.mp3\n", absolute))
 	got, err := AppendOnlyIDs(cfg, "archive")
 	want := map[string]ProviderMapping{"archive/absolute.mp3": {ProviderID: "101"}, "archive/relative.mp3": {ProviderID: "102"}}
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("provider IDs = %v, %v", got, err)
+	if err != nil || got.Version != PolicyVersion || !reflect.DeepEqual(got.Paths, want) {
+		t.Fatalf("provider IDs = %+v, %v", got, err)
 	}
 }
 
@@ -395,13 +450,13 @@ func TestAppendSyncPreservesExistingFiles(t *testing.T) {
 
 	ctx := context.Background()
 	dryRun, err := library.SyncAppendOnly(ctx, "archive", true)
-	if err != nil || dryRun.WouldCopy != 2 || dryRun.Copied != 0 || dryRun.Renamed != 1 || dryRun.Collisions != 1 || dryRun.AlreadyPresent != 1 {
+	if err != nil || dryRun.WouldCopy != 2 || dryRun.Copied != 0 || dryRun.Renamed != 1 || dryRun.Collisions != 1 || dryRun.Unmapped != 1 || dryRun.AlreadyPresent != 0 {
 		t.Fatalf("dry run = %+v, %v", dryRun, err)
 	}
 	assertMissing(t, filepath.Join(peer, "archive/from-local.mp3"))
 	assertMissing(t, filepath.Join(local, "archive/nested/from-peer.mp3"))
 	report, err := library.SyncAppendOnly(ctx, "archive", false)
-	if err != nil || report.Copied != 2 || report.Renamed != 1 || report.Collisions != 1 || report.AlreadyPresent != 1 {
+	if err != nil || report.Copied != 2 || report.Renamed != 1 || report.Collisions != 1 || report.Unmapped != 1 || report.AlreadyPresent != 0 || report.Unrecorded != 1 {
 		t.Fatalf("sync = %+v, %v", report, err)
 	}
 	for _, item := range report.Items {
@@ -433,52 +488,43 @@ func TestAppendSyncPreservesExistingFiles(t *testing.T) {
 	}
 }
 
-type badStageFS struct{ filesystem }
-
-func (f badStageFS) Hash(context.Context, string) (string, error) { return "corrupt", nil }
-
 func TestAppendOnlyFailedVerificationCleansStaging(t *testing.T) {
-	cfg, _ := recordPair(t)
-	library := fixtureLibrary(t, cfg)
-	putFile(t, cfg.LibrarySync.Root, "archive/new.mp3", "track")
-	library.peer = badStageFS{library.peer}
-	if _, err := library.SyncAppendOnly(context.Background(), "", false); err == nil || !strings.Contains(err.Error(), "SHA-256 verification") {
+	_, peerCfg := recordPair(t)
+	req := ReceiveRequest{
+		RelativePath: "archive/new.mp3",
+		SHA256:       strings.Repeat("0", 64),
+		Size:         5,
+		ProviderID:   "123",
+	}
+	if _, err := ReceiveAppendOnly(context.Background(), peerCfg, "archive", req, strings.NewReader("track")); err == nil || !strings.Contains(err.Error(), "SHA-256 verification") {
 		t.Fatalf("expected verification failure, got %v", err)
 	}
-	assertMissing(t, filepath.Join(cfg.LibrarySync.Peer.Root, "archive/new.mp3"))
-	files, err := os.ReadDir(filepath.Join(cfg.LibrarySync.Peer.Root, "archive"))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("stage was not removed: %v, %v", files, err)
+	assertMissing(t, filepath.Join(peerCfg.LibrarySync.Root, "archive/new.mp3"))
+	files, err := os.ReadDir(filepath.Join(peerCfg.LibrarySync.Root, "archive"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
-}
-
-type concurrentTargetFS struct {
-	filesystem
-	beforePublish func()
-}
-
-func (f concurrentTargetFS) Link(ctx context.Context, from, to string) error {
-	f.beforePublish()
-	return f.filesystem.Link(ctx, from, to)
+	if len(files) != 0 {
+		t.Fatalf("stage was not removed: %v", files)
+	}
 }
 
 func TestAppendPublishingNeverClobbersConcurrentFile(t *testing.T) {
-	cfg, _ := recordPair(t)
-	library := fixtureLibrary(t, cfg)
-	putFile(t, cfg.LibrarySync.Root, "archive/new.mp3", "incoming")
-	var target string
-	var original os.FileInfo
-	library.peer = concurrentTargetFS{filesystem: library.peer, beforePublish: func() {
-		target = putFile(t, cfg.LibrarySync.Peer.Root, "archive/new.mp3", "concurrent")
-		var err error
-		original, err = os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}}
-	report, err := library.SyncAppendOnly(context.Background(), "", false)
-	if err == nil || report.Copied != 0 || target == "" {
-		t.Fatalf("expected no-clobber publication to fail: %+v, %v", report, err)
+	_, peerCfg := recordPair(t)
+	target := putFile(t, peerCfg.LibrarySync.Root, "archive/new.mp3", "concurrent")
+	original, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ReceiveRequest{
+		RelativePath: "archive/new.mp3",
+		SHA256:       sumBytes([]byte("incoming")),
+		Size:         int64(len("incoming")),
+		ProviderID:   "123",
+	}
+	_, err = ReceiveAppendOnly(context.Background(), peerCfg, "archive", req, strings.NewReader("incoming"))
+	if !errors.Is(err, errCollision) {
+		t.Fatalf("expected collision error, got %v", err)
 	}
 	current, err := os.Stat(target)
 	if err != nil || !os.SameFile(original, current) || !current.ModTime().Equal(original.ModTime()) || readFile(t, target) != "concurrent" {
@@ -502,12 +548,16 @@ func TestShellQuoteRoundTrip(t *testing.T) {
 func TestSSHUsesOneQuotedCommandAndNULTuples(t *testing.T) {
 	root := "/srv/music user/' root"
 	path := "nested/quote' \n space.mp3"
-	s := sshFS{host: "server", root: root, run: func(_ context.Context, args []string, in io.Reader, out io.Writer) error {
-		if len(args) != 5 || !reflect.DeepEqual(args[:4], []string{"-o", "BatchMode=yes", "server", "--"}) || in != nil {
+	wantBase := sshBaseArgs("server")
+	s := sshFS{host: "server", root: root, run: func(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("SSH call missing deadline")
+		}
+		if len(args) != len(wantBase)+1 || !reflect.DeepEqual(args[:len(wantBase)], wantBase) || in != nil {
 			t.Fatalf("SSH invocation: %q, stdin = %v", args, in)
 		}
-		if !strings.HasSuffix(args[4], " sh "+shellQuote(root)+" "+shellQuote(path)) {
-			t.Fatalf("unquoted SSH command: %s", args[4])
+		if !strings.HasSuffix(args[len(wantBase)], " sh "+shellQuote(root)+" "+shellQuote(path)) {
+			t.Fatalf("unquoted SSH command: %s", args[len(wantBase)])
 		}
 		_, err := io.WriteString(out, "\x0042\x00123.1234567890\x00")
 		return err
@@ -534,13 +584,13 @@ func TestSSHResolvesNewlineTerminatedPaths(t *testing.T) {
 	}
 	var output bytes.Buffer
 	s := sshFS{"server", root, func(ctx context.Context, args []string, _ io.Reader, out io.Writer) error {
-		cmd := exec.CommandContext(ctx, "sh", "-c", args[4])
+		cmd := exec.CommandContext(ctx, "sh", "-c", args[len(args)-1])
 		cmd.Stdin, cmd.Stdout = nil, out
 		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		return cmd.Run()
 	}}
 	rel := "nested/track' name\n\n"
-	err := s.command(context.Background(), `resolve "$1" && printf '%s' "$resolved"`, nil, &output, rel)
+	err := s.command(context.Background(), sshSmallTimeout, `resolve "$1" && printf '%s' "$resolved"`, nil, &output, rel)
 	if err != nil || output.String() != root+"/"+rel {
 		t.Fatalf("remote path = %q, %v", output.String(), err)
 	}
@@ -555,7 +605,7 @@ func TestSSHFileOperationsWithGNUCoreutils(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := sshFS{"server", root, func(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
-		cmd := exec.CommandContext(ctx, "sh", "-c", args[4])
+		cmd := exec.CommandContext(ctx, "sh", "-c", args[len(args)-1])
 		cmd.Stdin, cmd.Stdout = in, out
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
@@ -565,46 +615,33 @@ func TestSSHFileOperationsWithGNUCoreutils(t *testing.T) {
 		return nil
 	}}
 	ctx := context.Background()
-	stage := "folder/.udl-stage-transfer-test"
-	from := stage + "/payload"
 	final := "folder/new' music\n"
-	if err := s.Mkdir(ctx, "folder", true); err != nil {
+	second := "folder/second song.mp3"
+	putFile(t, root, final, "music")
+	putFile(t, root, second, "second")
+	if err := s.Check(ctx); err != nil {
 		t.Fatal(err)
-	}
-	if err := s.Mkdir(ctx, stage, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Write(ctx, from, strings.NewReader("music")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Link(ctx, from, final); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Link(ctx, from, "folder"); err == nil {
-		t.Fatal("link followed an existing directory")
-	}
-	if err := s.Link(ctx, from, final); err == nil {
-		t.Fatal("link clobbered an existing file")
 	}
 	var out bytes.Buffer
 	if err := s.Read(ctx, final, &out); err != nil || out.String() != "music" {
 		t.Fatalf("%q, %v", out.String(), err)
 	}
-	if sum, err := s.Hash(ctx, final); err != nil || len(sum) != 64 {
+	sum, err := s.Hash(ctx, final)
+	if err != nil || sum != sumBytes([]byte("music")) {
 		t.Fatalf("%s, %v", sum, err)
 	}
+	hashes, errs, err := s.HashMany(ctx, []string{final, second})
+	if err != nil || len(errs) != 0 || hashes[final] != sumBytes([]byte("music")) || hashes[second] != sumBytes([]byte("second")) {
+		t.Fatalf("HashMany = %v, %v, %v", hashes, errs, err)
+	}
 	files, err := s.List(ctx, ".")
-	if err != nil || len(files) != 1 || files[0].Path != final {
+	if err != nil || len(files) != 2 {
 		t.Fatalf("%+v, %v", files, err)
 	}
-	if err := s.RemoveStage(ctx, stage); err != nil {
-		t.Fatal(err)
+	if _, err := s.DeleteStat(ctx, "folder"); !errors.Is(err, errNotRegular) {
+		t.Fatalf("expected errNotRegular for directory, got %v", err)
 	}
-	if err := s.Delete(ctx, "folder", nil); err == nil {
-		t.Fatal("deleted directory")
+	if st, err := s.DeleteStat(ctx, final); err != nil || st == nil || st.Size != 5 {
+		t.Fatalf("DeleteStat = %+v, %v", st, err)
 	}
-	if err := s.Delete(ctx, final, nil); err != nil {
-		t.Fatal(err)
-	}
-	assertMissing(t, filepath.Join(root, final))
 }

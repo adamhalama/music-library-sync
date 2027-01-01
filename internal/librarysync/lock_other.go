@@ -20,3 +20,5 @@ func unlinkFile(string) error {
 }
 
 func multipleLinks(os.FileInfo) bool { return true }
+
+func fileInode(os.FileInfo) uint64 { return 0 }

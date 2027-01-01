@@ -8,14 +8,17 @@ source "$script_dir/common.sh"
 
 usage() {
     cat <<'USAGE'
-Usage: configure-folder.sh --root DIR --peer-device ID [--peer-address ADDR]
-       [--append-only REL]... [--state-dir DIR] [--rekordbox-dir DIR]
-       [--home SYNCTHING_HOME] [--replace-ignore] [--dry-run]
+Usage: configure-folder.sh --root DIR --peer-device ID --udl-config FILE
+       [--udl BIN] [--peer-address ADDR] [--state-dir DIR]
+       [--rekordbox-dir DIR] [--home SYNCTHING_HOME] [--replace-ignore]
+       [--dry-run]
 USAGE
 }
 
 root=
 peer=
+udl_config=
+udl_bin=udl
 address=
 state_dir=${XDG_STATE_HOME:-"$HOME/.local/state"}/udl
 rekordbox_dir="$HOME/Library/Pioneer/rekordbox"
@@ -26,13 +29,14 @@ replace_ignore=false
 dry_run=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --root|--peer-device|--peer-address|--append-only|--state-dir|--rekordbox-dir|--home)
+        --root|--peer-device|--udl-config|--udl|--peer-address|--state-dir|--rekordbox-dir|--home)
             [ "$#" -gt 1 ] && [ -n "$2" ] && [[ $2 != --* ]] || die "$1 requires a value"
             case "$1" in
                 --root) root=$2 ;;
                 --peer-device) peer=$2 ;;
+                --udl-config) udl_config=$2 ;;
+                --udl) udl_bin=$2 ;;
                 --peer-address) address=$2 ;;
-                --append-only) append_ignore_pattern "$2" ;;
                 --state-dir) state_dir=$2 ;;
                 --rekordbox-dir) rekordbox_dir=$2 ;;
                 --home) home_args=(--home "$2") ;;
@@ -44,8 +48,8 @@ while [ "$#" -gt 0 ]; do
         *) usage >&2; die "unknown argument $1" ;;
     esac
 done
-[ -n "$root" ] && [ -n "$peer" ] || { usage >&2; exit 1; }
-[[ $peer =~ ^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$ ]] || die "invalid peer device ID format"
+[ -n "$root" ] && [ -n "$peer" ] && [ -n "$udl_config" ] || { usage >&2; exit 1; }
+validate_device_id "$peer"
 
 root=$(python3 - "$root" "$state_dir" "$rekordbox_dir" <<'PY'
 import os
@@ -71,6 +75,7 @@ for name, raw in zip(("UDL state", "Rekordbox"), sys.argv[2:]):
 print(os.fspath(root))
 PY
 )
+load_append_folders "$udl_bin" "$udl_config" "$root"
 validate_append_folders
 ignore="$root/.stignore"
 if [ -L "$ignore" ] || { [ -e "$ignore" ] && [ ! -f "$ignore" ]; }; then

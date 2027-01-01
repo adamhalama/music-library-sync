@@ -74,23 +74,33 @@ func TestLibraryProtectsRecordTargets(t *testing.T) {
 				putFile(t, root, name, "soundcloud 1 song.mp3\n")
 			}
 			ctx := context.Background()
-			cfg.Sources[0].Sync.AppendOnly = false // Exercise protection independently of the folder guard.
+			// Exercise protection independently of the folder guard (matching peer policy).
+			peerCfg, err := config.LoadSingleFile(cfg.LibrarySync.Peer.UDLConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Sources[0].Sync.AppendOnly = false
+			peerCfg.Sources[0].Sync.AppendOnly = false
+			writePeerConfig(t, cfg.LibrarySync.Peer.UDLConfig, peerCfg)
 			l := fixtureLibrary(t, cfg)
 			if _, err := l.PlanDelete(ctx, []string{name}); err == nil || !strings.Contains(err.Error(), "protected library path") {
 				t.Errorf("delete protection: %v", err)
 			}
-			if status, err := l.Status(ctx); err != nil || status.Changed() {
+			if status, err := l.Status(ctx, false); err != nil || status.Changed() {
 				t.Errorf("status: %+v, %v", status, err)
 			}
 			cfg.Sources[0].Sync.AppendOnly = true
+			peerCfg.Sources[0].Sync.AppendOnly = true
+			writePeerConfig(t, cfg.LibrarySync.Peer.UDLConfig, peerCfg)
 			l = fixtureLibrary(t, cfg)
 			if report, err := l.SyncAppendOnly(ctx, "", false); err != nil || len(report.Items) != 0 {
 				t.Errorf("local record transferred: %+v, %v", report, err)
 			}
 			assertMissing(t, filepath.Join(peer, name))
 			putFile(t, peer, name, "different peer bytes")
-			if status, err := l.Status(ctx); err != nil || status.Changed() {
-				t.Errorf("append status: %+v, %v", status, err)
+			if status, err := l.Status(ctx, false); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
+				len(status.AppendLocalOnly) != 0 || len(status.AppendPeerOnly) != 0 || len(status.SizeDifferences) != 0 {
+				t.Errorf("append status leaked protected record: %+v, %v", status, err)
 			}
 			if report, err := l.SyncAppendOnly(ctx, "", false); err != nil || len(report.Items) != 0 {
 				t.Errorf("peer record included: %+v, %v", report, err)
@@ -106,8 +116,9 @@ func TestLibraryProtectsMissingRecordTargetFromPeer(t *testing.T) {
 	linkFixture(t, target, filepath.Join(cfg.Defaults.StateDir, cfg.Sources[0].StateFile))
 	putFile(t, cfg.LibrarySync.Peer.Root, name, "peer file")
 	l := fixtureLibrary(t, cfg)
-	if status, err := l.Status(context.Background()); err != nil || status.Changed() {
-		t.Errorf("status: %+v, %v", status, err)
+	if status, err := l.Status(context.Background(), false); err != nil || len(status.LocalOnly) != 0 || len(status.PeerOnly) != 0 ||
+		len(status.AppendLocalOnly) != 0 || len(status.AppendPeerOnly) != 0 || len(status.SizeDifferences) != 0 {
+		t.Errorf("status leaked protected record: %+v, %v", status, err)
 	}
 	if report, err := l.SyncAppendOnly(context.Background(), "", false); err != nil || len(report.Items) != 0 {
 		t.Errorf("transfer: %+v, %v", report, err)
@@ -115,11 +126,21 @@ func TestLibraryProtectsMissingRecordTargetFromPeer(t *testing.T) {
 	assertMissing(t, target)
 }
 
+func writePeerConfig(t *testing.T, path string, cfg config.Config) {
+	t.Helper()
+	body, err := config.MarshalCanonical(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func recordPair(t *testing.T) (config.Config, config.Config) {
 	t.Helper()
-	local, _ := libraryFixture(t)
-	peer, _ := libraryFixture(t)
-	peer.LibrarySync.Peer = config.LibraryPeer{}
+	local := baseLocalConfig(t)
+	peer := baseLocalConfig(t)
 	local.LibrarySync.Peer.Root = peer.LibrarySync.Root
 	body, err := config.MarshalCanonical(peer)
 	if err != nil {
@@ -229,18 +250,29 @@ func TestAppendRecordBothDirections(t *testing.T) {
 }
 
 func TestAppendRecordAmbiguousAndMissing(t *testing.T) {
-	for _, tc := range []struct{ rows, reason string }{
-		{"soundcloud 123 nested/new song.mp3\nsoundcloud 456 nested/new song.mp3\n", "ambiguous"},
-		{"soundcloud 123 nested/new song.mp3\nsoundcloud 123 renamed.mp3\n", "ambiguous"},
-		{"soundcloud 123 nested/New song.mp3\n", "no id"},
-		{"", "no id"},
+	for _, tc := range []struct {
+		rows     string
+		reason   string
+		conflict bool
+	}{
+		{"soundcloud 123 nested/new song.mp3\nsoundcloud 456 nested/new song.mp3\n", "ambiguous", true},
+		{"soundcloud 123 nested/new song.mp3\nsoundcloud 123 renamed.mp3\n", "ambiguous", true},
+		{"soundcloud 123 nested/New song.mp3\n", "no id", false},
+		{"", "no id", false},
 	} {
 		local, peer := recordPair(t)
 		putFile(t, local.LibrarySync.Root, trackName, "music")
 		putFile(t, local.Defaults.StateDir, local.Sources[0].StateFile, tc.rows)
 		report, err := fixtureLibrary(t, local).SyncAppendOnly(context.Background(), "", false)
-		if err != nil || report.Copied != 1 || report.Unrecorded != 1 || report.Items[0].IDNotRecorded != tc.reason {
-			t.Fatalf("rows %q: %+v %v", tc.rows, report, err)
+		if tc.conflict {
+			if err != nil || report.Copied != 0 || report.RecordConflicts != 1 || !strings.Contains(report.Items[0].Error, tc.reason) {
+				t.Fatalf("rows %q: %+v %v", tc.rows, report, err)
+			}
+			assertMissing(t, filepath.Join(peer.LibrarySync.Root, trackName))
+		} else {
+			if err != nil || report.Copied != 1 || report.Unrecorded != 1 || report.Items[0].IDNotRecorded != tc.reason {
+				t.Fatalf("rows %q: %+v %v", tc.rows, report, err)
+			}
 		}
 		state, archive := recordPaths(peer)
 		assertMissing(t, state)
@@ -377,7 +409,9 @@ func TestConfiguredPeerRecordTargets(t *testing.T) {
 	if _, err := l.PlanDelete(ctx, []string{"ordinary/metadata"}); err == nil || !strings.Contains(err.Error(), "protected library path") {
 		t.Errorf("peer deletion plan: %v", err)
 	}
-	if got, err := l.Status(ctx); err != nil || got.Changed() {
+	if got, err := l.Status(ctx, false); err != nil || len(got.LocalOnly) != 0 || len(got.PeerOnly) != 0 ||
+		len(got.AppendLocalOnly) != 0 || len(got.AppendPeerOnly) != 0 || len(got.SizeDifferences) != 0 ||
+		len(got.Problems) != 1 || got.Problems[0].Kind != kindMissingFile || got.Problems[0].Path != "archive/old.mp3" {
 		t.Errorf("peer status: %+v %v", got, err)
 	}
 	if got, err := l.SyncAppendOnly(ctx, "", true); err != nil || got.WouldCopy != 0 {

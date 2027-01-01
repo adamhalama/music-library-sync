@@ -1,13 +1,15 @@
 package librarysync
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,22 +32,18 @@ type ScanResult struct {
 }
 
 type Scanner struct {
-	settings      config.LibrarySyncConfig
-	appendFolders []string
-	poll          time.Duration
-	settle        time.Duration
+	settings config.LibrarySyncConfig
+	poll     time.Duration
+	settle   time.Duration
 }
 
-func NewScanner(cfg config.Config, options ScanOptions) (Scanner, error) {
+func NewScanner(cfg config.Config, _ ScanOptions) (Scanner, error) {
 	settings, err := config.ResolveLibrarySync(cfg)
 	if err != nil {
 		return Scanner{}, err
 	}
 	if settings.Root == "" || settings.Navidrome.ScanLock == "" || settings.Navidrome.URL == "" || settings.Navidrome.Username == "" {
 		return Scanner{}, fmt.Errorf("library_sync.root and navidrome.scan_lock, url, and username must be set")
-	}
-	if (options.WaitSettled || options.IfChanged) && (settings.Syncthing.APIURL == "" || settings.Syncthing.FolderID == "") {
-		return Scanner{}, fmt.Errorf("library_sync.syncthing.api_url and folder_id must be set")
 	}
 	settings.Root, err = fileops.ResolveSymlinks(settings.Root)
 	if err != nil {
@@ -55,17 +53,7 @@ func NewScanner(cfg config.Config, options ScanOptions) (Scanner, error) {
 	if settle == 0 {
 		settle = time.Minute
 	}
-	scanner := Scanner{settings: settings, poll: time.Second, settle: settle}
-	for _, source := range cfg.Sources {
-		folder, err := appendOnlyPath(settings.Root, source)
-		if err != nil {
-			return Scanner{}, err
-		}
-		if folder != "" {
-			scanner.appendFolders = append(scanner.appendFolders, folder)
-		}
-	}
-	return scanner, nil
+	return Scanner{settings: settings, poll: time.Second, settle: settle}, nil
 }
 
 func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, error) {
@@ -75,123 +63,203 @@ func (s Scanner) Run(ctx context.Context, options ScanOptions) (ScanResult, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	lockPath := s.settings.Navidrome.ScanLock
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return ScanResult{}, fmt.Errorf("create scan lock directory: %w", err)
-	}
-	lock, err := openScanLock(lockPath)
+	skipped, err := s.run(ctx, options)
 	if err != nil {
-		return ScanResult{}, fmt.Errorf("open scan lock: %w", err)
-	}
-	defer lock.Close()
-	if info, err := lock.Stat(); err != nil || !info.Mode().IsRegular() {
-		return ScanResult{}, fmt.Errorf("scan lock %q must be a regular file", lockPath)
-	}
-	if err := waitLock(ctx, lock, options.OnWait); err != nil {
 		return ScanResult{}, err
 	}
+	// Syncthing never delays a scan. Report a stall even when nothing changed.
+	return ScanResult{Skipped: skipped, Warning: s.syncthingWarning(ctx)}, nil
+}
 
-	var current *syncthingStatus
-	var result ScanResult
-	switch {
-	case options.WaitSettled:
-		current, err = s.waitSettled(ctx)
-	case options.IfChanged:
-		current, err = s.syncthing(ctx)
-	case s.settings.Syncthing.FolderID != "" && s.settings.Syncthing.APIURL != "":
-		current, err = s.syncthing(ctx)
-		if err != nil {
-			result.Warning = "could not read Syncthing sequence for this scan: " + err.Error()
-			err = nil
+func (s Scanner) run(ctx context.Context, options ScanOptions) (skipped bool, err error) {
+	marker := s.settings.Navidrome.ScanLock + ".sequence"
+	var stamp string
+	if options.IfChanged {
+		if stamp, err = s.fingerprint(ctx); err != nil {
+			return false, err
+		}
+		if saved, err := readScanMarker(marker); err != nil || saved == stamp {
+			return err == nil, err
 		}
 	}
-	if err != nil {
-		return result, err
+	for {
+		if options.WaitSettled {
+			if stamp, err = s.waitSettled(ctx, stamp); err != nil {
+				return false, err
+			}
+		}
+		current, skipped, err := s.lockedScan(ctx, options, marker, stamp)
+		if err != nil || skipped || current == stamp || !options.WaitSettled {
+			return skipped, err
+		}
+		// The library changed while waiting for the lock. Settle again.
+		stamp = current
 	}
-	marker := lockPath + ".sequence"
-	var stamp string
-	if current != nil {
-		stamp, err = s.scanStamp(ctx, *current.Sequence)
-		if err != nil {
-			return result, fmt.Errorf("fingerprint append-only folders: %w", err)
+}
+
+// lockedScan holds the lock only while it rechecks and scans. With WaitSettled
+// it returns a different fingerprint, without scanning, if settled is stale.
+func (s Scanner) lockedScan(ctx context.Context, options ScanOptions, marker, settled string) (current string, skipped bool, err error) {
+	lock, err := acquireScanLock(ctx, s.settings.Navidrome.ScanLock, options.OnWait)
+	if err != nil {
+		return "", false, err
+	}
+	defer lock.Close()
+	if options.IfChanged || options.WaitSettled {
+		if current, err = s.fingerprint(ctx); err != nil {
+			return "", false, err
 		}
 	}
 	if options.IfChanged {
-		payload, err := os.ReadFile(marker)
-		if err != nil && !os.IsNotExist(err) {
-			return result, fmt.Errorf("read scan change marker: %w", err)
+		if saved, err := readScanMarker(marker); err != nil || saved == current {
+			return current, err == nil, err
 		}
-		if strings.TrimSpace(string(payload)) == stamp {
-			result.Skipped = true
-			return result, nil
-		}
+	}
+	if options.WaitSettled && current != settled {
+		return current, false, nil
 	}
 	if err := s.scanNavidrome(ctx); err != nil {
-		return result, err
+		return current, false, err
 	}
-	if current != nil {
-		// Record the marker sampled before scanning. A change during the
-		// scan must remain eligible for the next run.
-		if err := recordScanStamp(marker, stamp); err != nil {
-			return result, fmt.Errorf("record scan change marker: %w", err)
+	if options.IfChanged {
+		// Record the fingerprint sampled before scanning. A change during
+		// the scan must remain eligible for the next run.
+		if err := recordScanStamp(marker, current); err != nil {
+			return current, false, fmt.Errorf("record scan change marker: %w", err)
 		}
 	}
-	return result, nil
+	return current, false, nil
 }
 
-func (s Scanner) scanStamp(ctx context.Context, sequence int64) (string, error) {
-	if len(s.appendFolders) == 0 {
-		return strconv.FormatInt(sequence, 10), nil
+func acquireScanLock(ctx context.Context, lockPath string, onWait func(string)) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create scan lock directory: %w", err)
 	}
-	var count, size int64
-	var newest time.Time
-	local := localFS{s.settings.Root}
-	for _, folder := range s.appendFolders {
-		start, err := local.path(folder)
+	lock, err := openScanLock(lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("open scan lock: %w", err)
+	}
+	if info, err := lock.Stat(); err != nil || !info.Mode().IsRegular() {
+		_ = lock.Close()
+		return nil, fmt.Errorf("scan lock %q must be a regular file", lockPath)
+	}
+	if err := waitLock(ctx, lock, onWait); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func (s Scanner) waitSettled(ctx context.Context, initial string) (string, error) {
+	previous := initial
+	var stableSince time.Time
+	if previous != "" {
+		stableSince = time.Now()
+	}
+	for {
+		if previous != "" {
+			if err := pause(ctx, s.poll); err != nil {
+				return "", fmt.Errorf("wait for library to settle: %w", err)
+			}
+		}
+		current, err := s.fingerprint(ctx)
 		if err != nil {
 			return "", err
 		}
-		err = filepath.WalkDir(start, func(_ string, entry fs.DirEntry, err error) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
+		now := time.Now()
+		switch {
+		case stableSince.IsZero() || current != previous:
+			previous = current
+			stableSince = now
+		case now.Sub(stableSince) >= s.settle:
+			return current, nil
+		}
+	}
+}
+
+type fingerprintEntry struct {
+	path    string
+	size    int64
+	modTime int64
+	inode   uint64
+}
+
+func (s Scanner) fingerprint(ctx context.Context) (string, error) {
+	root := s.settings.Root
+	var entries []fingerprintEntry
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if path == root {
 			if err != nil {
 				return err
 			}
-			if strings.HasPrefix(comparisonKey(entry.Name()), ".udl-") {
-				if entry.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !entry.Type().IsRegular() {
-				return nil
-			}
-			info, err := entry.Info()
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if info.Mode().IsRegular() {
-				count++
-				size += info.Size()
-				if info.ModTime().After(newest) {
-					newest = info.ModTime()
-				}
+			if !entry.IsDir() {
+				return fmt.Errorf("library root %q is not a directory", root)
 			}
 			return nil
-		})
-		if err != nil {
-			return "", err
 		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		rel = filepath.ToSlash(rel)
+		if ignoredPath(rel) {
+			if err == nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		entries = append(entries, fingerprintEntry{
+			path:    rel,
+			size:    info.Size(),
+			modTime: info.ModTime().UnixNano(),
+			inode:   fileInode(info),
+		})
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("fingerprint library: %w", err)
 	}
-	return fmt.Sprintf("%d %d %d %s", sequence, count, size, newest.UTC().Format(time.RFC3339Nano)), nil
+	slices.SortFunc(entries, func(a, b fingerprintEntry) int {
+		return cmp.Compare(a.path, b.path)
+	})
+	sum := sha256.New()
+	for _, entry := range entries {
+		fmt.Fprintf(sum, "%s\x00%d\x00%d\x00%d\x00", entry.path, entry.size, entry.modTime, entry.inode)
+	}
+	return fmt.Sprintf("%x", sum.Sum(nil)), nil
+}
+
+func readScanMarker(marker string) (string, error) {
+	payload, err := os.ReadFile(marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read scan change marker: %w", err)
+	}
+	return strings.TrimSpace(string(payload)), nil
 }
 
 func recordScanStamp(marker string, stamp string) error {
