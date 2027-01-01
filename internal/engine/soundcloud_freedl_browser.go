@@ -376,7 +376,7 @@ func (s *Syncer) stageBrowserDownload(ctx context.Context, sourceID, sourcePath,
 		return "", err
 	}
 	if err := applySoundCloudTrackMetadataFn(ctx, stagedPath, metadata); err != nil {
-		s.stageWarning(sourceID, fmt.Errorf("metadata tagging warning for %s: %w", name, err))
+		s.stageWarning(sourceID, fmt.Errorf("metadata tagging warning for %s: %s", name, metadata.redactError(err)))
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

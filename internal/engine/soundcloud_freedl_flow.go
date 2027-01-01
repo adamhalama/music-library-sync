@@ -209,7 +209,7 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 			continue
 		}
 		if metadataErr != nil {
-			failureMessage = fmt.Sprintf("[%s] free-download metadata lookup failed for %s: %v", source.ID, track.ID, metadataErr)
+			failureMessage = fmt.Sprintf("[%s] free-download metadata lookup failed for %s: %v", source.ID, track.ID, metadata.redactError(metadataErr))
 			break
 		}
 
@@ -263,13 +263,13 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 				PurchaseURL:   sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 				DownloadDir:   downloadsDir,
 				Stage:         "browser-launch",
-				Error:         openErr.Error(),
+				Error:         metadata.redactError(openErr),
 				Strategy:      "browser-handoff",
 			}
 			if appendErr := appendSoundCloudFreeDLStuckRecord(stuckLogPath, stuckRecord); appendErr == nil {
 				stuckLogCount++
 			}
-			failureMessage = fmt.Sprintf("[%s] browser launch failed for %s: %v", source.ID, track.ID, openErr)
+			failureMessage = fmt.Sprintf("[%s] browser launch failed for %s: %v", source.ID, track.ID, metadata.redactError(openErr))
 			failureDetails = map[string]any{
 				"purchase_url": sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 				"strategy":     "browser-handoff",
@@ -300,7 +300,7 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 					PurchaseURL:   sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 					DownloadDir:   downloadsDir,
 					Stage:         "browser-wait-timeout",
-					Error:         detectErr.Error(),
+					Error:         metadata.redactError(detectErr),
 					Strategy:      "browser-handoff",
 				}
 				if appendErr := appendSoundCloudFreeDLStuckRecord(stuckLogPath, stuckRecord); appendErr == nil {
@@ -326,7 +326,7 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 						"purchase_url":   sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 						"download_dir":   downloadsDir,
 						"strategy":       "browser-handoff",
-						"error":          detectErr.Error(),
+						"error":          metadata.redactError(detectErr),
 					},
 				})
 				continue
@@ -341,13 +341,13 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 				PurchaseURL:   sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 				DownloadDir:   downloadsDir,
 				Stage:         "browser-detect",
-				Error:         detectErr.Error(),
+				Error:         metadata.redactError(detectErr),
 				Strategy:      "browser-handoff",
 			}
 			if appendErr := appendSoundCloudFreeDLStuckRecord(stuckLogPath, stuckRecord); appendErr == nil {
 				stuckLogCount++
 			}
-			failureMessage = fmt.Sprintf("[%s] browser download failed for %s: %v", source.ID, track.ID, detectErr)
+			failureMessage = fmt.Sprintf("[%s] browser download failed for %s: %v", source.ID, track.ID, metadata.redactError(detectErr))
 			failureDetails = map[string]any{
 				"track_id":       track.ID,
 				"title":          metadata.Title,
@@ -379,13 +379,13 @@ func (s *Syncer) runSoundCloudFreeDownloadSource(
 				PurchaseURL:   sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 				DownloadDir:   downloadsDir,
 				Stage:         "post-process-move",
-				Error:         moveErr.Error(),
+				Error:         metadata.redactError(moveErr),
 				Strategy:      "browser-handoff",
 			}
 			if appendErr := appendSoundCloudFreeDLStuckRecord(stuckLogPath, stuckRecord); appendErr == nil {
 				stuckLogCount++
 			}
-			failureMessage = fmt.Sprintf("[%s] browser download post-processing failed for %s: %v", source.ID, track.ID, moveErr)
+			failureMessage = fmt.Sprintf("[%s] browser download post-processing failed for %s: %v", source.ID, track.ID, metadata.redactError(moveErr))
 			failureDetails = map[string]any{
 				"purchase_url": sanitizeSoundCloudFreeDownloadURL(metadata.PurchaseURL),
 				"strategy":     "browser-handoff",

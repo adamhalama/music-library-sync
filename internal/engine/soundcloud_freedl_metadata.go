@@ -127,6 +127,16 @@ func fetchSoundCloudFreeDownloadMetadata(ctx context.Context, track soundCloudRe
 	return metadata, nil
 }
 
+// redactError describes a failure without private URLs. The browser launcher
+// and ffmpeg echo their arguments, which include the original URLs.
+func (metadata soundCloudFreeDownloadMetadata) redactError(err error) string {
+	text := err.Error()
+	for _, raw := range []string{metadata.PurchaseURL, metadata.SoundCloudURL} {
+		text = output.SourceURLRedactor(raw)(text)
+	}
+	return output.RedactURLs(text)
+}
+
 // net/http and net/url errors quote the whole request URL.
 func redactRequestURL(err error) error {
 	var urlErr *url.Error
