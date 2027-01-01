@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,5 +135,108 @@ func TestCapturePlaylistMatchAllowsExactPath(t *testing.T) {
 	status, index, allowed := capturePlaylistMatch(playlists.NewMatchIndex(snapshot), "/Music/Wanted.m4a", "renamed remote title")
 	if !allowed || status != playlists.MatchPath || index != 1 {
 		t.Fatalf("expected exact path match, got status=%s index=%d allowed=%t", status, index, allowed)
+	}
+}
+
+func TestCapturePlanFileHidesPrivateLinksAndIsOwnerOnly(t *testing.T) {
+	origStream, origProbe := streamSoundCloudTracksFn, probeSoundCloudFreeDLFn
+	t.Cleanup(func() { streamSoundCloudTracksFn, probeSoundCloudFreeDLFn = origStream, origProbe })
+	const sourceURL = "https://fixture-user:fixture-pass@soundcloud.com/u/sets/name/s-SECRET?key=fixture-query#fixture-fragment"
+	const trackURL = "https://soundcloud.com/u/first/s-SECRET2"
+	streamSoundCloudTracksFn = func(_ context.Context, source config.Source, _ int, onTrack func(engine.SoundCloudRemoteTrack) error) ([]engine.SoundCloudRemoteTrack, error) {
+		if source.URL != sourceURL {
+			t.Errorf("enumeration URL changed: %q", source.URL)
+		}
+		track := engine.SoundCloudRemoteTrack{ID: "111", Title: "First", URL: trackURL}
+		return []engine.SoundCloudRemoteTrack{track}, onTrack(track)
+	}
+	probeSoundCloudFreeDLFn = func(_ context.Context, row engine.PlanRow) engine.SoundCloudFreeDLProbe {
+		if row.RemoteURL != trackURL {
+			t.Errorf("probe URL changed: %q", row.RemoteURL)
+		}
+		return engine.SoundCloudFreeDLProbe{
+			Status: engine.SoundCloudFreeDLLookupFailed, Err: "Get " + trackURL + ": token s-SECRET2",
+			PurchaseURL: "https://fixture-user:fixture-pass@hypeddit.com/a?fixture-query",
+		}
+	}
+	dir := t.TempDir()
+	main := config.DefaultConfig()
+	main.Defaults.StateDir = filepath.Join(dir, "state")
+	job := Job{
+		ID: "free", SourceURL: sourceURL, LibraryDir: filepath.Join(dir, "library"), BufferDir: filepath.Join(dir, "buffer"),
+		BackupDir: filepath.Join(dir, "backups"), LogDir: filepath.Join(dir, "logs"), StateFile: "free.sync.scdl", PlanLimit: 1,
+	}
+	if err := os.MkdirAll(job.LibraryDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	logDir := filepath.Join(job.LogDir, now.Format("20060102-150405"))
+	path := filepath.Join(logDir, "capture-plan.json")
+	// An older build left a readable plan. Replacement must not keep its mode
+	// or write through its inode, which another name still refers to.
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldLink := filepath.Join(dir, "old-plan")
+	if err := os.Link(path, oldLink); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := Service{Now: func() time.Time { return now }}.BuildCapturePlan(context.Background(), main, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Job.SourceURL != sourceURL || len(plan.Rows) != 1 || plan.Rows[0].RemoteURL != trackURL {
+		t.Fatalf("the in-memory plan lost its execution URLs: %+v", plan)
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := string(payload); strings.Contains(text, "SECRET") || strings.Contains(text, "fixture-") {
+		t.Fatalf("capture plan exposes a private URL: %s", text)
+	}
+	saved, err := readCapturePlan(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Job.SourceURL != "https://soundcloud.com/u/sets/name/s-REDACTED" || saved.Rows[0].RemoteID != "111" ||
+		saved.Rows[0].RemoteURL != "https://soundcloud.com/u/first/s-REDACTED" || saved.Rows[0].FreeDLProbe.PurchaseURL != "https://hypeddit.com/a" {
+		t.Fatalf("unexpected saved plan: %+v", saved)
+	}
+	assertOwnerOnly(t, path)
+	if old, err := os.ReadFile(oldLink); err != nil || string(old) != "old" {
+		t.Fatalf("the old plan was modified in place: %q, %v", old, err)
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("temporary plan files left behind: %v, %v", entries, err)
+	}
+}
+
+func TestPromotionPlanFileHidesPrivateLink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "promotion-plan.json")
+	plan := PromotionPlan{Job: Job{SourceURL: "https://soundcloud.com/u/sets/name/s-SECRET"}}
+	if err := WriteJSON(path, plan.forDisk()); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(payload), "SECRET") || !strings.Contains(string(payload), "s-REDACTED") {
+		t.Fatalf("unexpected promotion plan: %s, %v", payload, err)
+	}
+	assertOwnerOnly(t, path)
+}
+
+func assertOwnerOnly(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0o600 {
+		t.Fatalf("%s mode = %o, want 600", filepath.Base(path), got)
 	}
 }

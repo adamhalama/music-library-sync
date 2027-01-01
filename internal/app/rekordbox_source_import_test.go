@@ -145,6 +145,24 @@ func TestRekordboxSourceImportPlanAndApplyWritesOrderedRows(t *testing.T) {
 	}
 }
 
+func TestRekordboxSourceImportPlanRedactsSourceURL(t *testing.T) {
+	useCase, _, _, req := sourceImportFixture(t)
+	const raw = "https://open.spotify.com/playlist/abc?key=fixture-token"
+	req.Config.Sources[1].URL = raw
+	fetch, fetched := useCase.FetchOrder, ""
+	useCase.FetchOrder = func(ctx context.Context, url string) ([]engine.SpotifyPlaylistTrack, error) {
+		fetched = url
+		return fetch(ctx, url)
+	}
+	plan, err := useCase.Plan(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fetched != raw || plan.PlaylistURL != "https://open.spotify.com/playlist/abc" {
+		t.Fatalf("fetched %q, plan URL %q", fetched, plan.PlaylistURL)
+	}
+}
+
 func TestRekordboxSourceImportDryRunWritesNothing(t *testing.T) {
 	useCase, fake, events, req := sourceImportFixture(t)
 	req.DryRun = true

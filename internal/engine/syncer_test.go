@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3058,6 +3059,65 @@ func TestPreflightErrorsRedactSourceURLs(t *testing.T) {
 	_, streaming := StreamSoundCloudTracks(context.Background(), source, 0, nil)
 	for _, err := range []error{ordinary, streaming} {
 		if err == nil || strings.Contains(err.Error(), "fixture-") || strings.Count(err.Error(), "https://soundcloud.com/user/likes") != 2 {
+			t.Fatalf("unexpected SoundCloud preflight error: %v", err)
+		}
+	}
+}
+
+func TestSyncerRedactsPrivateSoundCloudSecrets(t *testing.T) {
+	const raw = "https://soundcloud.com/user/sets/name/s-SECRET"
+	const display = "https://soundcloud.com/user/sets/name/s-REDACTED"
+	cfg := config.Config{
+		Defaults: config.Defaults{StateDir: t.TempDir(), ArchiveFile: "archive.txt", Threads: 1},
+		Sources: []config.Source{{
+			ID: "set", Enabled: true, Type: config.SourceTypeSoundCloud, TargetDir: t.TempDir(), URL: raw,
+			StateFile: "set.sync.scdl", Adapter: config.AdapterSpec{Kind: "private-set"},
+		}},
+	}
+	runner := &execResultRunner{result: ExecResult{
+		ExitCode: 23, Err: errors.New("failed: " + raw),
+		StdoutTail: "[soundcloud] user/track/s-SECRET2: Downloading info JSON",
+		StderrTail: "ERROR: [soundcloud:set] user/sets/name/s-SECRET: HTTP Error 404",
+	}}
+	var human, jsonOutput bytes.Buffer
+	syncer := NewSyncer(map[string]Adapter{"private-set": fakeSpotifyAdapter{}}, runner,
+		output.NewMultiEmitter(output.NewHumanEmitter(&human, &human, false, true), output.NewJSONEmitter(&jsonOutput)))
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{NoPreflight: true})
+	if err != nil || result.Failed != 1 {
+		t.Fatalf("expected one command failure, got %+v, %v", result, err)
+	}
+	if len(runner.specs) != 1 || !slices.Contains(runner.specs[0].Args, raw) {
+		t.Fatalf("execution URL changed: %+v", runner.specs)
+	}
+	if redact := runner.specs[0].RedactOutput; redact == nil || redact("fetch "+raw) != "fetch "+display {
+		t.Fatal("runner output would expose the private link")
+	}
+	log, err := os.ReadFile(filepath.Join(cfg.Defaults.StateDir, "sync-failures.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"human": human.String(), "JSON": jsonOutput.String(), "failure log": string(log)} {
+		if strings.Contains(data, "SECRET") || !strings.Contains(data, display) {
+			t.Errorf("unexpected %s output: %s", name, data)
+		}
+	}
+}
+
+func TestSoundCloudPreflightErrorsRedactPrivateSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho \"$@\" >&2\necho 'ERROR: [soundcloud:set] user/sets/name/s-SECRET: 404' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	source := config.Source{URL: "https://soundcloud.com/user/sets/name/s-SECRET"}
+	_, ordinary := enumerateSoundCloudTracksWithLimit(context.Background(), source, 0)
+	_, streaming := StreamSoundCloudTracks(context.Background(), source, 0, nil)
+	for _, err := range []error{ordinary, streaming} {
+		if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Count(err.Error(), "/s-REDACTED") != 3 {
 			t.Fatalf("unexpected SoundCloud preflight error: %v", err)
 		}
 	}

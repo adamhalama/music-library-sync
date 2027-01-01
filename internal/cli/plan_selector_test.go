@@ -44,3 +44,16 @@ func TestBuildPlanSourceDetails(t *testing.T) {
 		t.Fatalf("unexpected plan metadata: %+v", details)
 	}
 }
+
+func TestPlanViewsRedactPrivateSetSecret(t *testing.T) {
+	source := config.Source{ID: "set", Type: config.SourceTypeSoundCloud, URL: "https://soundcloud.com/user/sets/name/s-SECRET", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	const want = "https://soundcloud.com/user/sets/name/s-REDACTED"
+	for name, details := range map[string]planSourceDetails{
+		"selector": buildPlanSourceDetails(source, config.Defaults{}, 10, engine.PlanWindowFirst, true),
+		"sync TUI": (tuiSyncModel{}).planSourceDetailsForSource(source),
+	} {
+		if details.URL != want {
+			t.Errorf("%s URL = %q, want %q", name, details.URL, want)
+		}
+	}
+}

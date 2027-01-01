@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jaa/update-downloads/internal/fileops"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 var errSoundCloudNoFreeDownloadLink = errors.New("soundcloud track has no free-download link")
@@ -67,14 +68,14 @@ func fetchSoundCloudFreeDownloadMetadata(ctx context.Context, track soundCloudRe
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trackURL, nil)
 	if err != nil {
-		return metadata, fmt.Errorf("create soundcloud track page request: %w", err)
+		return metadata, fmt.Errorf("create soundcloud track page request: %w", redactRequestURL(err))
 	}
 	req.Header.Set("User-Agent", "udl/soundcloud-freedl")
 
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return metadata, fmt.Errorf("soundcloud track page request failed: %w", err)
+		return metadata, fmt.Errorf("soundcloud track page request failed: %w", redactRequestURL(err))
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
@@ -124,6 +125,15 @@ func fetchSoundCloudFreeDownloadMetadata(ctx context.Context, track soundCloudRe
 		return metadata, errSoundCloudNoFreeDownloadLink
 	}
 	return metadata, nil
+}
+
+// net/http and net/url errors quote the whole request URL.
+func redactRequestURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{Op: urlErr.Op, URL: output.DisplayURL(urlErr.URL), Err: urlErr.Err}
+	}
+	return err
 }
 
 func parseSoundCloudHydratedSound(document string) (soundCloudHydratedSound, error) {

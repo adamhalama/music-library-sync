@@ -698,3 +698,15 @@ func TestBuildExecSpecRedactsSourceURL(t *testing.T) {
 		t.Fatalf("unexpected execution or display URL: %v / %s", spec.Args, spec.DisplayCommand)
 	}
 }
+
+func TestBuildExecSpecRedactsPrivateSetSecret(t *testing.T) {
+	source, defaults := setupSCDLTest(t)
+	source.URL = "https://soundcloud.com/user/sets/name/s-SECRET"
+	spec, err := New().BuildExecSpec(source, defaults, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Args[1] != source.URL || strings.Contains(spec.DisplayCommand, "SECRET") || !strings.Contains(spec.DisplayCommand, "/user/sets/name/s-REDACTED") {
+		t.Fatalf("unexpected execution or display URL: %v / %s", spec.Args, spec.DisplayCommand)
+	}
+}

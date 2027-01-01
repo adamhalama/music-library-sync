@@ -11,6 +11,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/fileops"
+	"github.com/jaa/update-downloads/internal/output"
 	"github.com/jaa/update-downloads/internal/rekordbox/bridge"
 	"github.com/jaa/update-downloads/internal/rekordbox/playlistsync"
 	"github.com/jaa/update-downloads/internal/rekordbox/pyruntime"
@@ -323,7 +324,7 @@ func (u RekordboxSourceImportUseCase) plan(ctx context.Context, req RekordboxSou
 		SourceType:     string(source.Type),
 		AppendOnly:     newOnly,
 		LocalNotRemote: localNotRemote,
-		PlaylistURL:    source.URL,
+		PlaylistURL:    output.DisplayURL(source.URL),
 		TargetDir:      targetDir,
 		DBDir:          dbDir,
 		BackupDir:      backupDir,

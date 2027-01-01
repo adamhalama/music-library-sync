@@ -232,7 +232,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), sourceURLRedactor(listURL)(strings.TrimSpace(stderr.String())))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), output.SourceURLRedactor(listURL)(strings.TrimSpace(stderr.String())))
 		}
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
@@ -317,7 +317,7 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 	if err := cmd.Wait(); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), sourceURLRedactor(listURL)(detail))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), output.SourceURLRedactor(listURL)(detail))
 		}
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
