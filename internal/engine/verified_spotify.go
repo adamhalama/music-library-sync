@@ -221,13 +221,14 @@ func spotifyPublicationOrder(items []spotifyPlaylistItem, phone bool) ([]string,
 // excludes IDs in its imported download history and publication receipts.
 func (r *PublicationRequest) observeSpotify(ctx context.Context, lookup *spotifyDeezerLookup, root string, record verifiedPlaylist, paths map[string]string, metadata map[string]spotifyTrackMetadata) (map[string]spotifyWebTrack, error) {
 	tracks := map[string]spotifyWebTrack{}
+	inventories := scratchInventories{}
 	for _, id := range record.Order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		present := r.PhoneKnown[id]
 		if path := paths[id]; path != "" && !present {
-			exists, err := scratchPathExists(root, record.SourceID+"/"+path)
+			exists, err := inventories.exists(root, record.SourceID+"/"+path)
 			if err != nil {
 				return nil, err
 			}
@@ -461,18 +462,38 @@ func (s *Syncer) prepareVerifiedTrack(ctx context.Context, cfg config.Config, so
 
 // Reject aliases even on a case-sensitive server, before adding a name that
 // would make an existing recording ambiguous on a different filesystem.
+// A discovery pass may reuse directory spellings, never file status.
+// Mutation checks use a nil map to force fresh directory reads.
+type scratchInventories map[string]map[string]string
+
 func scratchPathExists(root, rel string) (bool, error) {
+	return scratchInventories(nil).exists(root, rel)
+}
+
+func (cache scratchInventories) exists(root, rel string) (bool, error) {
 	parts := strings.Split(rel, "/")
 	for i, name := range parts {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return false, err
-		}
-		key := fileops.ComparisonKey(name)
-		for _, entry := range entries {
-			if entry.Name() != name && fileops.ComparisonKey(entry.Name()) == key {
-				return false, errors.New("ambiguous scratch name")
+		names := cache[root]
+		if names == nil {
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				return false, err
 			}
+			names = make(map[string]string, len(entries))
+			for _, entry := range entries {
+				key := fileops.ComparisonKey(entry.Name())
+				if _, ok := names[key]; ok {
+					names[key] = ""
+				} else {
+					names[key] = entry.Name()
+				}
+			}
+			if cache != nil {
+				cache[root] = names
+			}
+		}
+		if actual, ok := names[fileops.ComparisonKey(name)]; ok && actual != name {
+			return false, errors.New("ambiguous scratch name")
 		}
 		root = filepath.Join(root, name)
 		info, err := os.Lstat(root)

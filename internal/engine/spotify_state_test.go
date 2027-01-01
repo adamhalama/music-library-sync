@@ -216,3 +216,110 @@ func TestLoadSpotifySyncStateUsesSiblingWritePathForSpotDLState(t *testing.T) {
 		t.Fatalf("expected sibling udl id to be merged")
 	}
 }
+
+func TestSpotifyBackfillMatchesSequentialCheckpoints(t *testing.T) {
+	entries := []spotifyStateBackfillEntry{
+		{ID: "1abc234def", DisplayName: " New + name "},
+		{ID: "https://open.spotify.com/track/1abc234def", DisplayName: "ignored"},
+		{ID: "2abc234def", LocalPath: "sub/Song 2.mp3"},
+		{ID: "3abc234def", DisplayName: "Three"},
+		{ID: "4abc234def"}, {ID: ""},
+	}
+	for name, initial := range map[string]string{
+		"empty":      "",
+		"comments":   "# existing\r\n4abc234def\n\n# tail",
+		"duplicates": "1abc234def\tpath=original.mp3\n# keep\n1abc234def\n2abc234def\ttitle=Two\n\n",
+		"mixed":      " { \"songs\": [] }\n# comment\n2abc234def\ttitle=Two\n",
+		"json":       `{"songs":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, ref := filepath.Join(dir, "batch"), filepath.Join(dir, "reference")
+			for _, file := range []string{path, ref} {
+				if err := os.WriteFile(file, []byte(initial), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, i := range []int{0, 2, 3} {
+				e := entries[i]
+				if err := upsertSpotifySyncStateEntry(ref, e.ID, e.DisplayName, e.LocalPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := spotifySyncState{KnownIDs: map[string]struct{}{"4abc234def": {}}}
+			if n, err := appendSpotifyStateBackfillEntries(path, entries, &state); err != nil || n != 3 {
+				t.Fatal(n, err)
+			}
+			if state.Entries["1abc234def"].DisplayName != "New + name" || len(state.KnownIDs) != 4 {
+				t.Fatal(state)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := os.ReadFile(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			before, err := os.Stat(path)
+			if err != nil || before.Mode().Perm() != 0600 {
+				t.Fatal(before, err)
+			}
+			if n, err := appendSpotifyStateBackfillEntries(path, entries, &state); err != nil || n != 0 {
+				t.Fatal(n, err)
+			}
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatal("retry replaced state", err)
+			}
+		})
+	}
+}
+
+func TestSpotifyBackfillPermissionFailureAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte("# original\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	entries := []spotifyStateBackfillEntry{{ID: "1abc234def"}, {ID: "2abc234def"}}
+	var state spotifySyncState
+	n, err := appendSpotifyStateBackfillEntries(path, entries, &state)
+	if err == nil {
+		t.Skip("directory permissions not enforced")
+	}
+	if !os.IsPermission(err) || n != 0 || state.KnownIDs != nil || state.Entries != nil {
+		t.Fatal(n, err, state)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "# original\n" {
+		t.Fatal(string(data), err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := appendSpotifyStateBackfillEntries(path, entries, &state); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestSpotifyStateInterruptedReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	// A directory at the destination forces rename to fail after the temp file closes.
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSpotifyStateAtomically(path, []byte("partial"), 0600); err == nil {
+		t.Fatal("unexpected replacement")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || !files[0].IsDir() {
+		t.Fatal(files, err)
+	}
+}

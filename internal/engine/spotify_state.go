@@ -249,6 +249,13 @@ func upsertSpotifySyncStateEntry(path string, id string, displayName string, loc
 		return errors.New("spotify track id must not be empty")
 	}
 
+	return writeSpotifyEntries(path, []string{trackID}, map[string]spotifyStateEntry{
+		trackID: {DisplayName: strings.TrimSpace(displayName), LocalPath: normalizeSpotifyStatePath(localPath)},
+	})
+}
+
+// ids contains distinct canonical IDs in first-seen order.
+func writeSpotifyEntries(path string, ids []string, updates map[string]spotifyStateEntry) error {
 	stateDir := filepath.Dir(path)
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return err
@@ -265,46 +272,71 @@ func upsertSpotifySyncStateEntry(path string, id string, displayName string, loc
 	}
 
 	prefix, lines := splitSpotifyStatePayload(payload)
-	updatedLines := make([]string, 0, len(lines)+2)
-	replaced := false
-	newEntry := spotifyStateEntry{
-		DisplayName: strings.TrimSpace(displayName),
-		LocalPath:   normalizeSpotifyStatePath(localPath),
-	}
-	for _, line := range lines {
-		existingID, existingEntry := parseSpotifyStateLine(line)
-		if existingID != trackID {
-			updatedLines = append(updatedLines, line)
-			continue
-		}
-		if replaced {
-			continue
-		}
-		if newEntry.DisplayName != "" {
-			existingEntry.DisplayName = newEntry.DisplayName
-		}
-		if newEntry.LocalPath != "" {
-			existingEntry.LocalPath = newEntry.LocalPath
-		}
-		updatedLines = append(updatedLines, formatSpotifyStateLine(trackID, existingEntry))
-		replaced = true
-	}
-	if !replaced {
-		updatedLines = append(updatedLines, formatSpotifyStateLine(trackID, newEntry))
-	}
 
-	for len(updatedLines) > 0 && strings.TrimSpace(updatedLines[len(updatedLines)-1]) == "" {
-		updatedLines = updatedLines[:len(updatedLines)-1]
+	// Index only rows being replaced. A stale in-memory snapshot may omit
+	// IDs already on disk, including repeated rows from older state files.
+	positions := map[string][]int{}
+	existing := map[string]spotifyStateEntry{}
+	for i, line := range lines {
+		id, entry := parseSpotifyStateLine(line)
+		if _, ok := updates[id]; !ok {
+			continue
+		}
+		if len(positions[id]) == 0 {
+			existing[id] = entry
+		}
+		positions[id] = append(positions[id], i)
 	}
-	if len(prefix) == 0 && len(updatedLines) == 1 {
-		updatedLines = append([]string{"# udl spotify state v2"}, updatedLines...)
+	removed := map[int]bool{}
+	header := false
+	for n, id := range ids {
+		entry := updates[id]
+		rows := positions[id]
+		if len(rows) == 0 {
+			// Each sequential upsert sees the previous final newline as a blank line.
+			if n > 0 {
+				lines = append(lines, "")
+			}
+			lines = append(lines, formatSpotifyStateLine(id, entry))
+		} else {
+			if entry.DisplayName == "" {
+				entry.DisplayName = existing[id].DisplayName
+			}
+			if entry.LocalPath == "" {
+				entry.LocalPath = existing[id].LocalPath
+			}
+			lines[rows[0]] = formatSpotifyStateLine(id, entry)
+			for _, i := range rows[1:] {
+				removed[i] = true
+			}
+			for len(lines) > 0 {
+				last := len(lines) - 1
+				if !removed[last] && strings.TrimSpace(lines[last]) != "" {
+					break
+				}
+				delete(removed, last)
+				lines = lines[:last]
+			}
+		}
+		if len(prefix) == 0 && len(lines)-len(removed) == 1 {
+			header = true
+		}
 	}
-	updatedPayload := append([]byte(nil), prefix...)
-	if len(updatedPayload) > 0 && updatedPayload[len(updatedPayload)-1] != '\n' {
-		updatedPayload = append(updatedPayload, '\n')
+	var out bytes.Buffer
+	if len(prefix) > 0 {
+		out.Write(prefix)
+		// Splitting at the JSON decoder offset retains each prior separator.
+		out.WriteString(strings.Repeat("\n", len(ids)))
+	} else if header {
+		out.WriteString("# udl spotify state v2\n")
 	}
-	updatedPayload = append(updatedPayload, []byte(strings.Join(updatedLines, "\n")+"\n")...)
-	return writeSpotifyStateAtomically(path, updatedPayload, mode)
+	for i, line := range lines {
+		if !removed[i] {
+			out.WriteString(line)
+			out.WriteByte('\n')
+		}
+	}
+	return writeSpotifyStateAtomically(path, out.Bytes(), mode)
 }
 
 func splitSpotifyStatePayload(payload []byte) ([]byte, []string) {
@@ -359,31 +391,32 @@ func writeSpotifyStateAtomically(path string, payload []byte, mode os.FileMode) 
 }
 
 func appendSpotifyStateBackfillEntries(path string, entries []spotifyStateBackfillEntry, state *spotifySyncState) (int, error) {
-	if len(entries) == 0 {
-		return 0, nil
-	}
-	if state.KnownIDs == nil {
-		state.KnownIDs = map[string]struct{}{}
-	}
-	written := 0
+	var ids []string
+	updates := make(map[string]spotifyStateEntry, len(entries))
 	for _, entry := range entries {
 		id := extractSpotifyTrackID(entry.ID)
 		if id == "" {
 			continue
 		}
-		if _, exists := state.KnownIDs[id]; exists {
+		if _, known := state.KnownIDs[id]; known {
 			continue
 		}
-		if err := upsertSpotifySyncStateEntry(path, id, entry.DisplayName, entry.LocalPath); err != nil {
-			return written, err
+		if _, duplicate := updates[id]; duplicate {
+			continue
 		}
-		mergeSpotifyStateEntry(state, id, spotifyStateEntry{
-			DisplayName: strings.TrimSpace(entry.DisplayName),
-			LocalPath:   normalizeSpotifyStatePath(entry.LocalPath),
-		})
-		written++
+		ids = append(ids, id)
+		updates[id] = spotifyStateEntry{DisplayName: strings.TrimSpace(entry.DisplayName), LocalPath: normalizeSpotifyStatePath(entry.LocalPath)}
 	}
-	return written, nil
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if err := writeSpotifyEntries(path, ids, updates); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		mergeSpotifyStateEntry(state, id, updates[id])
+	}
+	return len(ids), nil
 }
 
 func parseSpotifyStateLine(line string) (string, spotifyStateEntry) {

@@ -212,23 +212,92 @@ func migrationArtistKey(raw string) string {
 	return normalizeTrackKey(primary)
 }
 
+type migrationTagKey struct{ title, artist string }
+
+type migrationIndex struct {
+	files             []spotifyMigrationLocal
+	ids, paths, isrcs map[string][]int
+	tags              map[migrationTagKey][]int
+}
+
+func indexMigrationFiles(files []spotifyMigrationLocal) migrationIndex {
+	idx := migrationIndex{
+		files: files,
+		ids:   map[string][]int{},
+		paths: map[string][]int{},
+		isrcs: map[string][]int{},
+		tags:  map[migrationTagKey][]int{},
+	}
+	for i, f := range files {
+		if f.ID != "" {
+			idx.ids[f.ID] = append(idx.ids[f.ID], i)
+		} else {
+			idx.paths[f.Path] = append(idx.paths[f.Path], i)
+		}
+		if f.ISRC != "" {
+			idx.isrcs[f.ISRC] = append(idx.isrcs[f.ISRC], i)
+		}
+		if f.Duration > 0 {
+			key := migrationTagKey{migrationTitleKey(f.Title), migrationArtistKey(f.Artist)}
+			if key.title != "" && key.artist != "" {
+				idx.tags[key] = append(idx.tags[key], i)
+			}
+		}
+	}
+	return idx
+}
+
+// An embedded ID takes precedence over a legacy path on the same file.
+// Both buckets participate in a single ownership pass.
+func (idx migrationIndex) identities(t spotifyMigrationTrack) []int {
+	ids, paths := idx.ids[t.ID], idx.paths[t.Path]
+	if len(ids) == 0 {
+		return paths
+	}
+	return append(ids[:len(ids):len(ids)], paths...)
+}
+
+func (idx migrationIndex) recordings(t spotifyMigrationTrack) []int { return idx.isrcs[t.ISRC] }
+
+func (idx migrationIndex) tagged(t spotifyMigrationTrack) []int {
+	if t.Duration <= 0 {
+		return nil
+	}
+	key := migrationTagKey{migrationTitleKey(t.Title), migrationArtistKey(t.Artist)}
+	var result []int
+	for _, i := range idx.tags[key] {
+		f := idx.files[i]
+		if t.ISRC != "" && f.ISRC != "" && t.ISRC != f.ISRC {
+			continue
+		}
+		if (t.Duration - f.Duration).Abs() <= spotifyMigrationDurationTolerance {
+			result = append(result, i)
+		}
+	}
+	return result
+}
+
 func matchSpotifyMigration(tracks []spotifyMigrationTrack, files []spotifyMigrationLocal) map[string]spotifyMigrationMatch {
+	return indexMigrationFiles(files).match(tracks)
+}
+
+func (idx migrationIndex) match(tracks []spotifyMigrationTrack) map[string]spotifyMigrationMatch {
 	matches := map[string]spotifyMigrationMatch{}
-	used := map[int]bool{}
-	matchPass := func(method string, same func(spotifyMigrationTrack, spotifyMigrationLocal) bool) {
+	used := make([]bool, len(idx.files))
+	matchPass := func(method string, candidates func(spotifyMigrationTrack) []int) {
 		type candidate struct {
 			id    string
 			local int
 		}
 		var unique []candidate
-		claims := map[int]int{}
+		claims := make([]int, len(idx.files))
 		for _, track := range tracks {
 			if _, matched := matches[track.ID]; matched {
 				continue
 			}
 			n, index := 0, 0
-			for i, file := range files {
-				if !used[i] && same(track, file) {
+			for _, i := range candidates(track) {
+				if !used[i] {
 					claims[i]++
 					n, index = n+1, i
 				}
@@ -244,27 +313,8 @@ func matchSpotifyMigration(tracks []spotifyMigrationTrack, files []spotifyMigrat
 			}
 		}
 	}
-
-	matchPass("ID", migrationIDsMatch)
-	matchPass("ISRC", migrationISRCsMatch)
-	matchPass("tags", migrationTagsMatch)
+	matchPass("ID", idx.identities)
+	matchPass("ISRC", idx.recordings)
+	matchPass("tags", idx.tagged)
 	return matches
-}
-
-func migrationIDsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
-	return track.ID == file.ID || (file.ID == "" && track.Path == file.Path)
-}
-
-func migrationISRCsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
-	return track.ISRC != "" && track.ISRC == file.ISRC
-}
-
-func migrationTagsMatch(track spotifyMigrationTrack, file spotifyMigrationLocal) bool {
-	if track.ISRC != "" && file.ISRC != "" && track.ISRC != file.ISRC {
-		return false
-	}
-	title, artist := migrationTitleKey(track.Title), migrationArtistKey(track.Artist)
-	return title != "" && artist != "" && title == migrationTitleKey(file.Title) &&
-		artist == migrationArtistKey(file.Artist) && track.Duration > 0 && file.Duration > 0 &&
-		(track.Duration-file.Duration).Abs() <= spotifyMigrationDurationTolerance
 }
