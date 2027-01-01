@@ -52,7 +52,7 @@ func BenchmarkPlaylistPromotion(b *testing.B) {
 		writePromotionFile(b, filepath.Join(job.LibraryDir, fmt.Sprintf("track-%d.mp3", i)), "audio")
 	}
 	writePromotionFile(b, filepath.Join(job.BufferDir, "run", "downloads", "master.wav"), "audio")
-	plan := CapturePlan{PlaylistID: "playlist", Rows: []PlanRow{{RemoteID: "1", LocalPath: filepath.Join(job.LibraryDir, "track-1.mp3")}}}
+	plan := CapturePlan{PlaylistID: "favorites", Rows: []PlanRow{{RemoteID: "1", LocalPath: filepath.Join(job.LibraryDir, "track-1.mp3")}}}
 	if err := WriteJSON(filepath.Join(job.LogDir, "run", "capture-plan.json"), plan); err != nil {
 		b.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func BenchmarkPlaylistPromotion(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		got, err := (Service{}).BuildPromotionPlan(context.Background(), config.Config{}, job, "run", TargetAuto)
+		got, err := (Service{}).BuildPromotionPlan(context.Background(), config.Config{}, job, "run", "favorites", TargetAuto)
 		if err != nil || len(got.Rows) != 1 || !got.Rows[0].Selected {
 			b.Fatalf("unexpected promotion: %+v, %v", got.Rows, err)
 		}
@@ -108,7 +108,7 @@ soundcloud 8 unused.wav
 soundcloud 9
 `)
 	service := Service{}
-	plan, err := service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", TargetAuto)
+	plan, err := service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", "favorites", TargetAuto)
 	if err != nil || len(plan.Rows) != 1 {
 		t.Fatalf("unexpected promotion: %+v, %v", plan.Rows, err)
 	}
@@ -133,7 +133,7 @@ soundcloud 9
 	}
 
 	cfg := config.Config{Sources: []config.Source{{TargetDir: job.LibraryDir, Sync: config.SyncPolicy{AppendOnly: true}}}}
-	protected, err := service.BuildPromotionPlan(context.Background(), cfg, job, "run", TargetAuto)
+	protected, err := service.BuildPromotionPlan(context.Background(), cfg, job, "run", "favorites", TargetAuto)
 	if err != nil || len(protected.Rows) != 1 || protected.Rows[0].Reason != AppendOnlyPromotionReason ||
 		protected.Rows[0].Selected || len(protected.SongChanges()) != 0 {
 		t.Fatalf("unexpected protected plan: %+v, %v", protected.Rows, err)
@@ -153,7 +153,7 @@ func TestPromotionWithoutCaptureState(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := Service{}
-	plan, err := service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", TargetAuto)
+	plan, err := service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", "favorites", TargetAuto)
 	if err != nil || len(plan.Rows) != 0 {
 		t.Fatalf("expected no playlist matches: %+v, %v", plan.Rows, err)
 	}
@@ -165,8 +165,81 @@ func TestPromotionWithoutCaptureState(t *testing.T) {
 	if err := WriteJSON(filepath.Join(log, "capture-plan.json"), capture); err != nil {
 		t.Fatal(err)
 	}
-	plan, err = service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", TargetAuto)
+	plan, err = service.BuildPromotionPlan(context.Background(), config.Config{}, job, "run", "", TargetAuto)
 	if err != nil || len(plan.Rows) != 1 || !plan.Rows[0].Selected || plan.Rows[0].Score != 90 {
 		t.Fatalf("expected semantic match: %+v, %v", plan.Rows, err)
+	}
+}
+
+// The fixture's download matches a library file by title, so any fallback to
+// semantic matching would select it.
+func TestPromotionCapturePlanScope(t *testing.T) {
+	write := func(content string) func(*testing.T, string) {
+		return func(t *testing.T, path string) { writePromotionFile(t, path, content) }
+	}
+	missing := func(*testing.T, string) {}
+	for _, tc := range []struct {
+		name       string
+		playlistID string
+		setup      func(*testing.T, string)
+		wantErr    string // Empty means the semantic match is expected.
+	}{
+		{"playlist missing", "favorites", missing, "no such file"},
+		{"playlist not a file", "favorites", func(t *testing.T, path string) {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "read capture plan"},
+		{"playlist permission denied", "favorites", func(t *testing.T, path string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores file modes")
+			}
+			writePromotionFile(t, path, `{"playlist_id":"favorites"}`)
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, "permission denied"},
+		{"playlist empty file", "favorites", write(""), "unexpected end of JSON"},
+		{"playlist truncated", "favorites", write(`{"playlist_id":"favorites","rows":[`), "unexpected end of JSON"},
+		{"playlist invalid JSON", "favorites", write("not json"), "invalid character"},
+		{"playlist wrong type", "favorites", write(`{"playlist_id":"favorites","rows":"x"}`), "cannot unmarshal"},
+		{"playlist scope lost", "favorites", write(`{}`), `playlist scope "", expected "favorites"`},
+		{"playlist null", "favorites", write(`null`), `playlist scope "", expected "favorites"`},
+		{"playlist scope changed", "favorites", write(`{"playlist_id":"other"}`), `playlist scope "other"`},
+		{"ordinary without plan", "", missing, ""},
+		{"ordinary with plan", "", write(`{"run_id":"run","rows":[]}`), ""},
+		{"ordinary corrupt", "", write("not json"), "invalid character"},
+		{"ordinary with playlist plan", "", write(`{"playlist_id":"favorites"}`), `playlist scope "favorites"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := promotionFixture(t)
+			log := filepath.Join(job.LogDir, "run")
+			probeLog := filepath.Join(job.LogDir, "probes")
+			writePromotionFile(t, probeLog, "")
+			t.Setenv("PROBE_LOG", probeLog)
+			writePromotionFile(t, filepath.Join(job.LibraryDir, "track.mp3"), "audio")
+			writePromotionFile(t, filepath.Join(job.BufferDir, "run", "downloads", "track.wav"), "audio")
+			tc.setup(t, filepath.Join(log, "capture-plan.json"))
+
+			plan, err := (Service{}).BuildPromotionPlan(context.Background(), config.Config{}, job, "run", tc.playlistID, TargetAuto)
+			if tc.wantErr == "" {
+				if err != nil || len(plan.Rows) != 1 || !plan.Rows[0].Selected || plan.Rows[0].Score != 90 {
+					t.Fatalf("expected a semantic match: %+v, %v", plan.Rows, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "capture-plan.json") {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if len(plan.Rows) != 0 {
+				t.Fatalf("a rejected plan has rows: %+v", plan.Rows)
+			}
+			if probes, err := os.ReadFile(probeLog); err != nil || len(probes) != 0 {
+				t.Fatalf("probed files before rejecting the plan: %q, %v", probes, err)
+			}
+			if _, err := os.Stat(filepath.Join(log, "promotion-plan.json")); !os.IsNotExist(err) {
+				t.Fatalf("saved a rejected promotion plan: %v", err)
+			}
+		})
 	}
 }

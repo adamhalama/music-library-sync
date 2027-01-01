@@ -547,7 +547,7 @@ func (m tuiFreeDLModel) buildPromotionPlanCmd() tea.Cmd {
 	format := m.formats[m.formatCursor]
 	job := m.plan.Job
 	return func() tea.Msg {
-		plan, err := freedl.Service{}.BuildPromotionPlan(context.Background(), m.mainConfig, job, m.plan.RunID, format)
+		plan, err := freedl.Service{}.BuildPromotionPlan(context.Background(), m.mainConfig, job, m.plan.RunID, m.plan.PlaylistID, format)
 		return tuiFreeDLPromotionPlanMsg{Plan: plan, Err: err}
 	}
 }

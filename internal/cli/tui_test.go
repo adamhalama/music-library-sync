@@ -463,6 +463,29 @@ func TestTUIFreeDLPromotionLoadingDoesNotShowNoMatchMessage(t *testing.T) {
 	}
 }
 
+func TestTUIFreeDLPromotionRequiresPlaylistCapturePlan(t *testing.T) {
+	root := t.TempDir()
+	job := freedl.Job{
+		LibraryDir: filepath.Join(root, "library"), BufferDir: filepath.Join(root, "buffer"),
+		BackupDir: filepath.Join(root, "backup"), LogDir: filepath.Join(root, "log"),
+	}
+	for _, dir := range []string{job.LibraryDir, filepath.Join(job.BufferDir, "run", "downloads")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for playlistID, want := range map[string]tuiFreeDLPhase{"favorites": tuiFreeDLPhaseFailed, "": tuiFreeDLPhasePromote} {
+		model := tuiFreeDLModel{
+			formats: []string{freedl.TargetAuto},
+			plan:    &freedl.CapturePlan{RunID: "run", PlaylistID: playlistID, Job: job},
+		}
+		next, _ := model.Update(model.buildPromotionPlanCmd()())
+		if next.phase != want || (next.err != nil) != (want == tuiFreeDLPhaseFailed) {
+			t.Fatalf("playlist %q: phase=%v err=%v, want phase %v", playlistID, next.phase, next.err, want)
+		}
+	}
+}
+
 func TestTUIFreeDLPromotionCompletedEmptyPlanShowsNoMatchMessage(t *testing.T) {
 	m := newTUIFreeDLModel(&AppContext{})
 	m.phase = tuiFreeDLPhasePromote
