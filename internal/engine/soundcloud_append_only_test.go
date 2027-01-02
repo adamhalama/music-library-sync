@@ -248,8 +248,20 @@ func TestPublishAppendOnlySoundCloudTrackKeepsArchiveWhenStateAppendFails(t *tes
 }
 
 func TestAppendOnlyOutputRedactsTrackAndPlaylistSecrets(t *testing.T) {
+	t.Run("readable link", func(t *testing.T) {
+		testAppendOnlyRedaction(t, "https://soundcloud.com/user/track/s-TRACK", "token s-REDACTED, s-REDACTED",
+			"rejected s-REDACTED", "token s-REDACTED", "token s-REDACTED from s-REDACTED")
+	})
+	// The token cannot be read from this link, so no output is safe to show.
+	t.Run("excessively encoded link", func(t *testing.T) {
+		testAppendOnlyRedaction(t, "https://soundcloud.com/user/track?secret_token=%"+strings.Repeat("25", 8)+"73-TRACK", output.HiddenText,
+			output.HiddenText, output.HiddenText, output.HiddenText)
+	})
+}
+
+func testAppendOnlyRedaction(t *testing.T, trackURL, wantLine, wantError, wantStdout, wantStderr string) {
+	t.Helper()
 	const playlistURL = "https://soundcloud.com/user/sets/name/s-PLAYLIST"
-	const trackURL = "https://soundcloud.com/user/track/s-TRACK"
 	original := enumerateSoundCloudTracksFn
 	t.Cleanup(func() { enumerateSoundCloudTracksFn = original })
 	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
@@ -279,21 +291,39 @@ func TestAppendOnlyOutputRedactsTrackAndPlaylistSecrets(t *testing.T) {
 	if !slices.Contains(spec.Args, trackURL) {
 		t.Fatalf("execution URL changed: %v", spec.Args)
 	}
-	if spec.RedactOutput == nil || spec.RedactOutput("token s-TRACK, s-PLAYLIST") != "token s-REDACTED, s-REDACTED" {
+	if spec.RedactOutput == nil || spec.RedactOutput("token s-TRACK, s-PLAYLIST") != wantLine {
 		t.Fatal("downloader output would expose a private link")
 	}
 	log, err := os.ReadFile(filepath.Join(cfg.Defaults.StateDir, "sync-failures.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	marker := "s-REDACTED"
+	if wantLine == output.HiddenText {
+		marker = output.HiddenText
+	}
 	for name, data := range map[string]string{"human": human.String(), "JSON": jsonOutput.String(), "failure log": string(log)} {
-		if strings.Contains(data, "TRACK") || strings.Contains(data, "PLAYLIST") || !strings.Contains(data, "s-REDACTED") {
+		if strings.Contains(data, "TRACK") || strings.Contains(data, "PLAYLIST") || !strings.Contains(data, marker) {
 			t.Errorf("unexpected %s output: %s", name, data)
 		}
 	}
-	for _, want := range []string{`"error":"rejected s-REDACTED"`, `"stdout_tail":"token s-REDACTED"`, `"stderr_tail":"token s-REDACTED from s-REDACTED"`} {
+	for _, want := range []string{`"error":"` + wantError + `"`, `"stdout_tail":"` + wantStdout + `"`, `"stderr_tail":"` + wantStderr + `"`} {
 		if !strings.Contains(jsonOutput.String(), want) {
 			t.Errorf("JSON output lacks %s: %s", want, jsonOutput.String())
 		}
+	}
+}
+
+func TestHiddenOutputKeepsSignInSignals(t *testing.T) {
+	unreadable := "https://soundcloud.com/user/track?secret_token=%" + strings.Repeat("25", 8) + "73-TRACK"
+	source := config.Source{Type: config.SourceTypeSoundCloud, URL: "https://soundcloud.com/user/likes", Adapter: config.AdapterSpec{Kind: "scdl"}}
+	spec := (&Syncer{}).applyFlowObservers(ExecSpec{}, nil, source, unreadable)
+	got := spec.RedactOutput("[soundcloud] Logging in\ntoken s-TRACK\nWARNING: s-TRACK " + soundCloudGuestFallback + " s-TRACK\n")
+	lines := strings.Split(got, "\n")
+	if strings.Contains(got, "TRACK") || len(lines) != 4 || !soundCloudLoginConfirmed(lines[0]) || lines[1] != output.HiddenText || !strings.Contains(lines[2], soundCloudGuestFallback) {
+		t.Fatalf("unexpected output: %q", got)
+	}
+	if again := spec.RedactOutput(got); again != got {
+		t.Fatalf("redaction is not stable: %q became %q", got, again)
 	}
 }

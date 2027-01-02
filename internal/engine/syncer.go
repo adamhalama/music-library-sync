@@ -556,6 +556,31 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	}
 }
 
+// sourceOutputRedactor redacts command output. When a link's token is unreadable
+// and all output must be hidden, it still reports the two sign-in messages that
+// decide whether removals are safe to offer, as fixed text.
+func sourceOutputRedactor(urls []string) func(string) string {
+	redact := output.SourceURLRedactor(urls...)
+	if redact("-") != output.HiddenText {
+		return redact
+	}
+	return func(text string) string {
+		lines := strings.SplitAfter(text, "\n")
+		for i, line := range lines {
+			ending := line[len(strings.TrimRight(line, "\r\n")):]
+			switch {
+			case strings.Contains(line, soundCloudGuestFallback):
+				lines[i] = soundCloudGuestFallback + ending
+			case soundCloudLoginConfirmed(line):
+				lines[i] = "[soundcloud] Logging in" + ending
+			default:
+				lines[i] = redact(line)
+			}
+		}
+		return strings.Join(lines, "")
+	}
+}
+
 // applyFlowObservers redacts the command's output before it reaches observers.
 // urls are the links that the command handles besides the source's own.
 func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, urls ...string) ExecSpec {
@@ -565,7 +590,7 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 	})
 	// A public SoundCloud list can still contain tracks with private links.
 	if private || source.Type == config.SourceTypeSoundCloud {
-		redact := output.SourceURLRedactor(urls...)
+		redact := sourceOutputRedactor(urls)
 		prior := spec.RedactOutput
 		spec.RedactOutput = func(line string) string {
 			line = redact(line)

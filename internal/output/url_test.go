@@ -191,13 +191,15 @@ func TestExcessiveEncodingIsBoundedAndOpaque(t *testing.T) {
 	for name, got := range map[string]string{
 		"private link": DisplayURL("https://soundcloud.com/user/track/" + nested),
 		"other host":   DisplayURL("https://example.test/" + nested),
-		"source echo":  SourceURLRedactor("https://soundcloud.com/user/track/" + nested)("https://soundcloud.com/user/track/" + nested),
 		"bare value":   RedactURLSecrets(nested),
 		"known token":  redactTokens(nested, []string{"s-SECRET"}),
 	} {
 		if got != redactedURL {
 			t.Errorf("%s: unexpected result of length %d", name, len(got))
 		}
+	}
+	if got := SourceURLRedactor("https://soundcloud.com/user/track/" + nested)("failed: " + nested); got != HiddenText {
+		t.Errorf("source echo: unexpected result of length %d", len(got))
 	}
 	for _, prefix := range []string{"GET https://soundcloud.com/user/track/", "[soundcloud] user/track/"} {
 		if got := RedactURLSecrets(prefix + nested); strings.Contains(got, "%25") || !strings.Contains(got, redactedURL) {
@@ -211,5 +213,44 @@ func TestExcessiveEncodingIsBoundedAndOpaque(t *testing.T) {
 	// The limit itself still decodes.
 	if text, ok := unescapeAll("%" + strings.Repeat("25", maxURLEncodingDepth-1) + "41"); !ok || text != "A" {
 		t.Fatalf("decoded %q, complete = %t", text, ok)
+	}
+}
+
+func TestSourceURLRedactorHidesTextWhenTokenIsUnreadable(t *testing.T) {
+	const playlist = "https://soundcloud.com/user/sets/name/s-PLAYLIST"
+	const track = "https://soundcloud.com/user/track"
+	tooDeep := "%" + strings.Repeat("25", 8)
+	for _, raw := range []string{
+		track + "?secret_token=" + tooDeep + "73-TRACK",
+		track + "?" + tooDeep + "73ecret_token=s-TRACK",
+		track + "/" + tooDeep + "73-TRACK",
+		track + "%25%32%46s-TRACK",
+		track + "?secret_token=%20s-TRACK",
+		track + "?secret_token=%zzs-TRACK",
+		track + "/s-%FFTRACK",
+		track + "#secret_token=s-TRACK",
+		track + "?next=%2Ftracks%3Fsecret_token%3Ds-TRACK",
+		"https://" + tooDeep + "73oundcloud.com/user/track/s-TRACK",
+	} {
+		for name, redact := range map[string]func(string) string{
+			"track": SourceURLRedactor(raw), "playlist and track": SourceURLRedactor(playlist, raw), "track and playlist": SourceURLRedactor(raw, playlist),
+		} {
+			for text, want := range map[string]string{
+				"token s-TRACK": HiddenText, "line s-TRACK\r\n": HiddenText + "\r\n", "failed: " + raw: HiddenText, HiddenText: HiddenText, "": "", "\n": "\n",
+			} {
+				if got := redact(text); got != want {
+					t.Errorf("%s redactor for %q: redact(%q) = %q, want %q", name, raw, text, got, want)
+				}
+			}
+		}
+	}
+	// Readable links, and other sites, keep their diagnostics.
+	for _, raw := range []string{
+		playlist, track + "?secret_token=%73%2DTRACK", track + "?si=%zz", track + "?secret_token=", track + "/s-",
+		"https://example.test/a?secret_token=" + tooDeep + "73-TRACK",
+	} {
+		if got := SourceURLRedactor(raw)("exit status 1"); got != "exit status 1" {
+			t.Errorf("redactor for %q hides ordinary text: %q", raw, got)
+		}
 	}
 }

@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// HiddenText replaces text that might contain a secret udl cannot recognize.
+const HiddenText = "[redacted-output]"
+
 const (
 	redactedURL              = "[redacted-url]"
 	redactedSoundCloudSecret = "s-REDACTED"
@@ -158,7 +161,8 @@ func RedactURLs(text string) string {
 
 // SourceURLRedactor removes the private parts of the given URLs from text.
 // Downloaders may echo one without its fragment or query, or repeat only its
-// private-link token, so strip those forms too.
+// private-link token, so strip those forms too. If a URL's token cannot be read,
+// the redactor hides all text, because it could not recognize the token there.
 func SourceURLRedactor(rawURLs ...string) func(string) string {
 	forms := map[string]string{}
 	var tokens []string
@@ -175,7 +179,11 @@ func SourceURLRedactor(rawURLs ...string) func(string) string {
 				forms[form] = display
 			}
 		}
-		for _, token := range soundCloudTokens(raw) {
+		urlTokens, ok := soundCloudTokens(raw)
+		if !ok {
+			return hideText
+		}
+		for _, token := range urlTokens {
 			if !slices.Contains(tokens, token) {
 				tokens = append(tokens, token)
 			}
@@ -211,26 +219,38 @@ func SourceURLRedactor(rawURLs ...string) func(string) string {
 	}
 }
 
-// soundCloudTokens reads private-link tokens from a source URL. It does not use
-// url.Parse, so a malformed URL still gives up its token for redaction. Only the
-// leading token characters are kept, because downloaders differ in how they
-// print invalid bytes; redactTokens then removes the whole word.
-func soundCloudTokens(raw string) []string {
-	_, rest, _ := strings.Cut(raw, "://")
+// soundCloudTokens reads private-link tokens from a source URL. It reports false
+// when the URL can hold a token that it cannot read. It does not use url.Parse,
+// so a malformed URL still gives up its token for redaction. Only the leading
+// token characters are kept, because downloaders differ in how they print
+// invalid bytes; redactTokens then removes the whole word.
+func soundCloudTokens(raw string) ([]string, bool) {
+	rest := raw
+	if _, after, found := strings.Cut(raw, "://"); found {
+		rest = after
+	}
+	decoded, readable := unescapeAll(rest)
 	rest, _, _ = strings.Cut(rest, "#")
 	rest, query, _ := strings.Cut(rest, "?")
 	authority, path, _ := strings.Cut(rest, "/")
 	host, _, _ := strings.Cut(authority[strings.LastIndex(authority, "@")+1:], ":")
-	if !isSoundCloudHost(host) {
-		return nil
+	host, hostReadable := unescapeAll(host)
+	if hostReadable && !isSoundCloudHost(host) {
+		return nil, true
 	}
-	_, secrets, _ := redactSoundCloudPath(path)
+	_, secrets, pathReadable := redactSoundCloudPath(path)
+	parameters := 0
 	for _, pair := range strings.Split(query, "&") {
 		name, value, _ := strings.Cut(pair, "=")
-		if name, ok := unescapeAll(name); ok && strings.EqualFold(name, "secret_token") {
+		if name, _ = unescapeAll(name); strings.EqualFold(name, "secret_token") {
+			parameters++
 			value, _ = unescapeAll(value)
 			secrets = append(secrets, value)
 		}
+	}
+	// Another mention is a token in a fragment, a path or a nested query.
+	if !readable || !hostReadable || !pathReadable || strings.Count(strings.ToLower(decoded), "secret_token") != parameters {
+		return nil, false
 	}
 	var tokens []string
 	for _, secret := range secrets {
@@ -240,9 +260,19 @@ func soundCloudTokens(raw string) []string {
 		}
 		if end > len("s-") {
 			tokens = append(tokens, secret[:end])
+		} else if end < len(secret) {
+			return nil, false
 		}
 	}
-	return tokens
+	return tokens, true
+}
+
+// hideText replaces all of text but its line ending.
+func hideText(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return text
+	}
+	return HiddenText + text[len(strings.TrimRight(text, "\r\n")):]
 }
 
 func redactTokens(word string, tokens []string) string {
