@@ -34,6 +34,7 @@ var (
 	soundCloudHostPath = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])soundcloud\.com\.?(?::\d+)?)(` + pathSeparator + `+` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	soundCloudLogPath  = regexp.MustCompile(`(?i)(\[soundcloud[^\]\s]*\]\s+)(` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	secretTokenParam   = regexp.MustCompile(`(?i)(secret_?token\\*["']?\s*[=:]\s*\\*["']?)[^\s"'&,;}\]\\]+`)
+	possibleToken      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9])s-[a-zA-Z0-9_-]`)
 	textWord           = regexp.MustCompile(`[^\s/"'<>?#&=:,;()\[\]{}|\\]+`)
 )
 
@@ -217,6 +218,22 @@ func SourceURLRedactor(rawURLs ...string) func(string) string {
 			return redactTokens(word, tokens)
 		})
 	}
+}
+
+// RedactPossibleTokens hides every word that looks like a SoundCloud private-link
+// token. Use it for output about tracks whose URLs are not known. It can also
+// hide an ordinary name that starts with "s-".
+func RedactPossibleTokens(text string) string {
+	return textWord.ReplaceAllStringFunc(text, func(word string) string {
+		decoded, ok := unescapeAll(word)
+		switch {
+		case !ok:
+			return redactedURL
+		case decoded == word && !strings.HasPrefix(word, "s-"), !possibleToken.MatchString(decoded):
+			return word
+		}
+		return redactedSoundCloudSecret
+	})
 }
 
 // soundCloudTokens reads private-link tokens from a source URL. It reports false

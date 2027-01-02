@@ -582,8 +582,10 @@ func sourceOutputRedactor(urls []string) func(string) string {
 }
 
 // applyFlowObservers redacts the command's output before it reaches observers.
-// urls are the links that the command handles besides the source's own.
+// urls are the links that the command handles besides the source's own, or none
+// if they are not known, as in a run without preflight.
 func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, urls ...string) ExecSpec {
+	unlisted := len(urls) == 0
 	urls = append([]string{source.URL}, urls...)
 	private := slices.ContainsFunc(urls, func(raw string) bool {
 		return strings.TrimSpace(raw) != output.DisplayURL(raw)
@@ -591,9 +593,14 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 	// A public SoundCloud list can still contain tracks with private links.
 	if private || source.Type == config.SourceTypeSoundCloud {
 		redact := sourceOutputRedactor(urls)
+		// A list with private links can gain another one after it was read.
+		guess := source.Type == config.SourceTypeSoundCloud && (private || unlisted)
 		prior := spec.RedactOutput
 		spec.RedactOutput = func(line string) string {
 			line = redact(line)
+			if guess {
+				line = output.RedactPossibleTokens(line)
+			}
 			if prior != nil {
 				return prior(line)
 			}
@@ -845,12 +852,17 @@ func (s *Syncer) runGenericAdapter(
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome
 	}
-	// An append-only run downloads one track URL at a time, and that link can
-	// have its own secret.
-	commandURLs := []string{sourceForExec.URL}
-	for _, track := range plannedTracks {
-		if track.URL != "" && track.URL != "NA" {
-			commandURLs = append(commandURLs, track.URL)
+	// Every track link can have its own secret. scdl reads the whole list even
+	// when udl skipped some tracks or planned no downloads.
+	var commandURLs []string
+	if sourceForExec.URL != source.URL {
+		commandURLs = append(commandURLs, sourceForExec.URL)
+	}
+	for _, tracks := range [][]soundCloudRemoteTrack{plannedTracks, stateSwap.RemoteTracks, stateSwap.listedTracks} {
+		for _, track := range tracks {
+			if track.URL != "" && track.URL != "NA" {
+				commandURLs = append(commandURLs, track.URL)
+			}
 		}
 	}
 	spec = s.applyFlowObservers(spec, &flow, source, commandURLs...)

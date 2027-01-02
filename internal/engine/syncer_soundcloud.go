@@ -12,11 +12,14 @@ import (
 )
 
 type soundCloudStateSwap struct {
-	OriginalSyncPath     string
-	TempSyncPath         string
-	OriginalArchivePath  string
-	TempArchivePath      string
-	RemoteTracks         []soundCloudRemoteTrack
+	OriginalSyncPath    string
+	TempSyncPath        string
+	OriginalArchivePath string
+	TempArchivePath     string
+	RemoteTracks        []soundCloudRemoteTrack
+	// listedTracks are all tracks read for an interactive plan, even if the
+	// listing was too incomplete to set RemoteTracks. They only inform redaction.
+	listedTracks         []soundCloudRemoteTrack
 	priorEntries         []soundCloudSyncEntry
 	CanRemoveDeparted    bool
 	departuresUnverified error

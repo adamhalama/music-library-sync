@@ -3108,7 +3108,7 @@ func TestSoundCloudPreflightErrorsRedactPrivateSecrets(t *testing.T) {
 		t.Skip("uses a shell script")
 	}
 	dir := t.TempDir()
-	script := "#!/bin/sh\necho \"$@\" >&2\necho 'ERROR: [soundcloud:set] user/sets/name/s-SECRET: 404' >&2\nexit 1\n"
+	script := "#!/bin/sh\necho \"$@\" >&2\necho 'ERROR: [soundcloud:set] user/sets/name/s-SECRET: 404' >&2\necho 'token %73-MYSECRET' >&2\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -3117,7 +3117,7 @@ func TestSoundCloudPreflightErrorsRedactPrivateSecrets(t *testing.T) {
 	_, ordinary := enumerateSoundCloudTracksWithLimit(context.Background(), source, 0)
 	_, streaming := StreamSoundCloudTracks(context.Background(), source, 0, nil)
 	for _, err := range []error{ordinary, streaming} {
-		if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Count(err.Error(), "/s-REDACTED") != 3 {
+		if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Count(err.Error(), "/s-REDACTED") != 3 || !strings.Contains(err.Error(), "token s-REDACTED") {
 			t.Fatalf("unexpected SoundCloud preflight error: %v", err)
 		}
 	}

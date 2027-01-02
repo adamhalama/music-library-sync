@@ -232,7 +232,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), output.SourceURLRedactor(listURL)(strings.TrimSpace(stderr.String())))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), redactSoundCloudListError(listURL, strings.TrimSpace(stderr.String())))
 		}
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
@@ -244,6 +244,12 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 		return tracks, nil
 	}
 	return parseSoundCloudTrackList(payload)
+}
+
+// redactSoundCloudListError hides private links in a failed listing. The tracks
+// are not known yet, so any word that looks like a token has to go.
+func redactSoundCloudListError(listURL, detail string) string {
+	return output.RedactPossibleTokens(output.SourceURLRedactor(listURL)(detail))
 }
 
 func StreamSoundCloudTracks(ctx context.Context, source config.Source, limit int, onTrack func(SoundCloudRemoteTrack) error) ([]SoundCloudRemoteTrack, error) {
@@ -317,7 +323,7 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 	if err := cmd.Wait(); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), output.SourceURLRedactor(listURL)(detail))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), redactSoundCloudListError(listURL, detail))
 		}
 		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}

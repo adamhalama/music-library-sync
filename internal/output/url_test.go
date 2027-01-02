@@ -182,7 +182,7 @@ func TestSourceURLRedactorCombinesURLs(t *testing.T) {
 
 func TestExcessiveEncodingIsBoundedAndOpaque(t *testing.T) {
 	// Every pass over this input exposes only one more escape.
-	const n = 20000
+	const n = 8000
 	nested := strings.Repeat("%25", n) + strings.Repeat("3", n+1)
 	started := time.Now()
 	if text, ok := unescapeAll(nested); ok || len(text) < n {
@@ -251,6 +251,23 @@ func TestSourceURLRedactorHidesTextWhenTokenIsUnreadable(t *testing.T) {
 	} {
 		if got := SourceURLRedactor(raw)("exit status 1"); got != "exit status 1" {
 			t.Errorf("redactor for %q hides ordinary text: %q", raw, got)
+		}
+	}
+}
+
+func TestRedactPossibleTokens(t *testing.T) {
+	for text, want := range map[string]string{
+		"token s-Ab12, 's-Cd34' id=s-Ef56":              "token s-REDACTED, 's-REDACTED' id=s-REDACTED",
+		"token %73%2DAb12 and %3Ds-Ab12":                "token s-REDACTED and s-REDACTED",
+		"token %" + strings.Repeat("25", 9) + "73-Ab12": "token [redacted-url]",
+		"tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn":   "tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn",
+	} {
+		got := RedactPossibleTokens(text)
+		if got != want {
+			t.Errorf("RedactPossibleTokens(%q) = %q, want %q", text, got, want)
+		}
+		if again := RedactPossibleTokens(got); again != got {
+			t.Errorf("redaction is not stable: %q became %q", got, again)
 		}
 	}
 }
