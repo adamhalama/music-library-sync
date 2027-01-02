@@ -206,6 +206,7 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 		t.Skip("uses a shell script")
 	}
 	const playlistURL = "https://soundcloud.com/artist/sets/mix/s-PLAYLIST"
+	const publicURL = "https://soundcloud.com/artist/likes"
 	const longURL = "https://soundcloud.com/artist/extended-mix/s-TRACK"
 	unreadableURL := "https://soundcloud.com/artist/extended-mix?secret_token=%" + strings.Repeat("25", 8) + "73-TRACK"
 	long := soundCloudRemoteTrack{ID: "123", Title: "Extended Mix", URL: longURL}
@@ -224,12 +225,16 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 		hidden     bool
 	}{
 		{name: "private playlist", url: playlistURL, tracks: []soundCloudRemoteTrack{long}},
-		{name: "public list", url: "https://soundcloud.com/artist/likes", tracks: []soundCloudRemoteTrack{long}},
+		{name: "public list", url: publicURL, tracks: []soundCloudRemoteTrack{long}},
 		{name: "unreadable token", url: playlistURL, tracks: []soundCloudRemoteTrack{unreadable}, hidden: true},
 		{name: "plan", url: playlistURL, tracks: []soundCloudRemoteTrack{long, short}, opts: planOptions},
 		{name: "plan from an incomplete list", url: playlistURL, tracks: []soundCloudRemoteTrack{unreadable, short}, incomplete: true, opts: planOptions, hidden: true},
+		{name: "public list with missing links", url: publicURL, tracks: []soundCloudRemoteTrack{short, {ID: "457", Title: "No link", URL: "NA"}, {ID: "458", Title: "Empty link"}}},
+		{name: "public list with an API link", url: publicURL, tracks: []soundCloudRemoteTrack{short, {ID: "457", Title: "API", URL: "https://api.soundcloud.com/tracks/457"}}},
+		{name: "incomplete public list", url: publicURL, tracks: []soundCloudRemoteTrack{short}, incomplete: true},
+		{name: "plan from an incomplete public list", url: publicURL, tracks: []soundCloudRemoteTrack{{ID: "455", Title: "Other", URL: "https://soundcloud.com/artist/other"}, short}, incomplete: true, opts: planOptions},
 		{name: "no preflight", url: playlistURL, opts: SyncOptions{NoPreflight: true}},
-		{name: "public list without preflight", url: "https://soundcloud.com/artist/likes", opts: SyncOptions{NoPreflight: true}},
+		{name: "public list without preflight", url: publicURL, opts: SyncOptions{NoPreflight: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Keep the user's SoundCloud sign-in out of the test.
@@ -259,7 +264,7 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 					t.Errorf("execution URL changed: %q", adapter.source.URL)
 				}
 				spec.Bin = "/bin/sh"
-				spec.Args = []string{"-c", "echo 'token s-TRACK'; echo 'token %73%2DTRACK'; echo 'token %2573%252DTRACK from s-PLAYLIST' >&2; exit 23"}
+				spec.Args = []string{"-c", "echo 'token s-TRACK'; echo 'token %73%2DTRACK'; echo 'token+s-TRACK (`s-TRACK`)'; echo 'token %2573%252DTRACK from s-PLAYLIST' >&2; exit 23"}
 				return NewSubprocessRunner(nil, &stdout, &stderr).Run(ctx, spec)
 			})
 			syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, output.NewJSONEmitter(&jsonOutput))
@@ -281,6 +286,22 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompletePublicListKeepsOrdinaryNames(t *testing.T) {
+	// Possible tokens are only hidden where an unknown private link could appear.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := longTrackTestConfig(t, "scdl")
+	stubLongTrackListing(t, []soundCloudRemoteTrack{{ID: "456", Title: "Short", URL: "https://soundcloud.com/artist/s-house"}})
+	stubTrackDuration(t, func(_ context.Context, track soundCloudRemoteTrack) (float64, string) { return 60, track.Title })
+	runner := &execResultRunner{result: ExecResult{ExitCode: 23}}
+	if _, err := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, nil).Sync(context.Background(), cfg, SyncOptions{}); err != nil || len(runner.specs) != 1 {
+		t.Fatalf("expected one run, got %d, %v", len(runner.specs), err)
+	}
+	const line = "[soundcloud] artist/s-house: Downloading"
+	if got := runner.specs[0].RedactOutput(line); got != line {
+		t.Fatalf("redacted an ordinary name: %q", got)
 	}
 }
 

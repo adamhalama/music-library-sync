@@ -257,10 +257,16 @@ func TestSourceURLRedactorHidesTextWhenTokenIsUnreadable(t *testing.T) {
 
 func TestRedactPossibleTokens(t *testing.T) {
 	for text, want := range map[string]string{
-		"token s-Ab12, 's-Cd34' id=s-Ef56":              "token s-REDACTED, 's-REDACTED' id=s-REDACTED",
-		"token %73%2DAb12 and %3Ds-Ab12":                "token s-REDACTED and s-REDACTED",
-		"token %" + strings.Repeat("25", 9) + "73-Ab12": "token [redacted-url]",
-		"tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn":   "tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn",
+		"token s-Ab12, 's-Cd34' id=s-Ef56":                                             "token s-REDACTED, 's-REDACTED' id=s-REDACTED",
+		"token %73%2DAb12 and %3Ds-Ab12":                                               "token s-REDACTED and s-REDACTED",
+		"token %" + strings.Repeat("25", 9) + "73-Ab12":                                "token [redacted-url]",
+		"`s-Ab12` token+s-Cd34 (s-Ef56) [s-Gh78] <s-Ij90> \u201cs-Kl12\u201d *s-Mn34*": "`s-REDACTED` token+s-REDACTED (s-REDACTED) [s-REDACTED] <s-REDACTED> \u201cs-REDACTED\u201d *s-REDACTED*",
+		`b'x\ns-Ab12' "\u0026s-Cd34" \x60s-Ef56`:                                       `b'x\ns-REDACTED' "\u0026s-REDACTED" \x60s-REDACTED`,
+		"\x1b[0;31ms-Ab12\x1b[0m token+%73%2DCd34 `%2573-Ef56` %60s-Gh78%60":           "\x1b[0;31ms-REDACTED\x1b[0m token+s-REDACTED `s-REDACTED` s-REDACTED",
+		"[soundcloud] Logging in":                                                      "[soundcloud] Logging in",
+		"WARNING: Provided authorization token is invalid. Continuing as guest":        "WARNING: Provided authorization token is invalid. Continuing as guest",
+		"/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026":                       "/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026",
+		"tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn":                                  "tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn",
 	} {
 		got := RedactPossibleTokens(text)
 		if got != want {

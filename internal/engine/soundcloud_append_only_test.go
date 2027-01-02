@@ -317,7 +317,7 @@ func testAppendOnlyRedaction(t *testing.T, trackURL, wantLine, wantError, wantSt
 func TestHiddenOutputKeepsSignInSignals(t *testing.T) {
 	unreadable := "https://soundcloud.com/user/track?secret_token=%" + strings.Repeat("25", 8) + "73-TRACK"
 	source := config.Source{Type: config.SourceTypeSoundCloud, URL: "https://soundcloud.com/user/likes", Adapter: config.AdapterSpec{Kind: "scdl"}}
-	spec := (&Syncer{}).applyFlowObservers(ExecSpec{}, nil, source, unreadable)
+	spec := (&Syncer{}).applyFlowObservers(ExecSpec{}, nil, source, true, unreadable)
 	got := spec.RedactOutput("[soundcloud] Logging in\ntoken s-TRACK\nWARNING: s-TRACK " + soundCloudGuestFallback + " s-TRACK\n")
 	lines := strings.Split(got, "\n")
 	if strings.Contains(got, "TRACK") || len(lines) != 4 || !soundCloudLoginConfirmed(lines[0]) || lines[1] != output.HiddenText || !strings.Contains(lines[2], soundCloudGuestFallback) {

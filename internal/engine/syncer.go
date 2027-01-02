@@ -582,10 +582,9 @@ func sourceOutputRedactor(urls []string) func(string) string {
 }
 
 // applyFlowObservers redacts the command's output before it reaches observers.
-// urls are the links that the command handles besides the source's own, or none
-// if they are not known, as in a run without preflight.
-func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, urls ...string) ExecSpec {
-	unlisted := len(urls) == 0
+// urls are the links that the command handles besides the source's own.
+// unknownTracks reports that it can also handle tracks without a known link.
+func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, unknownTracks bool, urls ...string) ExecSpec {
 	urls = append([]string{source.URL}, urls...)
 	private := slices.ContainsFunc(urls, func(raw string) bool {
 		return strings.TrimSpace(raw) != output.DisplayURL(raw)
@@ -594,7 +593,7 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 	if private || source.Type == config.SourceTypeSoundCloud {
 		redact := sourceOutputRedactor(urls)
 		// A list with private links can gain another one after it was read.
-		guess := source.Type == config.SourceTypeSoundCloud && (private || unlisted)
+		guess := source.Type == config.SourceTypeSoundCloud && (private || unknownTracks)
 		prior := spec.RedactOutput
 		spec.RedactOutput = func(line string) string {
 			line = redact(line)
@@ -858,14 +857,20 @@ func (s *Syncer) runGenericAdapter(
 	if sourceForExec.URL != source.URL {
 		commandURLs = append(commandURLs, sourceForExec.URL)
 	}
+	// Only a listing confirmed as complete, which removals also need, names all
+	// tracks. An append-only run hands scdl a single track instead of the list.
+	unknownTracks := !stateSwap.CanRemoveDeparted && !sourceForExec.AppendOnlyStaging
 	for _, tracks := range [][]soundCloudRemoteTrack{plannedTracks, stateSwap.RemoteTracks, stateSwap.listedTracks} {
 		for _, track := range tracks {
+			if !isSoundCloudPageURL(track.URL) {
+				unknownTracks = true
+			}
 			if track.URL != "" && track.URL != "NA" {
 				commandURLs = append(commandURLs, track.URL)
 			}
 		}
 	}
-	spec = s.applyFlowObservers(spec, &flow, source, commandURLs...)
+	spec = s.applyFlowObservers(spec, &flow, source, unknownTracks, commandURLs...)
 	var signedIn, guestFallback atomic.Bool
 	provedSignIn := false
 	if signIn.token != "" {
@@ -1104,7 +1109,7 @@ func (s *Syncer) runGenericAdapter(
 				Message:   fmt.Sprintf("[%s] spotify auth retry setup failed: %v", source.ID, retryErr),
 			})
 		} else {
-			retrySpec = s.applyFlowObservers(retrySpec, &flow, source, commandURLs...)
+			retrySpec = s.applyFlowObservers(retrySpec, &flow, source, unknownTracks, commandURLs...)
 			retryHint := "paste redirected URL in terminal when prompted"
 			retryMode := "manual"
 			if opensBrowser {

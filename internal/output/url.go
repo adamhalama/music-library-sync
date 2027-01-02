@@ -34,8 +34,11 @@ var (
 	soundCloudHostPath = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])soundcloud\.com\.?(?::\d+)?)(` + pathSeparator + `+` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	soundCloudLogPath  = regexp.MustCompile(`(?i)(\[soundcloud[^\]\s]*\]\s+)(` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	secretTokenParam   = regexp.MustCompile(`(?i)(secret_?token\\*["']?\s*[=:]\s*\\*["']?)[^\s"'&,;}\]\\]+`)
-	possibleToken      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9])s-[a-zA-Z0-9_-]`)
-	textWord           = regexp.MustCompile(`[^\s/"'<>?#&=:,;()\[\]{}|\\]+`)
+	// A token can follow any character that is not part of a name, or an escape
+	// that ends in a letter or digit, such as \n, \u0026 or a color code. Names
+	// such as "tracks-1" and ".udl-stage-s-1" do not match.
+	possibleToken = regexp.MustCompile(`(^|[^a-zA-Z0-9_-]|\\(?:[abfnrtv]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})|\x1b\[[0-9;]*m)(?:s|%(?:25){0,7}73)(?:-|%(?:25){0,7}2[dD])[a-zA-Z0-9_%-]+`)
+	textWord      = regexp.MustCompile(`[^\s/"'<>?#&=:,;()\[\]{}|\\]+`)
 )
 
 // DisplayURL keeps only the public parts of an HTTP source URL. Never return
@@ -220,16 +223,18 @@ func SourceURLRedactor(rawURLs ...string) func(string) string {
 	}
 }
 
-// RedactPossibleTokens hides every word that looks like a SoundCloud private-link
+// RedactPossibleTokens hides everything that looks like a SoundCloud private-link
 // token. Use it for output about tracks whose URLs are not known. It can also
 // hide an ordinary name that starts with "s-".
 func RedactPossibleTokens(text string) string {
+	text = possibleToken.ReplaceAllString(text, "${1}"+redactedSoundCloudSecret)
+	// What is left can hide the character before the token, as in "%3Ds-...".
 	return textWord.ReplaceAllStringFunc(text, func(word string) string {
 		decoded, ok := unescapeAll(word)
 		switch {
 		case !ok:
 			return redactedURL
-		case decoded == word && !strings.HasPrefix(word, "s-"), !possibleToken.MatchString(decoded):
+		case decoded == word, possibleToken.ReplaceAllString(decoded, "${1}"+redactedSoundCloudSecret) == decoded:
 			return word
 		}
 		return redactedSoundCloudSecret

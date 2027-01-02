@@ -129,6 +129,20 @@ func SoundCloudURLHasResourcePath(raw string) bool {
 	return err == nil && len(strings.Split(strings.Trim(parsed.Path, "/"), "/")) > 1
 }
 
+// isSoundCloudPageURL reports whether a track's URL is its page, which shows if
+// the track has a private link. An API address, or NA, leaves that unknown.
+func isSoundCloudPageURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com":
+		return SoundCloudURLHasResourcePath(raw)
+	}
+	return false
+}
+
 func detectSoundCloudMode(args []string) string {
 	if hasFlagArg(args, "-a") {
 		return "-a"
