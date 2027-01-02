@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 type Adapter struct{}
@@ -72,7 +72,7 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 		displayArgs = append(displayArgs, stateFilePath)
 	} else {
 		args = append(args, source.URL, "--save-file", stateFilePath)
-		displayArgs = append(displayArgs, sanitizeURL(source.URL), "--save-file", stateFilePath)
+		displayArgs = append(displayArgs, output.DisplayURL(source.URL), "--save-file", stateFilePath)
 	}
 
 	args = append(args,
@@ -103,16 +103,6 @@ func formatCommand(bin string, args []string) string {
 	parts := []string{bin}
 	parts = append(parts, args...)
 	return strings.Join(parts, " ")
-}
-
-func sanitizeURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
 }
 
 func resolveSpotDLBinary() string {

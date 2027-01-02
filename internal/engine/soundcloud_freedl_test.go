@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 func TestParseSoundCloudHydratedSound(t *testing.T) {
@@ -296,5 +301,157 @@ func TestBrowserDownloadCopyRefusesExistingDestination(t *testing.T) {
 	content, err := os.ReadFile(destination)
 	if err != nil || string(content) != "original" {
 		t.Fatalf("original destination = %q, %v", content, err)
+	}
+}
+
+func TestFreeDLProbeErrorRedactsPrivateTrackSecret(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // No request leaves the process.
+	_, err := fetchSoundCloudFreeDownloadMetadata(ctx, soundCloudRemoteTrack{ID: "1", URL: "https://soundcloud.com/user/track/s-SECRET"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost the request failure cause: %v", err)
+	}
+	for _, raw := range []string{"https://soundcloud.com/user/track/s-SECRET", "https://soundcloud.com/user/track/s-SECRET%zz"} {
+		probe := ProbeSoundCloudFreeDL(ctx, PlanRow{RemoteID: "1", RemoteURL: raw})
+		if probe.Status != SoundCloudFreeDLLookupFailed || probe.Err == "" || strings.Contains(probe.Err, "SECRET") {
+			t.Fatalf("unexpected probe: %+v", probe)
+		}
+	}
+}
+
+func TestSoundCloudFreeDLFailureRecordsRedactPrivateTrackSecret(t *testing.T) {
+	originalEnumerate, originalFetch := enumerateSoundCloudTracksFn, fetchSoundCloudFreeDownloadMetadataFn
+	originalOpen, originalDetect, originalDir := openURLInBrowserFn, detectBrowserDownloadedFileFn, browserDownloadsDirFn
+	t.Cleanup(func() {
+		enumerateSoundCloudTracksFn, fetchSoundCloudFreeDownloadMetadataFn = originalEnumerate, originalFetch
+		openURLInBrowserFn, detectBrowserDownloadedFileFn, browserDownloadsDirFn = originalOpen, originalDetect, originalDir
+	})
+	const trackURL = "https://soundcloud.com/user/track/s-SECRET"
+	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
+		return []soundCloudRemoteTrack{{ID: "111", Title: "Track", URL: trackURL}}, nil
+	}
+	fetched := ""
+	fetchSoundCloudFreeDownloadMetadataFn = func(_ context.Context, track soundCloudRemoteTrack) (soundCloudFreeDownloadMetadata, error) {
+		fetched = track.URL
+		return soundCloudFreeDownloadMetadata{ID: track.ID, Title: track.Title, SoundCloudURL: track.URL, PurchaseURL: "https://hypeddit.com/a/b"}, nil
+	}
+	downloads := t.TempDir()
+	browserDownloadsDirFn = func() (string, error) { return downloads, nil }
+	openURLInBrowserFn = func(context.Context, string) error { return nil }
+	for _, failure := range []error{errBrowserDownloadIdleTimeout, errors.New("detect failed")} {
+		detectBrowserDownloadedFileFn = func(context.Context, string, map[string]mediaFileSnapshot, time.Duration, soundCloudFreeDownloadMetadata) (string, error) {
+			return "", failure
+		}
+		cfg := config.Config{
+			Defaults: config.Defaults{StateDir: t.TempDir(), ArchiveFile: "archive.txt", Threads: 1},
+			Sources: []config.Source{{
+				ID: "free", Enabled: true, Type: config.SourceTypeSoundCloud, TargetDir: t.TempDir(), URL: "https://soundcloud.com/user",
+				StateFile: "free.sync.scdl", Adapter: config.AdapterSpec{Kind: "scdl-freedl"},
+			}},
+		}
+		var events bytes.Buffer
+		syncer := NewSyncer(map[string]Adapter{"scdl-freedl": fakeAdapter{}}, &freeDownloadRunner{}, output.NewJSONEmitter(&events))
+		if _, err := syncer.Sync(context.Background(), cfg, SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if fetched != trackURL {
+			t.Fatalf("lookup URL changed: %q", fetched)
+		}
+		stuckPath, err := resolveSoundCloudFreeDLStuckLogPath(cfg.Defaults.StateDir, "free")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stuck, err := os.ReadFile(stuckPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string]string{"events": events.String(), "stuck log": string(stuck)} {
+			if strings.Contains(data, "SECRET") || !strings.Contains(data, "https://soundcloud.com/user/track/s-REDACTED") {
+				t.Errorf("unexpected %s after %v: %s", name, failure, data)
+			}
+		}
+	}
+}
+
+func TestBrowserLaunchFailureRedactsPrivateURLs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	originalEnumerate, originalFetch := enumerateSoundCloudTracksFn, fetchSoundCloudFreeDownloadMetadataFn
+	originalDir, originalGOOS := browserDownloadsDirFn, runtimeGOOS
+	t.Cleanup(func() {
+		enumerateSoundCloudTracksFn, fetchSoundCloudFreeDownloadMetadataFn = originalEnumerate, originalFetch
+		browserDownloadsDirFn, runtimeGOOS = originalDir, originalGOOS
+	})
+	const trackURL = "https://soundcloud.com/user/track/s-SECRET"
+	const purchaseURL = "https://fixture-user:fixture-pass@hypeddit.com/a/b?token=fixture-query#fixture-fragment"
+	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
+		return []soundCloudRemoteTrack{{ID: "111", Title: "Track", URL: trackURL}}, nil
+	}
+	fetchSoundCloudFreeDownloadMetadataFn = func(_ context.Context, track soundCloudRemoteTrack) (soundCloudFreeDownloadMetadata, error) {
+		return soundCloudFreeDownloadMetadata{ID: track.ID, Title: track.Title, SoundCloudURL: track.URL, PurchaseURL: purchaseURL}, nil
+	}
+	downloads := t.TempDir()
+	browserDownloadsDirFn = func() (string, error) { return downloads, nil }
+
+	// The launcher echoes its argument, a normalized copy and the track link.
+	bin := t.TempDir()
+	opened := filepath.Join(bin, "opened")
+	script := "#!/bin/sh\nprintf %s \"$1\" > '" + opened + "'\necho \"cannot open $1\"\n" +
+		"echo 'tried https://fixture-user@hypeddit.com:443/a/b/?token=fixture-query, referrer " + trackURL + "' >&2\nexit 4\n"
+	if err := os.WriteFile(filepath.Join(bin, "xdg-open"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	runtimeGOOS = "linux"
+
+	cfg := config.Config{
+		Defaults: config.Defaults{StateDir: t.TempDir(), ArchiveFile: "archive.txt", Threads: 1},
+		Sources: []config.Source{{
+			ID: "free", Enabled: true, Type: config.SourceTypeSoundCloud, TargetDir: t.TempDir(), URL: "https://soundcloud.com/user",
+			StateFile: "free.sync.scdl", Adapter: config.AdapterSpec{Kind: "scdl-freedl"},
+		}},
+	}
+	var events bytes.Buffer
+	syncer := NewSyncer(map[string]Adapter{"scdl-freedl": fakeAdapter{}}, &freeDownloadRunner{}, output.NewJSONEmitter(&events))
+	if result, err := syncer.Sync(context.Background(), cfg, SyncOptions{}); err != nil || result.Failed != 1 {
+		t.Fatalf("expected one browser failure, got %+v, %v", result, err)
+	}
+	if got, err := os.ReadFile(opened); err != nil || string(got) != purchaseURL {
+		t.Fatalf("browser URL changed: %q, %v", got, err)
+	}
+	stuckPath, err := resolveSoundCloudFreeDLStuckLogPath(cfg.Defaults.StateDir, "free")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := os.ReadFile(stuckPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"events": events.String(), "stuck log": string(stuck)} {
+		if strings.Contains(data, "fixture-") || strings.Contains(data, "SECRET") || !strings.Contains(data, "cannot open https://hypeddit.com/a/b") || !strings.Contains(data, "exit status 4") {
+			t.Errorf("unexpected %s: %s", name, data)
+		}
+	}
+}
+
+func TestMetadataWarningRedactsPrivateTrackSecret(t *testing.T) {
+	original := applySoundCloudTrackMetadataFn
+	t.Cleanup(func() { applySoundCloudTrackMetadataFn = original })
+	metadata := soundCloudFreeDownloadMetadata{ID: "111", Title: "Track", SoundCloudURL: "https://soundcloud.com/user/track/s-SECRET"}
+	applySoundCloudTrackMetadataFn = func(_ context.Context, _ string, metadata soundCloudFreeDownloadMetadata) error {
+		return errors.New("ffmpeg: comment=" + metadata.SoundCloudURL)
+	}
+	downloaded := filepath.Join(t.TempDir(), "track.mp3")
+	if err := os.WriteFile(downloaded, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var events bytes.Buffer
+	syncer := NewSyncer(nil, nil, output.NewJSONEmitter(&events))
+	if _, err := syncer.stageBrowserDownload(context.Background(), "free", downloaded, t.TempDir(), metadata); err != nil {
+		t.Fatal(err)
+	}
+	if text := events.String(); strings.Contains(text, "SECRET") || !strings.Contains(text, "comment=https://soundcloud.com/user/track/s-REDACTED") {
+		t.Fatalf("unexpected warning: %s", text)
 	}
 }

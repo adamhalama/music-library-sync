@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/jaa/update-downloads/internal/fileops"
@@ -128,6 +129,20 @@ func SoundCloudURLHasResourcePath(raw string) bool {
 	return err == nil && len(strings.Split(strings.Trim(parsed.Path, "/"), "/")) > 1
 }
 
+// isSoundCloudPageURL reports whether a track's URL is its page, which shows if
+// the track has a private link. An API address, or NA, leaves that unknown.
+func isSoundCloudPageURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com":
+		return SoundCloudURLHasResourcePath(raw)
+	}
+	return false
+}
+
 func detectSoundCloudMode(args []string) string {
 	if hasFlagArg(args, "-a") {
 		return "-a"
@@ -227,22 +242,28 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	payload, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", listURL, strings.TrimSpace(stderr.String()))
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), redactSoundCloudListError(listURL, strings.TrimSpace(stderr.String())))
 		}
-		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
+		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
 	if requireComplete {
-		tracks, complete := parseSoundCloudVerificationRows(output)
+		tracks, complete := parseSoundCloudVerificationRows(payload)
 		if stderr.Len() != 0 || !complete {
 			return tracks, fmt.Errorf("%w (yt-dlp returned warnings or invalid track rows)", errIncompleteSoundCloudList)
 		}
 		return tracks, nil
 	}
-	return parseSoundCloudTrackList(output), nil
+	return parseSoundCloudTrackList(payload)
+}
+
+// redactSoundCloudListError hides private links in a failed listing. The tracks
+// are not known yet, so any word that looks like a token has to go.
+func redactSoundCloudListError(listURL, detail string) string {
+	return output.PossibleTokenRedactor(listURL)(output.SourceURLRedactor(listURL)(detail))
 }
 
 func StreamSoundCloudTracks(ctx context.Context, source config.Source, limit int, onTrack func(SoundCloudRemoteTrack) error) ([]SoundCloudRemoteTrack, error) {
@@ -284,12 +305,12 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
+		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
+		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
 
 	tracks := []soundCloudRemoteTrack{}
@@ -311,14 +332,14 @@ func enumerateSoundCloudTracksWithLimitStreaming(ctx context.Context, source con
 	if scanErr := scanner.Err(); scanErr != nil && !errors.Is(scanErr, io.EOF) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, scanErr)
+		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), scanErr)
 	}
 	if err := cmd.Wait(); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", listURL, detail)
+			return nil, fmt.Errorf("yt-dlp preflight failed for %s: %s", output.DisplayURL(listURL), redactSoundCloudListError(listURL, detail))
 		}
-		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", listURL, err)
+		return nil, fmt.Errorf("yt-dlp preflight failed for %s: %w", output.DisplayURL(listURL), err)
 	}
 	return tracks, nil
 }
@@ -364,7 +385,7 @@ func parseSoundCloudVerificationRows(payload []byte) ([]soundCloudRemoteTrack, b
 	return tracks, complete && scanner.Err() == nil
 }
 
-func parseSoundCloudTrackList(payload []byte) []soundCloudRemoteTrack {
+func parseSoundCloudTrackList(payload []byte) ([]soundCloudRemoteTrack, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(payload))
 	tracks := make([]soundCloudRemoteTrack, 0)
 	for scanner.Scan() {
@@ -372,7 +393,10 @@ func parseSoundCloudTrackList(payload []byte) []soundCloudRemoteTrack {
 			tracks = append(tracks, track)
 		}
 	}
-	return tracks
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read yt-dlp track list: %w", err)
+	}
+	return tracks, nil
 }
 
 func parseSoundCloudTrackLine(raw string) (soundCloudRemoteTrack, bool) {

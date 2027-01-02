@@ -2,7 +2,6 @@ package deemix
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 type Adapter struct{}
@@ -86,7 +86,7 @@ func (a *Adapter) BuildExecSpec(source config.Source, defaults config.Defaults, 
 	}
 
 	args := []string{sourceURL}
-	displayArgs := []string{sanitizeURL(sourceURL)}
+	displayArgs := []string{output.DisplayURL(sourceURL)}
 
 	if !containsArg(source.Adapter.ExtraArgs, "--path") {
 		args = append(args, "--path", targetDir)
@@ -119,16 +119,6 @@ func formatCommand(bin string, args []string) string {
 	parts := []string{bin}
 	parts = append(parts, args...)
 	return strings.Join(parts, " ")
-}
-
-func sanitizeURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
 }
 
 func containsArg(args []string, needle string) bool {

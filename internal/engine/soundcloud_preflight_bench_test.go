@@ -33,7 +33,10 @@ func benchmarkParseRemote(b *testing.B, total int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tracks := parseSoundCloudTrackList(payload)
+		tracks, err := parseSoundCloudTrackList(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
 		if len(tracks) != total {
 			b.Fatalf("unexpected track count: got=%d want=%d", len(tracks), total)
 		}
@@ -118,7 +121,10 @@ func benchmarkFullPlan(b *testing.B, total int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tracks := parseSoundCloudTrackList(remotePayload)
+		tracks, err := parseSoundCloudTrackList(remotePayload)
+		if err != nil {
+			b.Fatal(err)
+		}
 		state, err := parseSoundCloudSyncState(statePath)
 		if err != nil {
 			b.Fatalf("parse state: %v", err)

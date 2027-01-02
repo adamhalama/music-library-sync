@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -615,5 +616,34 @@ func TestDoctorSoundCloudCredentialNeedsRefresh(t *testing.T) {
 	report := checker.Check(context.Background(), soundcloudConfig())
 	if !hasErrorContaining(report, "needs refresh") {
 		t.Fatalf("expected stale soundcloud credential error, got %+v", report.Checks)
+	}
+}
+
+func TestRequiredBinariesUsesHighestEnabledMinimumInKeyOrder(t *testing.T) {
+	var cfg config.Config
+	want := map[string]string{"spotdl": "4.10.0", "deemix": "0.4.0", "scdl": "3.2.0", "yt-dlp": "2025.10.0"}
+	for kind, minimum := range want {
+		if kind == "yt-dlp" {
+			kind = "scdl-freedl"
+		}
+		for _, version := range []string{minimum, "", "9999.0.0"} {
+			cfg.Sources = append(cfg.Sources, config.Source{Enabled: version != "9999.0.0", Adapter: config.AdapterSpec{Kind: kind, MinVersion: version}})
+		}
+	}
+	for i := 0; i < 2; i++ {
+		deps := requiredBinaries(cfg, defaultDependencyMatrix())
+		found := map[string]string{}
+		for j, dep := range deps {
+			if j > 0 && deps[j-1].Key >= dep.Key {
+				t.Fatalf("dependencies not sorted and unique: %+v", deps)
+			}
+			found[dep.Key] = dep.MinVersion
+		}
+		for key, version := range want {
+			if found[key] != version {
+				t.Errorf("%s minimum = %q, want %q", key, found[key], version)
+			}
+		}
+		slices.Reverse(cfg.Sources)
 	}
 }

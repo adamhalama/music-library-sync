@@ -27,6 +27,7 @@ type scdlSourcePlan struct {
 	canRemoveDeparted    bool
 	departuresUnverified error
 	departureTracks      []soundCloudRemoteTrack
+	listedTracks         []soundCloudRemoteTrack
 }
 
 func (p *SCDLPlanProvider) Build(
@@ -69,6 +70,7 @@ func (p *SCDLPlanProvider) Build(
 	if checkDepartures {
 		plan.departureTracks = fullTracks
 	}
+	plan.listedTracks = fullTracks
 	plan.canRemoveDeparted = checkDepartures
 	plan.departuresUnverified = departuresUnverified
 	return plan, nil
@@ -270,7 +272,7 @@ func (p *scdlSourcePlan) ApplySelection(manifest ExecutionManifest, opts PlanApp
 		PlannedSoundCloudTracks: plannedTracks,
 		DownloadOrder:           downloadOrder,
 		StateSwap: soundCloudStateSwap{
-			OriginalSyncPath: p.statePath, RemoteTracks: p.departureTracks, priorEntries: p.state.Entries, CanRemoveDeparted: p.canRemoveDeparted && !opts.DryRun,
+			OriginalSyncPath: p.statePath, RemoteTracks: p.departureTracks, listedTracks: p.listedTracks, priorEntries: p.state.Entries, CanRemoveDeparted: p.canRemoveDeparted && !opts.DryRun,
 			departuresUnverified: p.departuresUnverified,
 		},
 	}

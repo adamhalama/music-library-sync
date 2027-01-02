@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -761,63 +762,53 @@ func (c *Checker) matrix() map[string]dependencyMatrixRule {
 
 func requiredBinaries(cfg config.Config, matrix map[string]dependencyMatrixRule) []dependency {
 	seen := map[string]dependency{}
+	require := func(dep dependency) {
+		if prior, ok := seen[dep.Key]; ok {
+			dep.MinVersion = maxVersion(prior.MinVersion, dep.MinVersion)
+		}
+		seen[dep.Key] = dep
+	}
 
-	scdlRule, hasSCDLRule := matrix["scdl"]
-	ytdlpRule, hasYTDLPRule := matrix["yt-dlp"]
 	for _, source := range cfg.Sources {
 		if !source.Enabled {
 			continue
 		}
+		minimum := source.Adapter.MinVersion
 		switch source.Adapter.Kind {
 		case "spotdl":
-			seen["spotdl"] = dependency{
+			require(dependency{
 				Key:        "spotdl",
 				Binary:     resolveSpotDLBinaryForDoctor(),
-				MinVersion: minVersionOrDefault(source.Adapter.MinVersion, "4.0.0"),
-			}
+				MinVersion: minVersionOrDefault(minimum, "4.0.0"),
+			})
 		case "deemix":
-			seen["deemix"] = dependency{
+			require(dependency{
 				Key:        "deemix",
 				Binary:     resolveDeemixBinaryForDoctor(),
-				MinVersion: minVersionOrDefault(source.Adapter.MinVersion, "0.1.0"),
+				MinVersion: minVersionOrDefault(minimum, "0.1.0"),
+			})
+		case "scdl", "scdl-freedl":
+			ytdlpMin := minVersionOrDefault(matrix["yt-dlp"].MinVersion, "0.0.0")
+			if source.Adapter.Kind == "scdl" {
+				if runtime.GOOS == "linux" {
+					require(dependency{Key: "ffmpeg", Binary: "ffmpeg", MinVersion: "0.0.0"})
+				}
+				scdlMin := minVersionOrDefault(matrix["scdl"].MinVersion, "3.0.0")
+				require(dependency{
+					Key:        "scdl",
+					Binary:     "scdl",
+					MinVersion: maxVersion(scdlMin, minVersionOrDefault(minimum, scdlMin)),
+					Matrix:     matrixRulePointer(matrix, "scdl"),
+				})
+			} else {
+				ytdlpMin = maxVersion(ytdlpMin, minVersionOrDefault(minimum, ytdlpMin))
 			}
-		case "scdl":
-			if runtime.GOOS == "linux" {
-				seen["ffmpeg"] = dependency{Binary: "ffmpeg", MinVersion: "0.0.0"}
-			}
-			scdlMin := "3.0.0"
-			if hasSCDLRule && strings.TrimSpace(scdlRule.MinVersion) != "" {
-				scdlMin = scdlRule.MinVersion
-			}
-			scdlMin = maxVersion(scdlMin, minVersionOrDefault(source.Adapter.MinVersion, scdlMin))
-			seen["scdl"] = dependency{
-				Key:        "scdl",
-				Binary:     "scdl",
-				MinVersion: scdlMin,
-				Matrix:     matrixRulePointer(matrix, "scdl"),
-			}
-
-			ytdlpMin := "0.0.0"
-			if hasYTDLPRule && strings.TrimSpace(ytdlpRule.MinVersion) != "" {
-				ytdlpMin = ytdlpRule.MinVersion
-			}
-			seen["yt-dlp"] = dependency{
+			require(dependency{
 				Key:        "yt-dlp",
 				Binary:     "yt-dlp",
 				MinVersion: ytdlpMin,
 				Matrix:     matrixRulePointer(matrix, "yt-dlp"),
-			}
-		case "scdl-freedl":
-			ytdlpMin := "0.0.0"
-			if hasYTDLPRule && strings.TrimSpace(ytdlpRule.MinVersion) != "" {
-				ytdlpMin = ytdlpRule.MinVersion
-			}
-			seen["yt-dlp"] = dependency{
-				Key:        "yt-dlp",
-				Binary:     "yt-dlp",
-				MinVersion: ytdlpMin,
-				Matrix:     matrixRulePointer(matrix, "yt-dlp"),
-			}
+			})
 		}
 	}
 
@@ -825,6 +816,7 @@ func requiredBinaries(cfg config.Config, matrix map[string]dependencyMatrixRule)
 	for _, dep := range seen {
 		result = append(result, dep)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Key < result[j].Key })
 	return result
 }
 

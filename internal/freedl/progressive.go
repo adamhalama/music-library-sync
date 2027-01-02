@@ -523,7 +523,7 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 	}
 
 	plan.Rows = rowSnapshot()
-	_ = WriteJSON(filepath.Join(plan.LogDir, "capture-plan.json"), plan)
+	_ = WriteJSON(filepath.Join(plan.LogDir, "capture-plan.json"), plan.forDisk())
 	_ = send(CapturePlanEvent{Kind: CapturePlanEventDone, Plan: plan})
 }
 

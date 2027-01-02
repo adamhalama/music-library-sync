@@ -237,7 +237,7 @@ func (m tuiCredentialsModel) updateEdit(msg tea.KeyMsg) (tuiCredentialsModel, te
 		default:
 			return m, m.saveEditCmd()
 		}
-	case "esc", "q":
+	case "esc":
 		m.edit = nil
 		return m, nil
 	case "left", "ctrl+b":

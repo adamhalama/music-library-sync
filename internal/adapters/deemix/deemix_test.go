@@ -62,6 +62,7 @@ func TestDeemixBitrateArguments(t *testing.T) {
 
 func TestBuildExecSpec(t *testing.T) {
 	source, defaults := setupDeemixSource(t)
+	source.URL = "https://fixture-user:fixture-pass@open.spotify.com/track/abc123?example=fixture-query#fixture-fragment"
 
 	spec, err := New().BuildExecSpec(source, defaults, 2*time.Minute)
 	if err != nil {
@@ -75,7 +76,7 @@ func TestBuildExecSpec(t *testing.T) {
 	}
 
 	joined := strings.Join(spec.Args, " ")
-	if !strings.Contains(joined, "https://open.spotify.com/track/abc123?si=redacted") {
+	if spec.Args[0] != source.URL {
 		t.Fatalf("expected source url in args, got %v", spec.Args)
 	}
 	if !strings.Contains(joined, "--path "+source.TargetDir) {
@@ -84,7 +85,7 @@ func TestBuildExecSpec(t *testing.T) {
 	if !strings.Contains(joined, "--portable") {
 		t.Fatalf("expected --portable arg, got %v", spec.Args)
 	}
-	if strings.Contains(spec.DisplayCommand, "?si=") {
+	if strings.Contains(spec.DisplayCommand, "fixture-") || !strings.Contains(spec.DisplayCommand, "https://open.spotify.com/track/abc123") {
 		t.Fatalf("expected sanitized URL in display command, got %q", spec.DisplayCommand)
 	}
 	if spec.Stdin == nil {

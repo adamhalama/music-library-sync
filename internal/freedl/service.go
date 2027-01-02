@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/jaa/update-downloads/internal/config"
 	"github.com/jaa/update-downloads/internal/engine"
 	"github.com/jaa/update-downloads/internal/fileops"
+	"github.com/jaa/update-downloads/internal/output"
 	"github.com/jaa/update-downloads/internal/playlists"
 	"github.com/jaa/update-downloads/internal/songchange"
 )
@@ -91,6 +93,21 @@ type CapturePlan struct {
 	PlaylistChecksum string    `json:"playlist_checksum,omitempty"`
 }
 
+// forDisk returns a copy without credentials or private-link tokens. Promotion
+// matches saved rows by track ID and local path, so it never needs the URLs.
+func (plan CapturePlan) forDisk() CapturePlan {
+	redact := output.SourceURLRedactor(plan.Job.SourceURL)
+	plan.Job.SourceURL = output.DisplayURL(plan.Job.SourceURL)
+	plan.Rows = slices.Clone(plan.Rows)
+	for i := range plan.Rows {
+		row := &plan.Rows[i]
+		row.FreeDLProbe.Err = redact(output.SourceURLRedactor(row.RemoteURL)(row.FreeDLProbe.Err))
+		row.RemoteURL = output.DisplayURL(row.RemoteURL)
+		row.FreeDLProbe.PurchaseURL = output.DisplayURL(row.FreeDLProbe.PurchaseURL)
+	}
+	return plan
+}
+
 const AppendOnlyPromotionReason = "append-only source, not replaced"
 
 type PromotionAction string
@@ -126,6 +143,11 @@ type PromotionPlan struct {
 	Rows         []PromotionRow `json:"rows"`
 	BackupRoot   string         `json:"backup_root"`
 	LogDir       string         `json:"log_dir"`
+}
+
+func (plan PromotionPlan) forDisk() PromotionPlan {
+	plan.Job.SourceURL = output.DisplayURL(plan.Job.SourceURL)
+	return plan
 }
 
 type PromotionResult struct {
@@ -313,7 +335,7 @@ func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job 
 		BackupRoot:   filepath.Join(backupDir, runID),
 		LogDir:       filepath.Join(logDir, runID),
 	}
-	_ = WriteJSON(filepath.Join(plan.LogDir, "promotion-plan.json"), plan)
+	_ = WriteJSON(filepath.Join(plan.LogDir, "promotion-plan.json"), plan.forDisk())
 	return plan, nil
 }
 
@@ -430,6 +452,7 @@ func (s Service) ApplyPromotionPlan(ctx context.Context, plan PromotionPlan, con
 	return result
 }
 
+// WriteJSON atomically replaces path with an owner-only file.
 func WriteJSON(path string, value any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -439,7 +462,7 @@ func WriteJSON(path string, value any) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return os.WriteFile(path, payload, 0o644)
+	return fileops.ReplaceDurable(path, payload)
 }
 
 func AppendEvent(path string, value any) error {

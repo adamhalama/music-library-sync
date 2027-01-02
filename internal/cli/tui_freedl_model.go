@@ -77,6 +77,8 @@ type tuiFreeDLModel struct {
 	limitInput         string
 	limitInputErr      string
 	limitEditing       bool
+	planner            freeDLPlanner
+	planEvents         <-chan freedl.CapturePlanEvent
 	planningStages     map[string]string
 	selectionOverrides map[string]bool
 
@@ -109,9 +111,9 @@ type tuiFreeDLLoadedMsg struct {
 	Err  error
 }
 
-type tuiFreeDLPlanMsg struct {
-	Plan freedl.CapturePlan
-	Err  error
+type freeDLPlanner interface {
+	BuildCapturePlanProgress(context.Context, config.Config, freedl.Job) <-chan freedl.CapturePlanEvent
+	BuildCapturePlanProgressForPlaylist(context.Context, config.Config, freedl.Job, playlists.Snapshot) <-chan freedl.CapturePlanEvent
 }
 
 type tuiFreeDLPlanEventMsg struct {
@@ -136,6 +138,7 @@ type tuiFreeDLApplyMsg struct {
 func newTUIFreeDLModel(app *AppContext) tuiFreeDLModel {
 	return tuiFreeDLModel{
 		app:     app,
+		planner: freedl.Service{},
 		phase:   tuiFreeDLPhaseLoading,
 		formats: []string{freedl.TargetAuto, freedl.TargetMP3320, freedl.TargetAAC256, freedl.TargetWAV},
 	}
@@ -196,16 +199,6 @@ func (m tuiFreeDLModel) Update(msg tea.Msg) (tuiFreeDLModel, tea.Cmd) {
 				m.phase = tuiFreeDLPhaseSelect
 			}
 		}
-	case tuiFreeDLPlanMsg:
-		m.cancel = nil
-		if typed.Err != nil {
-			m.err = typed.Err
-			m.phase = tuiFreeDLPhaseFailed
-			return m, nil
-		}
-		m.plan = &typed.Plan
-		m.phase = tuiFreeDLPhasePlan
-		m.rowCursor = 0
 	case tuiFreeDLPlanEventMsg:
 		return m.updatePlanEvent(typed)
 	case tuiFreeDLCaptureMsg:
@@ -267,9 +260,7 @@ func (m tuiFreeDLModel) updateKey(msg tea.KeyMsg) (tuiFreeDLModel, tea.Cmd) {
 			m.limitEditing = false
 			return m, nil
 		case "backspace", "ctrl+h":
-			if len(m.limitInput) > 0 {
-				m.limitInput = m.limitInput[:len(m.limitInput)-1]
-			}
+			m.limitInput = deleteLastRune(m.limitInput)
 			m.limitInputErr = ""
 			return m, nil
 		default:
@@ -402,6 +393,11 @@ func (m tuiFreeDLModel) updateKey(msg tea.KeyMsg) (tuiFreeDLModel, tea.Cmd) {
 }
 
 func (m tuiFreeDLModel) startPlan() (tuiFreeDLModel, tea.Cmd) {
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+		m.planEvents = nil
+	}
 	if len(m.jobs) == 0 {
 		m.err = fmt.Errorf("no enabled SoundCloud Free DL jobs configured")
 		m.phase = tuiFreeDLPhaseFailed
@@ -414,40 +410,44 @@ func (m tuiFreeDLModel) startPlan() (tuiFreeDLModel, tea.Cmd) {
 	m.phase = tuiFreeDLPhasePlanning
 	m.err = nil
 	m.plan = nil
+	m.rowCursor = 0
 	m.planningStages = map[string]string{}
 	m.selectionOverrides = map[string]bool{}
 	// Each call starts a planner that writes the run's capture-plan.json.
-	var events <-chan freedl.CapturePlanEvent
 	if m.playlistSnapshot != nil {
-		events = freedl.Service{}.BuildCapturePlanProgressForPlaylist(ctx, m.mainConfig, job, *m.playlistSnapshot)
+		m.planEvents = m.planner.BuildCapturePlanProgressForPlaylist(ctx, m.mainConfig, job, *m.playlistSnapshot)
 	} else {
-		events = freedl.Service{}.BuildCapturePlanProgress(ctx, m.mainConfig, job)
+		m.planEvents = m.planner.BuildCapturePlanProgress(ctx, m.mainConfig, job)
 	}
-	return m, waitFreeDLPlanEvent(events)
+	return m, waitFreeDLPlanEvent(m.planEvents)
 }
 
 func waitFreeDLPlanEvent(events <-chan freedl.CapturePlanEvent) tea.Cmd {
 	return func() tea.Msg {
 		event, ok := <-events
 		if !ok {
-			return tuiFreeDLPlanEventMsg{Event: freedl.CapturePlanEvent{Kind: freedl.CapturePlanEventFailed, Err: fmt.Errorf("planning stopped before completion")}}
+			event = freedl.CapturePlanEvent{Kind: freedl.CapturePlanEventFailed, Err: fmt.Errorf("planning stopped before completion")}
 		}
 		return tuiFreeDLPlanEventMsg{Event: event, Events: events}
 	}
 }
 
 func (m tuiFreeDLModel) updatePlanEvent(msg tuiFreeDLPlanEventMsg) (tuiFreeDLModel, tea.Cmd) {
-	next := func() tea.Cmd {
-		if msg.Events == nil {
-			return nil
-		}
-		return waitFreeDLPlanEvent(msg.Events)
+	// Each planner creates a fresh channel. Its identity distinguishes even
+	// same-second replans and late close notifications from canceled workers.
+	if m.planEvents == nil || msg.Events != m.planEvents {
+		return m, nil
+	}
+	if msg.Event.Kind == freedl.CapturePlanEventDone || msg.Event.Kind == freedl.CapturePlanEventFailed {
+		m.cancel()
+		m.cancel = nil
+		m.planEvents = nil
 	}
 	switch msg.Event.Kind {
 	case freedl.CapturePlanEventStarted:
 		plan := msg.Event.Plan
 		m.plan = &plan
-		return m, next()
+		return m, waitFreeDLPlanEvent(msg.Events)
 	case freedl.CapturePlanEventStage:
 		if m.planningStages == nil {
 			m.planningStages = map[string]string{}
@@ -457,12 +457,11 @@ func (m tuiFreeDLModel) updatePlanEvent(msg tuiFreeDLPlanEventMsg) (tuiFreeDLMod
 			label += ": " + msg.Event.Detail
 		}
 		m.planningStages[msg.Event.Stage] = label
-		return m, next()
+		return m, waitFreeDLPlanEvent(msg.Events)
 	case freedl.CapturePlanEventRow:
 		m.mergePlanRow(msg.Event.Row)
-		return m, next()
+		return m, waitFreeDLPlanEvent(msg.Events)
 	case freedl.CapturePlanEventDone:
-		m.cancel = nil
 		plan := msg.Event.Plan
 		for idx := range plan.Rows {
 			if override, ok := m.selectionOverrides[plan.Rows[idx].RemoteID]; ok {
@@ -474,7 +473,6 @@ func (m tuiFreeDLModel) updatePlanEvent(msg tuiFreeDLPlanEventMsg) (tuiFreeDLMod
 		m.rowCursor = clampIndex(m.rowCursor, len(plan.Rows))
 		return m, nil
 	case freedl.CapturePlanEventFailed:
-		m.cancel = nil
 		m.err = msg.Event.Err
 		if m.err == nil {
 			m.err = fmt.Errorf("planning failed")
@@ -482,7 +480,7 @@ func (m tuiFreeDLModel) updatePlanEvent(msg tuiFreeDLPlanEventMsg) (tuiFreeDLMod
 		m.phase = tuiFreeDLPhaseFailed
 		return m, nil
 	default:
-		return m, next()
+		return m, waitFreeDLPlanEvent(msg.Events)
 	}
 }
 

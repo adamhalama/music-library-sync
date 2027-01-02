@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -419,22 +420,28 @@ func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) P
 }
 
 func buildExecFailureDetails(source config.Source, spec ExecSpec, execResult ExecResult) map[string]any {
+	redact := output.SourceURLRedactor(source.URL)
+	if spec.RedactOutput != nil {
+		// The spec also knows the track URLs and credentials given to the command.
+		redactSource := redact
+		redact = func(text string) string { return spec.RedactOutput(redactSource(text)) }
+	}
 	details := map[string]any{
 		"adapter_kind": source.Adapter.Kind,
-		"command":      spec.DisplayCommand,
+		"command":      redact(spec.DisplayCommand),
 		"exit_code":    execResult.ExitCode,
 		"duration_ms":  execResult.Duration.Milliseconds(),
 		"timed_out":    execResult.TimedOut,
 		"interrupted":  execResult.Interrupted,
 	}
 	if execResult.Err != nil {
-		details["error"] = execResult.Err.Error()
+		details["error"] = redact(execResult.Err.Error())
 	}
 	if stdoutTail := strings.TrimSpace(execResult.StdoutTail); stdoutTail != "" {
-		details["stdout_tail"] = stdoutTail
+		details["stdout_tail"] = redact(stdoutTail)
 	}
 	if stderrTail := strings.TrimSpace(execResult.StderrTail); stderrTail != "" {
-		details["stderr_tail"] = stderrTail
+		details["stderr_tail"] = redact(stderrTail)
 	}
 	return details
 }
@@ -549,7 +556,58 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	}
 }
 
-func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source) ExecSpec {
+// sourceOutputRedactor redacts command output. When a link's token is unreadable
+// and all output must be hidden, it still reports the two sign-in messages that
+// decide whether removals are safe to offer, as fixed text.
+func sourceOutputRedactor(urls []string) func(string) string {
+	redact := output.SourceURLRedactor(urls...)
+	if redact("-") != output.HiddenText {
+		return redact
+	}
+	return func(text string) string {
+		lines := strings.SplitAfter(text, "\n")
+		for i, line := range lines {
+			ending := line[len(strings.TrimRight(line, "\r\n")):]
+			switch {
+			case strings.Contains(line, soundCloudGuestFallback):
+				lines[i] = soundCloudGuestFallback + ending
+			case soundCloudLoginConfirmed(line):
+				lines[i] = "[soundcloud] Logging in" + ending
+			default:
+				lines[i] = redact(line)
+			}
+		}
+		return strings.Join(lines, "")
+	}
+}
+
+// applyFlowObservers redacts the command's output before it reaches observers.
+// urls are the links that the command handles besides the source's own.
+// unknownTracks reports that it can also handle tracks without a known link.
+func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, unknownTracks bool, urls ...string) ExecSpec {
+	urls = append([]string{source.URL}, urls...)
+	private := slices.ContainsFunc(urls, func(raw string) bool {
+		return strings.TrimSpace(raw) != output.DisplayURL(raw)
+	})
+	// A public SoundCloud list can still contain tracks with private links.
+	if private || source.Type == config.SourceTypeSoundCloud {
+		redact := sourceOutputRedactor(urls)
+		// A list with private links can gain another one after it was read.
+		guess := source.Type == config.SourceTypeSoundCloud && (private || unknownTracks)
+		redactUnknown := output.PossibleTokenRedactor(urls...)
+		prior := spec.RedactOutput
+		spec.RedactOutput = func(line string) string {
+			line = redact(line)
+			if guess {
+				line = redactUnknown(line)
+			}
+			if prior != nil {
+				return prior(line)
+			}
+			return line
+		}
+		spec.DisplayCommand = spec.RedactOutput(spec.DisplayCommand)
+	}
 	if flow == nil || flow.Parser == nil {
 		return spec
 	}
@@ -794,7 +852,27 @@ func (s *Syncer) runGenericAdapter(
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome
 	}
-	spec = s.applyFlowObservers(spec, &flow, source)
+	// Every track link can have its own secret. scdl reads the whole list even
+	// when udl skipped some tracks or planned no downloads.
+	var commandURLs []string
+	if sourceForExec.URL != source.URL {
+		commandURLs = append(commandURLs, sourceForExec.URL)
+	}
+	// A listing can omit tracks without a warning, and udl verifies membership
+	// only after a successful run, so scdl can always find a track that udl does
+	// not know. An append-only run hands it a single track instead of the list.
+	unknownTracks := !sourceForExec.AppendOnlyStaging
+	for _, tracks := range [][]soundCloudRemoteTrack{plannedTracks, stateSwap.RemoteTracks, stateSwap.listedTracks} {
+		for _, track := range tracks {
+			if !isSoundCloudPageURL(track.URL) {
+				unknownTracks = true
+			}
+			if track.URL != "" && track.URL != "NA" {
+				commandURLs = append(commandURLs, track.URL)
+			}
+		}
+	}
+	spec = s.applyFlowObservers(spec, &flow, source, unknownTracks, commandURLs...)
 	var signedIn, guestFallback atomic.Bool
 	provedSignIn := false
 	if signIn.token != "" {
@@ -1033,7 +1111,7 @@ func (s *Syncer) runGenericAdapter(
 				Message:   fmt.Sprintf("[%s] spotify auth retry setup failed: %v", source.ID, retryErr),
 			})
 		} else {
-			retrySpec = s.applyFlowObservers(retrySpec, &flow, source)
+			retrySpec = s.applyFlowObservers(retrySpec, &flow, source, unknownTracks, commandURLs...)
 			retryHint := "paste redirected URL in terminal when prompted"
 			retryMode := "manual"
 			if opensBrowser {
@@ -1137,23 +1215,17 @@ func (s *Syncer) runGenericAdapter(
 			})
 		}
 		outcome.Failed++
+		details := buildExecFailureDetails(source, spec, execResult)
+		details["dir"] = spec.Dir
+		details["planned_download_count"] = sourcePreflight.PlannedDownloadCount
+		details["terminal_track_outcomes"] = flow.TerminalTrackOutcomes
 		_ = s.Emitter.Emit(output.Event{
 			Timestamp: s.Now(),
 			Level:     output.LevelError,
 			Event:     output.EventSourceFailed,
 			SourceID:  source.ID,
 			Message:   fmt.Sprintf("[%s] command exited successfully but produced no terminal track outcomes for %d planned downloads", source.ID, sourcePreflight.PlannedDownloadCount),
-			Details: map[string]any{
-				"adapter_kind":            source.Adapter.Kind,
-				"command":                 spec.DisplayCommand,
-				"dir":                     spec.Dir,
-				"exit_code":               execResult.ExitCode,
-				"planned_download_count":  sourcePreflight.PlannedDownloadCount,
-				"terminal_track_outcomes": flow.TerminalTrackOutcomes,
-				"duration_ms":             execResult.Duration.Milliseconds(),
-				"stdout_tail":             strings.TrimSpace(execResult.StdoutTail),
-				"stderr_tail":             strings.TrimSpace(execResult.StderrTail),
-			},
+			Details:   details,
 		})
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome

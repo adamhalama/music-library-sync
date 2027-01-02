@@ -103,7 +103,8 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyMsg:
-		if m.running && (typed.String() == "x" || typed.String() == "ctrl+c") {
+		editingText := m.interactionPrompt != nil && m.interactionPrompt.kind == tuiPromptKindInput
+		if m.running && (typed.String() == "ctrl+c" || typed.String() == "x" && !editingText) {
 			m = m.cancelActiveRun()
 			return m, m.waitRunMsgCmd()
 		}
@@ -140,9 +141,7 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 				m.planLimitInputErr = ""
 				return m, nil
 			case "backspace", "ctrl+h":
-				if len(m.planLimitInput) > 0 {
-					m.planLimitInput = m.planLimitInput[:len(m.planLimitInput)-1]
-				}
+				m.planLimitInput = deleteLastRune(m.planLimitInput)
 				m.planLimitInputErr = ""
 				return m, nil
 			default:
@@ -172,9 +171,7 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 				m.timeoutInputErr = ""
 				return m, nil
 			case "backspace", "ctrl+h":
-				if len(m.timeoutInput) > 0 {
-					m.timeoutInput = m.timeoutInput[:len(m.timeoutInput)-1]
-				}
+				m.timeoutInput = deleteLastRune(m.timeoutInput)
 				m.timeoutInputErr = ""
 				return m, nil
 			default:
@@ -349,14 +346,12 @@ func (m tuiSyncModel) Update(msg tea.Msg) (tuiSyncModel, tea.Cmd) {
 					m.interactionPrompt.reply <- tuiPromptResult{Input: strings.TrimSpace(m.interactionPrompt.input)}
 					m.interactionPrompt = nil
 					return m, m.waitRunMsgCmd()
-				case "esc", "q":
+				case "esc":
 					m.interactionPrompt.reply <- tuiPromptResult{Canceled: true, Err: engine.ErrInterrupted}
 					m.interactionPrompt = nil
 					return m, m.waitRunMsgCmd()
 				case "backspace", "ctrl+h":
-					if len(m.interactionPrompt.input) > 0 {
-						m.interactionPrompt.input = m.interactionPrompt.input[:len(m.interactionPrompt.input)-1]
-					}
+					m.interactionPrompt.input = deleteLastRune(m.interactionPrompt.input)
 					return m, nil
 				default:
 					if len(typed.Runes) > 0 {

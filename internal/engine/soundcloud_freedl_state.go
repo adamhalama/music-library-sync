@@ -3,12 +3,12 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 type soundCloudFreeDLStuckRecord struct {
@@ -26,13 +26,11 @@ type soundCloudFreeDLStuckRecord struct {
 }
 
 func sanitizeSoundCloudFreeDownloadURL(raw string) string {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return raw
+	// yt-dlp prints NA for a track without a URL.
+	if strings.TrimSpace(raw) == "NA" {
+		return "NA"
 	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
+	return output.DisplayURL(raw)
 }
 
 func normalizeSoundCloudStatePath(targetDir string, downloadedPath string) string {
