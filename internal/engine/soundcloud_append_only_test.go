@@ -3,12 +3,15 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/jaa/update-downloads/internal/config"
+	"github.com/jaa/update-downloads/internal/output"
 )
 
 func TestSoundCloudAppendOnlyRefusesUnsafeModesBeforePlanning(t *testing.T) {
@@ -241,5 +244,56 @@ func TestPublishAppendOnlySoundCloudTrackKeepsArchiveWhenStateAppendFails(t *tes
 	row := plan.Rows()[0]
 	if row.Toggleable || row.SelectedByDefault || row.Status != PlanRowAlreadyDownloaded {
 		t.Fatalf("published ID can be downloaded again: %+v", row)
+	}
+}
+
+func TestAppendOnlyOutputRedactsTrackAndPlaylistSecrets(t *testing.T) {
+	const playlistURL = "https://soundcloud.com/user/sets/name/s-PLAYLIST"
+	const trackURL = "https://soundcloud.com/user/track/s-TRACK"
+	original := enumerateSoundCloudTracksFn
+	t.Cleanup(func() { enumerateSoundCloudTracksFn = original })
+	enumerateSoundCloudTracksFn = func(context.Context, config.Source) ([]soundCloudRemoteTrack, error) {
+		return []soundCloudRemoteTrack{{ID: "301", Title: "New", URL: trackURL}}, nil
+	}
+	// Keep the user's SoundCloud sign-in and network out of the test.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	cfg := config.Config{
+		Defaults: config.Defaults{StateDir: t.TempDir(), ArchiveFile: "archive.txt", Threads: 1, CommandTimeoutSeconds: 60},
+		Sources: []config.Source{{
+			ID: "set", Type: config.SourceTypeSoundCloud, Enabled: true, TargetDir: t.TempDir(), URL: playlistURL,
+			StateFile: "set.sync.scdl", Sync: config.SyncPolicy{AppendOnly: true}, Adapter: config.AdapterSpec{Kind: "scdl"},
+		}},
+	}
+	runner := &execResultRunner{result: ExecResult{
+		ExitCode: 23, Err: errors.New("rejected s-TRACK"), StdoutTail: "token s-TRACK", StderrTail: "token %73%2DTRACK from s-PLAYLIST",
+	}}
+	var human, jsonOutput bytes.Buffer
+	syncer := NewSyncer(map[string]Adapter{"scdl": fakeSpotifyAdapter{}}, runner,
+		output.NewMultiEmitter(output.NewHumanEmitter(&human, &human, false, true), output.NewJSONEmitter(&jsonOutput)))
+	result, err := syncer.Sync(context.Background(), cfg, SyncOptions{})
+	if err != nil || result.Failed != 1 || len(runner.specs) != 1 {
+		t.Fatalf("expected one failed download, got %+v, %v, %d commands\n%s", result, err, len(runner.specs), human.String())
+	}
+	spec := runner.specs[0]
+	if !slices.Contains(spec.Args, trackURL) {
+		t.Fatalf("execution URL changed: %v", spec.Args)
+	}
+	if spec.RedactOutput == nil || spec.RedactOutput("token s-TRACK, s-PLAYLIST") != "token s-REDACTED, s-REDACTED" {
+		t.Fatal("downloader output would expose a private link")
+	}
+	log, err := os.ReadFile(filepath.Join(cfg.Defaults.StateDir, "sync-failures.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"human": human.String(), "JSON": jsonOutput.String(), "failure log": string(log)} {
+		if strings.Contains(data, "TRACK") || strings.Contains(data, "PLAYLIST") || !strings.Contains(data, "s-REDACTED") {
+			t.Errorf("unexpected %s output: %s", name, data)
+		}
+	}
+	for _, want := range []string{`"error":"rejected s-REDACTED"`, `"stdout_tail":"token s-REDACTED"`, `"stderr_tail":"token s-REDACTED from s-REDACTED"`} {
+		if !strings.Contains(jsonOutput.String(), want) {
+			t.Errorf("JSON output lacks %s: %s", want, jsonOutput.String())
+		}
 	}
 }

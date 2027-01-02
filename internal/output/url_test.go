@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDisplayURL(t *testing.T) {
@@ -80,8 +81,8 @@ func TestSourceURLRedactorDecodesDownloaderText(t *testing.T) {
 	redact := SourceURLRedactor(source)
 	for text, want := range map[string]string{
 		"get /tracks/1?secret_token=%73%2DTRACK&id=1":                                                          "get /tracks/1?secret_token=REDACTED&id=1",
-		"get /tracks/1?secret%5Ftoken=s%252DTRACK&id=1":                                                        "get /tracks/1?secret%5Ftoken=REDACTED&id=1",
-		"state=%7B%22secret_token%22%3A%22s-TRACK%22%7D&id=1":                                                  "state=%7B%22secret_token%22%3A%22REDACTED&id=1",
+		"get /tracks/1?secret%5Ftoken=s%252DTRACK&id=1":                                                        "get /tracks/1?secret_token=REDACTED&id=1",
+		"state=%7B%22secret_token%22%3A%22s-TRACK%22%7D&id=1":                                                  "state=%7B%22secret_token%22%3A%22REDACTED%22%7D&id=1",
 		`body "{\"secret_token\":\"s-TRACK\"}"`:                                                                `body "{\"secret_token\":\"REDACTED\"}"`,
 		"GET https://api.test/resolve?url=" + url.QueryEscape(track) + "&id=1":                                 "GET https://api.test/resolve?url=" + encodedDisplay + "&id=1",
 		"resolve?url=" + url.QueryEscape(url.QueryEscape(track)) + "&id=1":                                     "resolve?url=" + encodedDisplay + "&id=1",
@@ -118,7 +119,7 @@ func TestMalformedPrivateLinksNeverPanicOrLeak(t *testing.T) {
 				redact("token s-SECRET\uFFFD"), redact("token " + percentEncode("s-SECRET")), redact("[soundcloud] user/track/s-SECRET" + suffix + ": 404"),
 				RedactURLs("failed: " + raw),
 			} {
-				if strings.Contains(unescapeAll(text), "SECRET") || strings.Contains(unescapeAll(text), "fixture-") {
+				if decoded, _ := unescapeAll(text); strings.Contains(decoded, "SECRET") || strings.Contains(decoded, "fixture-") {
 					t.Errorf("source %q leaks in %q", raw, text)
 				}
 			}
@@ -130,5 +131,85 @@ func TestDeeplyEncodedURLFailsClosed(t *testing.T) {
 	nested := "https%" + strings.Repeat("25", 50000) + "3A//fixture-user@soundcloud.com/a"
 	if got := RedactURLSecrets("url=" + nested); got != "url="+redactedURL {
 		t.Fatalf("unexpected result of length %d", len(got))
+	}
+}
+
+func TestRedactorDecodesNamesAndEmbeddedURLs(t *testing.T) {
+	redact := SourceURLRedactor("https://soundcloud.com/user/sets/name/s-PLAYLIST")
+	tooDeep := "%" + strings.Repeat("25", maxURLEncodingDepth+1)
+	for text, want := range map[string]string{
+		"GET /tracks/1?%73ecret_token=%73%2DTRACK":                                               "GET /tracks/1?secret_token=REDACTED",
+		"GET /tracks/1?id=1&" + percentEncode("secret_token") + "%3D" + percentEncode("s-TRACK"): "GET /tracks/1?id=1&secret_token=REDACTED",
+		"GET /tracks/1?" + tooDeep + "73ecret_token=s-TRACK&id=1":                                "GET /tracks/1?[redacted-url]&id=1",
+		"resolve?url=%68ttps%3A%2F%2Fuser%3Apass%40soundcloud.com%2Fu%2Ft":                       "resolve?url=https%3A%2F%2Fsoundcloud.com%2Fu%2Ft",
+		"resolve?url=" + percentEncode("https://user:pass@soundcloud.com/u/t/s-TRACK") + "&id=1": "resolve?url=https%3A%2F%2Fsoundcloud.com%2Fu%2Ft%2Fs-REDACTED&id=1",
+		"resolve?url=https://%73oundcloud.com/u/t/s-TRACK":                                       "resolve?url=https%3A%2F%2Fsoundcloud.com%2Fu%2Ft%2Fs-REDACTED",
+		"resolve?url=https%3A%2F%2Fuser%3A1%2Fpass%40soundcloud.com%2Fu":                         "resolve?url=https%3A%2F%2Fsoundcloud.com%2Fu",
+		"resolve?url=" + tooDeep + "68ttps%3A%2F%2Fuser%3Apass%40soundcloud.com":                 "resolve?url=[redacted-url]",
+		"GET https://api.test/proxy/%68ttps%3A%2F%2Fuser%3Apass%40x.test%2Fa":                    "GET https://api.test/proxy/https%3A%2F%2Fx.test%2Fa",
+		// Encoding that hides nothing private stays as it was.
+		"GET https://example.test/caf%C3%A9/100%25-techno?q=a%20b%26c%3Dd": "GET https://example.test/caf%C3%A9/100%25-techno?q=a%20b%26c%3Dd",
+		"resolve?url=https%3a%2f%2fsoundcloud.com%2fu%2ft&id=1":            "resolve?url=https%3a%2f%2fsoundcloud.com%2fu%2ft&id=1",
+		"[download] 50% of 3MiB, 100%":                                     "[download] 50% of 3MiB, 100%",
+	} {
+		got := redact(text)
+		if got != want {
+			t.Errorf("redact(%q) = %q, want %q", text, got, want)
+		}
+		if again := redact(got); again != got {
+			t.Errorf("redaction is not stable: %q became %q", got, again)
+		}
+	}
+	for raw, want := range map[string]string{
+		"https://example.test/caf%C3%A9/100%25-techno":              "https://example.test/caf%C3%A9/100%25-techno",
+		"https://example.test/%68ttps%3A%2F%2Fuser%3Apass%40x.test": redactedURL,
+		"https://soundcloud.com/user/track%25%32%46s-SECRET":        redactedURL,
+	} {
+		if got := DisplayURL(raw); got != want {
+			t.Errorf("DisplayURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestSourceURLRedactorCombinesURLs(t *testing.T) {
+	redact := SourceURLRedactor("https://soundcloud.com/user/sets/name/s-PLAYLIST", "https://example.test/public", "https://soundcloud.com/user/track/s-TRACK", "https://soundcloud.com/user/track/s-TRACK2")
+	const text = "token s-TRACK, %73-TRACK2, s-PLAYLIST; https://soundcloud.com/user/track/s-TRACK2 https://example.test/public"
+	const want = "token s-REDACTED, s-REDACTED, s-REDACTED; https://soundcloud.com/user/track/s-REDACTED https://example.test/public"
+	if got := redact(text); got != want {
+		t.Fatalf("redact = %q, want %q", got, want)
+	}
+}
+
+func TestExcessiveEncodingIsBoundedAndOpaque(t *testing.T) {
+	// Every pass over this input exposes only one more escape.
+	const n = 20000
+	nested := strings.Repeat("%25", n) + strings.Repeat("3", n+1)
+	started := time.Now()
+	if text, ok := unescapeAll(nested); ok || len(text) < n {
+		t.Fatalf("decoded %d bytes, complete = %t", len(text), ok)
+	}
+	for name, got := range map[string]string{
+		"private link": DisplayURL("https://soundcloud.com/user/track/" + nested),
+		"other host":   DisplayURL("https://example.test/" + nested),
+		"source echo":  SourceURLRedactor("https://soundcloud.com/user/track/" + nested)("https://soundcloud.com/user/track/" + nested),
+		"bare value":   RedactURLSecrets(nested),
+		"known token":  redactTokens(nested, []string{"s-SECRET"}),
+	} {
+		if got != redactedURL {
+			t.Errorf("%s: unexpected result of length %d", name, len(got))
+		}
+	}
+	for _, prefix := range []string{"GET https://soundcloud.com/user/track/", "[soundcloud] user/track/"} {
+		if got := RedactURLSecrets(prefix + nested); strings.Contains(got, "%25") || !strings.Contains(got, redactedURL) {
+			t.Errorf("%s: unexpected result of length %d", prefix, len(got))
+		}
+	}
+	// One pass takes well under a millisecond; decoding to the end takes n.
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("redaction took %v", elapsed)
+	}
+	// The limit itself still decodes.
+	if text, ok := unescapeAll("%" + strings.Repeat("25", maxURLEncodingDepth-1) + "41"); !ok || text != "A" {
+		t.Fatalf("decoded %q, complete = %t", text, ok)
 	}
 }

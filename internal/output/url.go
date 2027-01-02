@@ -1,36 +1,36 @@
 package output
 
 import (
-	"encoding/hex"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 const (
 	redactedURL              = "[redacted-url]"
 	redactedSoundCloudSecret = "s-REDACTED"
-	maxURLEncodingDepth      = 8
+	// Text that needs more decoding passes than this is hidden, not decoded.
+	maxURLEncodingDepth = 8
 
-	encodedSlash   = `%(?:25)*2f`
-	pathSeparator  = `(?:/|` + encodedSlash + `)`
+	pathSeparator  = `(?:/|%(?:25)*2f)`
 	textPathPart   = `[^\s/"'<>?#&:,;()\[\]{}|\\]+`
 	trailingInText = ":,;.)]}`"
 )
 
 // Downloaders echo private links as URLs, as encoded URLs inside an API query,
-// as "[soundcloud:set] user/sets/name/s-...", and as API parameters. Each part
-// can be percent-encoded more than once.
+// as "[soundcloud:set] user/sets/name/s-...", and as API parameters. Most of
+// these patterns match decoded text; redactEncoded decodes the rest first.
 var (
 	urlPathSeparator   = regexp.MustCompile(`(?i)` + pathSeparator)
-	nestedPercent      = regexp.MustCompile(`(?i)%(?:25)+([0-9a-f]{2})`)
-	percentByte        = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
+	encodedText        = regexp.MustCompile(`[^\s"'<>&?#%]*%[0-9a-fA-F]{2}[^\s"'<>&?#]*`)
+	literalURLStart    = regexp.MustCompile(`(?i)^https?://[^%]*/`)
 	plainURL           = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
-	encodedURL         = regexp.MustCompile(`(?i)https?(?:%(?:25)*3a` + pathSeparator + `{2}|:` + encodedSlash + pathSeparator + `|:/` + encodedSlash + `)[^\s"'<>&]+`)
-	urlUserinfo        = regexp.MustCompile(`(?i)(https?://)[^\s"'<>/?#]*(?:@|%(?:25)*40)`)
-	soundCloudHostPath = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-]|%(?:25)*(?:2f|40))soundcloud\.com\.?(?::\d+)?)(` + pathSeparator + `+` + textPathPart + `(?:/+` + textPathPart + `)*)`)
+	urlUserinfo        = regexp.MustCompile(`(?i)(https?://)[^\s"'<>/?#]*@`)
+	decodedUserinfo    = regexp.MustCompile(`(?is)(https?://)(?:[^/?#:]*:.*|[^/?#]*)@`)
+	soundCloudHostPath = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])soundcloud\.com\.?(?::\d+)?)(` + pathSeparator + `+` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	soundCloudLogPath  = regexp.MustCompile(`(?i)(\[soundcloud[^\]\s]*\]\s+)(` + textPathPart + `(?:/+` + textPathPart + `)*)`)
-	secretTokenParam   = regexp.MustCompile(`(?i)(secret(?:_|%(?:25)*5f)?token(?:\\*["']|%(?:25)*22)?\s*(?:[=:]|%(?:25)*3[ad])\s*(?:\\*["']|%(?:25)*22)?)[^\s"'&,;}\]\\]+`)
+	secretTokenParam   = regexp.MustCompile(`(?i)(secret_?token\\*["']?\s*[=:]\s*\\*["']?)[^\s"'&,;}\]\\]+`)
 	textWord           = regexp.MustCompile(`[^\s/"'<>?#&=:,;()\[\]{}|\\]+`)
 )
 
@@ -51,7 +51,11 @@ func DisplayURL(raw string) string {
 	parsed.Fragment = ""
 	parsed.RawFragment = ""
 	if isSoundCloudHost(parsed.Hostname()) {
-		if path, secrets := redactSoundCloudPath(parsed.EscapedPath()); len(secrets) > 0 {
+		path, secrets, ok := redactSoundCloudPath(parsed.EscapedPath())
+		if !ok {
+			return redactedURL
+		}
+		if len(secrets) > 0 {
 			decoded, err := url.PathUnescape(path)
 			if err != nil {
 				return redactedURL
@@ -59,35 +63,88 @@ func DisplayURL(raw string) string {
 			parsed.Path, parsed.RawPath = decoded, path
 		}
 	}
-	return secretTokenParam.ReplaceAllString(parsed.String(), "${1}REDACTED")
+	display := secretTokenParam.ReplaceAllString(parsed.String(), "${1}REDACTED")
+	if redactEncoded(display) != display {
+		return redactedURL
+	}
+	return display
 }
 
 // RedactURLSecrets removes URL credentials and SoundCloud private-link tokens
 // from free text such as downloader output. Plain URLs keep their query, and
-// encoded URLs are reduced to their display form.
+// encoded URLs lose theirs.
 func RedactURLSecrets(text string) string {
-	text = encodedURL.ReplaceAllStringFunc(text, func(match string) string {
-		encoded, tail := splitTrailing(match)
-		// Decode only as far as the URL itself. Going further would turn
-		// escaped characters in a password into URL delimiters.
-		for depth := 0; !strings.Contains(encoded, "://"); depth++ {
-			decoded, err := url.PathUnescape(encoded)
-			if err != nil || decoded == encoded || depth == maxURLEncodingDepth {
-				return redactedURL + tail
-			}
-			encoded = decoded
-		}
-		display := DisplayURL(encoded)
-		if display != redactedURL {
-			display = url.QueryEscape(display)
-		}
-		return display + tail
-	})
-	text = urlUserinfo.ReplaceAllString(text, "${1}")
+	return redactEncoded(redactDecoded(urlUserinfo.ReplaceAllString(text, "${1}")))
+}
+
+// redactDecoded removes private-link tokens that are readable as written.
+func redactDecoded(text string) string {
 	for _, pattern := range []*regexp.Regexp{soundCloudHostPath, soundCloudLogPath} {
-		text = replacePath(pattern, text)
+		text = pattern.ReplaceAllStringFunc(text, func(match string) string {
+			parts := pattern.FindStringSubmatch(match)
+			if parts == nil {
+				return redactedURL
+			}
+			path, _, ok := redactSoundCloudPath(parts[2])
+			if !ok {
+				path = redactedURL
+			}
+			return parts[1] + path
+		})
 	}
 	return secretTokenParam.ReplaceAllString(text, "${1}REDACTED")
+}
+
+// redactEncoded finds private values behind percent-encoding. It changes only
+// the parts of text that hide one.
+func redactEncoded(text string) string {
+	return encodedText.ReplaceAllStringFunc(text, func(match string) string {
+		// Keep an ordinary parameter name and URL host readable.
+		start := strings.LastIndex(match[:strings.Index(match, "%")], "=") + 1
+		start += len(literalURLStart.FindString(match[start:]))
+		value, tail := splitTrailing(match[start:])
+		return match[:start] + redactEncodedValue(value) + tail
+	})
+}
+
+// redactEncodedValue checks a value after every decoding pass, because one more
+// pass can turn escaped characters in a password into URL delimiters.
+func redactEncodedValue(value string) string {
+	current, private := value, ""
+	// The extra pass confirms that nothing is left to decode.
+	for range maxURLEncodingDepth + 1 {
+		decoded := unescapeOnce(current)
+		if decoded == current {
+			if private == "" {
+				return value
+			}
+			return strings.ReplaceAll(url.QueryEscape(private), "%3D", "=")
+		}
+		if !plainURL.MatchString(current) {
+			for _, found := range plainURL.FindAllString(decoded, -1) {
+				found, _ = splitTrailing(found)
+				if parsed, err := url.Parse(found); err != nil || parsed.Hostname() == "" {
+					return redactedURL
+				}
+			}
+		}
+		clean := decodedUserinfo.ReplaceAllString(decoded, "${1}")
+		clean = plainURL.ReplaceAllStringFunc(clean, func(found string) string {
+			if end := strings.IndexAny(found, "?#"); end >= 0 {
+				return found[:end]
+			}
+			return found
+		})
+		clean = redactDecoded(clean)
+		if strings.Contains(clean, redactedURL) {
+			return redactedURL
+		}
+		if clean != decoded {
+			private = clean
+		}
+		current = clean
+	}
+	return redactedURL
 }
 
 // RedactURLs reduces every URL in text to its display form. Use it where URL
@@ -99,26 +156,50 @@ func RedactURLs(text string) string {
 	})
 }
 
-// SourceURLRedactor removes the private parts of one source URL from text.
-// Downloaders may echo it without its fragment or query, or repeat only the
+// SourceURLRedactor removes the private parts of the given URLs from text.
+// Downloaders may echo one without its fragment or query, or repeat only its
 // private-link token, so strip those forms too.
-func SourceURLRedactor(raw string) func(string) string {
-	raw = strings.TrimSpace(raw)
-	display := DisplayURL(raw)
-	if raw == display {
+func SourceURLRedactor(rawURLs ...string) func(string) string {
+	forms := map[string]string{}
+	var tokens []string
+	for _, raw := range rawURLs {
+		raw = strings.TrimSpace(raw)
+		display := DisplayURL(raw)
+		if raw == display {
+			continue
+		}
+		withoutFragment, _, _ := strings.Cut(raw, "#")
+		base, _, _ := strings.Cut(withoutFragment, "?")
+		for _, form := range []string{raw, withoutFragment, base} {
+			if form != "" && form != display {
+				forms[form] = display
+			}
+		}
+		for _, token := range soundCloudTokens(raw) {
+			if !slices.Contains(tokens, token) {
+				tokens = append(tokens, token)
+			}
+		}
+	}
+	if len(forms) == 0 {
 		return RedactURLSecrets
 	}
-	withoutFragment, _, _ := strings.Cut(raw, "#")
-	base, _, _ := strings.Cut(withoutFragment, "?")
-	pairs := []string{raw, display}
-	if withoutFragment != "" && withoutFragment != raw {
-		pairs = append(pairs, withoutFragment, display)
+	// The longest form goes first, so one URL cannot hide the end of another.
+	ordered := make([]string, 0, len(forms))
+	for form := range forms {
+		ordered = append(ordered, form)
 	}
-	if base != "" && base != withoutFragment && base != display {
-		pairs = append(pairs, base, display)
+	slices.SortFunc(ordered, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	pairs := make([]string, 0, 2*len(ordered))
+	for _, form := range ordered {
+		pairs = append(pairs, form, forms[form])
 	}
 	replacer := strings.NewReplacer(pairs...)
-	tokens := soundCloudTokens(raw)
 	return func(text string) string {
 		text = RedactURLSecrets(replacer.Replace(text))
 		if len(tokens) == 0 {
@@ -143,10 +224,12 @@ func soundCloudTokens(raw string) []string {
 	if !isSoundCloudHost(host) {
 		return nil
 	}
-	_, secrets := redactSoundCloudPath(path)
+	_, secrets, _ := redactSoundCloudPath(path)
 	for _, pair := range strings.Split(query, "&") {
-		if name, value, _ := strings.Cut(pair, "="); strings.EqualFold(unescapeAll(name), "secret_token") {
-			secrets = append(secrets, unescapeAll(value))
+		name, value, _ := strings.Cut(pair, "=")
+		if name, ok := unescapeAll(name); ok && strings.EqualFold(name, "secret_token") {
+			value, _ = unescapeAll(value)
+			secrets = append(secrets, value)
 		}
 	}
 	var tokens []string
@@ -163,7 +246,10 @@ func soundCloudTokens(raw string) []string {
 }
 
 func redactTokens(word string, tokens []string) string {
-	decoded := unescapeAll(word)
+	decoded, ok := unescapeAll(word)
+	if !ok {
+		return redactedURL
+	}
 	for _, token := range tokens {
 		for start := 0; ; start++ {
 			offset := strings.Index(decoded[start:], token)
@@ -193,54 +279,75 @@ func isSoundCloudHost(host string) bool {
 	return host == "soundcloud.com" || strings.HasSuffix(host, ".soundcloud.com")
 }
 
-func replacePath(pattern *regexp.Regexp, text string) string {
-	return pattern.ReplaceAllStringFunc(text, func(match string) string {
-		parts := pattern.FindStringSubmatch(match)
-		if parts == nil {
-			return redactedURL
-		}
-		path, _ := redactSoundCloudPath(parts[2])
-		return parts[1] + path
-	})
-}
-
 // splitTrailing separates sentence punctuation from a URL found in text.
 func splitTrailing(match string) (string, string) {
 	raw := strings.TrimRight(match, trailingInText)
 	return raw, match[len(raw):]
 }
 
-// unescapeAll decodes every level of percent-encoding and leaves malformed
-// escapes as they are. The result can be invalid UTF-8.
-func unescapeAll(text string) string {
-	for strings.Contains(text, "%") {
-		next := percentByte.ReplaceAllStringFunc(nestedPercent.ReplaceAllString(text, "%${1}"), func(escape string) string {
-			decoded, err := hex.DecodeString(escape[1:])
-			if err != nil {
-				return escape
-			}
-			return string(decoded)
-		})
-		if next == text {
-			break
+// unescapeAll decodes nested percent-encoding. It reports false, with the text
+// only partly decoded, when that takes more than maxURLEncodingDepth passes.
+func unescapeAll(text string) (string, bool) {
+	for range maxURLEncodingDepth {
+		decoded := unescapeOnce(text)
+		if decoded == text {
+			return text, true
 		}
-		text = next
+		text = decoded
 	}
-	return text
+	return text, unescapeOnce(text) == text
+}
+
+// unescapeOnce decodes one level of percent-encoding and leaves malformed
+// escapes as they are. The result can be invalid UTF-8.
+func unescapeOnce(text string) string {
+	first := strings.IndexByte(text, '%')
+	if first < 0 {
+		return text
+	}
+	out := append(make([]byte, 0, len(text)), text[:first]...)
+	for i := first; i < len(text); i++ {
+		if text[i] == '%' && i+2 < len(text) {
+			high, low := unhex(text[i+1]), unhex(text[i+2])
+			if high >= 0 && low >= 0 {
+				out = append(out, byte(high<<4|low))
+				i += 2
+				continue
+			}
+		}
+		out = append(out, text[i])
+	}
+	return string(out)
+}
+
+func unhex(c byte) int {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0')
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10
+	case 'A' <= c && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 // redactSoundCloudPath replaces private-link tokens in an escaped path. They
 // follow the resource: /user/track/s-X or /user/sets/name/s-X. An "s-" prefix
-// earlier in the path is an ordinary user, track or set name.
-func redactSoundCloudPath(path string) (string, []string) {
+// earlier in the path is an ordinary user, track or set name. It reports false
+// when the encoding hides where the segments are.
+func redactSoundCloudPath(path string) (string, []string, bool) {
 	var out strings.Builder
 	var secrets []string
-	index, first := 0, 2
+	index, first, readable := 0, 2, true
 	segment := func(raw string) {
 		if raw == "" {
 			return
 		}
-		name := unescapeAll(raw)
+		name, ok := unescapeAll(raw)
+		if !ok || strings.Contains(name, "/") {
+			readable = false
+		}
 		if index == 1 && strings.EqualFold(name, "sets") {
 			first = 3
 		}
@@ -258,5 +365,5 @@ func redactSoundCloudPath(path string) (string, []string) {
 		start = separator[1]
 	}
 	segment(path[start:])
-	return out.String(), secrets
+	return out.String(), secrets, readable
 }

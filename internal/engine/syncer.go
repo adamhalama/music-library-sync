@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -420,6 +421,11 @@ func (s *Syncer) planProviderForSource(source config.Source, opts SyncOptions) P
 
 func buildExecFailureDetails(source config.Source, spec ExecSpec, execResult ExecResult) map[string]any {
 	redact := output.SourceURLRedactor(source.URL)
+	if spec.RedactOutput != nil {
+		// The spec also knows the track URLs and credentials given to the command.
+		redactSource := redact
+		redact = func(text string) string { return spec.RedactOutput(redactSource(text)) }
+	}
 	details := map[string]any{
 		"adapter_kind": source.Adapter.Kind,
 		"command":      redact(spec.DisplayCommand),
@@ -550,10 +556,16 @@ func applySourceOutcome(result *SyncResult, outcome sourceRunOutcome) {
 	}
 }
 
-func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source) ExecSpec {
+// applyFlowObservers redacts the command's output before it reaches observers.
+// urls are the links that the command handles besides the source's own.
+func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, source config.Source, urls ...string) ExecSpec {
+	urls = append([]string{source.URL}, urls...)
+	private := slices.ContainsFunc(urls, func(raw string) bool {
+		return strings.TrimSpace(raw) != output.DisplayURL(raw)
+	})
 	// A public SoundCloud list can still contain tracks with private links.
-	if raw := strings.TrimSpace(source.URL); raw != output.DisplayURL(raw) || source.Type == config.SourceTypeSoundCloud {
-		redact := output.SourceURLRedactor(raw)
+	if private || source.Type == config.SourceTypeSoundCloud {
+		redact := output.SourceURLRedactor(urls...)
 		prior := spec.RedactOutput
 		spec.RedactOutput = func(line string) string {
 			line = redact(line)
@@ -808,7 +820,15 @@ func (s *Syncer) runGenericAdapter(
 		outcome.Stop = !cfg.Defaults.ContinueOnError
 		return outcome
 	}
-	spec = s.applyFlowObservers(spec, &flow, source)
+	// An append-only run downloads one track URL at a time, and that link can
+	// have its own secret.
+	commandURLs := []string{sourceForExec.URL}
+	for _, track := range plannedTracks {
+		if track.URL != "" && track.URL != "NA" {
+			commandURLs = append(commandURLs, track.URL)
+		}
+	}
+	spec = s.applyFlowObservers(spec, &flow, source, commandURLs...)
 	var signedIn, guestFallback atomic.Bool
 	provedSignIn := false
 	if signIn.token != "" {
@@ -1047,7 +1067,7 @@ func (s *Syncer) runGenericAdapter(
 				Message:   fmt.Sprintf("[%s] spotify auth retry setup failed: %v", source.ID, retryErr),
 			})
 		} else {
-			retrySpec = s.applyFlowObservers(retrySpec, &flow, source)
+			retrySpec = s.applyFlowObservers(retrySpec, &flow, source, commandURLs...)
 			retryHint := "paste redirected URL in terminal when prompted"
 			retryMode := "manual"
 			if opensBrowser {

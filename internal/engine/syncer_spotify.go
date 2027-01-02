@@ -265,7 +265,7 @@ func (s *Syncer) runSpotifyDeemix(
 			sourceFailureMessage = fmt.Sprintf("[%s] cannot build command: %v", source.ID, buildErr)
 			break
 		}
-		spec = s.applyFlowObservers(spec, &flow, source)
+		spec = s.applyFlowObservers(spec, &flow, source, trackSource.URL)
 		if runtimeDir == "" {
 			runtimeDir = spec.Dir
 			sourceForExec.DeemixRuntimeDir = spec.Dir
