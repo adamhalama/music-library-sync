@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -202,7 +203,10 @@ func (s Service) BuildCapturePlanForPlaylist(ctx context.Context, main config.Co
 	return CapturePlan{}, fmt.Errorf("capture planning stopped before completion")
 }
 
-func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job Job, runID string, targetFormat string) (PromotionPlan, error) {
+// BuildPromotionPlan matches a run's downloads to library files. playlistID is
+// the scope of the capture; empty means an ordinary capture, which may match
+// the whole library by title. A saved plan must agree with the run and scope.
+func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job Job, runID, playlistID, targetFormat string) (PromotionPlan, error) {
 	protected, err := cfg.AppendOnlyTargets()
 	if err != nil {
 		return PromotionPlan{}, err
@@ -230,19 +234,30 @@ func (s Service) BuildPromotionPlan(ctx context.Context, cfg config.Config, job 
 	if err != nil {
 		return PromotionPlan{}, fmt.Errorf("resolve log_dir: %w", err)
 	}
-	freeFiles, err := collectMediaFiles(ctx, filepath.Join(bufferDir, runID, "downloads"), 2*time.Second, true)
+	capturePlan, err := loadPromotionCapturePlan(filepath.Join(logDir, runID, "capture-plan.json"), runID, playlistID)
+	if err != nil {
+		return PromotionPlan{}, err
+	}
+	captureState, _ := readCaptureState(filepath.Join(logDir, runID, "capture.sync.scdl"))
+	downloadsRoot := filepath.Join(bufferDir, runID, "downloads")
+	// Playlist assignments depend only on identity. Match both walked paths
+	// before probing either side, even when a capture record is stale.
+	playlist := capturePlan.playlistScoped()
+	freeFiles, err := collectMediaFiles(ctx, downloadsRoot, !playlist)
 	if err != nil {
 		return PromotionPlan{}, fmt.Errorf("scan buffer downloads: %w", err)
 	}
-	libraryFiles, err := collectMediaFiles(ctx, libraryDir, 2*time.Second, true)
+	libraryFiles, err := collectMediaFiles(ctx, libraryDir, !playlist)
 	if err != nil {
 		return PromotionPlan{}, fmt.Errorf("scan library: %w", err)
 	}
-	capturePlan, _ := readCapturePlan(filepath.Join(logDir, runID, "capture-plan.json"))
-	captureState, _ := readCaptureState(filepath.Join(logDir, runID, "capture.sync.scdl"))
-	assignments := buildPromotionAssignments(libraryFiles, freeFiles, capturePlan, captureState, filepath.Join(bufferDir, runID, "downloads"), job.MinMatchScore, job.AmbiguityGap)
+	assignments := buildPromotionAssignments(libraryFiles, freeFiles, capturePlan, captureState, downloadsRoot, job.MinMatchScore, job.AmbiguityGap)
 	rows := make([]PromotionRow, 0, len(assignments))
 	for idx, assignment := range assignments {
+		if playlist {
+			assignment.free = probePromotionMedia(ctx, downloadsRoot, assignment.free)
+			assignment.library = probePromotionMedia(ctx, libraryDir, assignment.library)
+		}
 		action, reason := decidePromotion(targetFormat, assignment.free, assignment.free.Quality, assignment.library.Ext)
 		selected := action != PromotionSkip
 		outputPath, outputErr := promotionOutputPath(targetFormat, assignment.library)
@@ -470,7 +485,7 @@ func sourceForJob(job Job, targetDir string) config.Source {
 
 func boolPtr(v bool) *bool { return &v }
 
-func collectMediaFiles(ctx context.Context, root string, timeout time.Duration, withQuality bool) ([]mediaFile, error) {
+func collectMediaFiles(ctx context.Context, root string, probe bool) ([]mediaFile, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		return nil, err
@@ -489,34 +504,27 @@ func collectMediaFiles(ctx context.Context, root string, timeout time.Duration, 
 		if d.IsDir() || !isMediaExt(filepath.Ext(d.Name())) {
 			return nil
 		}
-		tags, _ := probeTags(ctx, path, timeout)
-		title := firstNonEmpty(tags.Title, strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())))
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		quality := Quality{}
-		if withQuality {
-			quality = probeQuality(ctx, path, timeout)
-		}
-		file := mediaFile{
-			Path:      path,
-			Rel:       filepath.ToSlash(rel),
-			Ext:       strings.ToLower(filepath.Ext(path)),
-			Title:     strings.TrimSpace(tags.Title),
-			Artist:    strings.TrimSpace(tags.Artist),
-			Comment:   strings.TrimSpace(tags.Comment),
-			Key:       normalizeKey(title),
-			TitleKey:  normalizeKey(tags.Title),
-			ArtistKey: normalizeKey(tags.Artist),
-			URLKey:    normalizeURLKey(tags.Comment),
-			Tokens:    tokenize(title),
-			Quality:   quality,
+		file := mediaFile{Path: path, Rel: filepath.ToSlash(rel)}
+		if probe {
+			file = probePromotionMedia(ctx, root, file)
 		}
 		files = append(files, file)
 		return nil
 	})
 	return files, err
+}
+
+func probePromotionMedia(ctx context.Context, root string, file mediaFile) mediaFile {
+	const timeout = 2 * time.Second
+	tags, _ := probeTags(ctx, file.Path, timeout)
+	return mediaFileFromRecord(root, localMediaCandidate{Path: file.Path, Rel: file.Rel}, localMediaRecord{
+		Title: tags.Title, Artist: tags.Artist, Comment: tags.Comment,
+		Quality: probeQuality(ctx, file.Path, timeout),
+	})
 }
 
 type tagProbe struct{ Title, Artist, Comment string }
@@ -655,9 +663,13 @@ func buildAssignments(libraryFiles, freeFiles []mediaFile, minScore, ambiguityGa
 	return candidates
 }
 
+func (plan CapturePlan) playlistScoped() bool {
+	return strings.TrimSpace(plan.PlaylistID) != ""
+}
+
 func buildPromotionAssignments(libraryFiles, freeFiles []mediaFile, plan CapturePlan, state []captureStateEntry, downloadsRoot string, minScore, ambiguityGap int) []assignment {
 	assignments, usedLibrary, usedFree := buildIdentityAssignments(libraryFiles, freeFiles, plan, state, downloadsRoot)
-	if strings.TrimSpace(plan.PlaylistID) != "" {
+	if plan.playlistScoped() {
 		return assignments
 	}
 	if len(usedLibrary) == 0 && len(usedFree) == 0 {
@@ -737,6 +749,27 @@ func buildIdentityAssignments(libraryFiles, freeFiles []mediaFile, plan CaptureP
 		return assignments[i].library.Rel < assignments[j].library.Rel
 	})
 	return assignments, usedLibrary, usedFree
+}
+
+// loadPromotionCapturePlan fails rather than let a lost or damaged plan widen a
+// playlist promotion to the whole library. Only an ordinary capture may go
+// without a plan.
+func loadPromotionCapturePlan(path, runID, playlistID string) (CapturePlan, error) {
+	playlistID = strings.TrimSpace(playlistID)
+	plan, err := readCapturePlan(path)
+	if playlistID == "" && errors.Is(err, os.ErrNotExist) {
+		return CapturePlan{}, nil
+	}
+	if err != nil {
+		return CapturePlan{}, fmt.Errorf("read capture plan %s: %w; run the capture again before promoting", path, err)
+	}
+	if plan.RunID != runID {
+		return CapturePlan{}, fmt.Errorf("capture plan %s has run ID %q, expected %q; run the capture again before promoting", path, plan.RunID, runID)
+	}
+	if saved := strings.TrimSpace(plan.PlaylistID); saved != playlistID {
+		return CapturePlan{}, fmt.Errorf("capture plan %s has playlist scope %q, expected %q; run the capture again before promoting", path, saved, playlistID)
+	}
+	return plan, nil
 }
 
 func readCapturePlan(path string) (CapturePlan, error) {

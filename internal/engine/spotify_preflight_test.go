@@ -307,3 +307,66 @@ func TestBuildSpotifyPreflightIgnoresEmptyMedia(t *testing.T) {
 		t.Fatalf("empty files counted as downloads: planned=%v existing=%v backfills=%v", planned, existing, backfills)
 	}
 }
+
+func BenchmarkSpotifyPreflightStatePaths(b *testing.B) {
+	dir := b.TempDir()
+	writeLocalMediaFixture(b, dir, 1000)
+	state := spotifySyncState{KnownIDs: map[string]struct{}{}, Entries: map[string]spotifyStateEntry{}}
+	var tracks []spotifyRemoteTrack
+	for i := 1; i <= 50; i++ {
+		id := strconvID(i)
+		title := "Track " + id
+		tracks = append(tracks, spotifyRemoteTrack{ID: id, Title: title})
+		state.KnownIDs[id] = struct{}{}
+		state.Entries[id] = spotifyStateEntry{LocalPath: title + ".m4a"}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _, _, existing, _ := buildSpotifyPreflight(tracks, state, dir, SoundCloudModeScanGaps)
+		if len(existing) != len(tracks) {
+			b.Fatalf("got %d existing tracks", len(existing))
+		}
+	}
+}
+
+func TestSpotifyPreflightScansOnlyForFallback(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalMediaFixture(t, dir, 3)
+	tracks := []spotifyRemoteTrack{
+		{ID: "one", Title: "Track 1"},
+		{ID: "two", Title: "Track 2"},
+	}
+	state := spotifySyncState{
+		KnownIDs: map[string]struct{}{"one": {}, "two": {}},
+		Entries: map[string]spotifyStateEntry{
+			"one": {LocalPath: "Track 1.m4a"},
+			"two": {LocalPath: "Track 2.m4a"},
+		},
+	}
+	scans := 0
+	scan := func(root string) map[string][]string {
+		scans++
+		return scanLocalMediaTitlePathIndex(root)
+	}
+	_, _, _, planned, existing, _ := buildSpotifyPreflightWithScan(tracks, state, dir, SoundCloudModeScanGaps, scan)
+	if scans != 0 || len(planned) != 0 || !reflect.DeepEqual(existing, []string{"one", "two"}) {
+		t.Fatalf("state paths: scans=%d planned=%v existing=%v", scans, planned, existing)
+	}
+
+	// An unresolved earlier track must not take a later track's reserved path.
+	tracks = append([]spotifyRemoteTrack{
+		{ID: "duplicate", Title: "Track 1"},
+		{ID: "three", Title: "Track 3"},
+	}, tracks...)
+	state.Entries["two"] = spotifyStateEntry{LocalPath: "missing.m4a"}
+	_, gaps, knownGaps, planned, existing, backfills := buildSpotifyPreflightWithScan(tracks, state, dir, SoundCloudModeScanGaps, scan)
+	if scans != 1 || len(gaps) != 1 || len(knownGaps) != 0 ||
+		!reflect.DeepEqual(planned, []string{"duplicate"}) || !reflect.DeepEqual(existing, []string{"three", "one", "two"}) {
+		t.Fatalf("fallback: scans=%d gaps=%v known gaps=%v planned=%v existing=%v", scans, gaps, knownGaps, planned, existing)
+	}
+	want := []spotifyStateBackfillEntry{{ID: "three", DisplayName: "Track 3", LocalPath: "Track 3.m4a"}}
+	if !reflect.DeepEqual(backfills, want) {
+		t.Fatalf("backfills=%+v want=%+v", backfills, want)
+	}
+}

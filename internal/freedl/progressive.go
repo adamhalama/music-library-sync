@@ -117,11 +117,13 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 		BufferRoot: filepath.Join(bufferRoot, runID),
 		LogDir:     filepath.Join(logDir, runID),
 	}
+	var playlistIndex *playlists.MatchIndex
 	if snapshot != nil {
 		if err := playlists.ValidateSnapshot(*snapshot); err != nil {
 			fail(err)
 			return
 		}
+		playlistIndex = playlists.NewMatchIndex(*snapshot)
 		plan.PlaylistID = snapshot.PlaylistID
 		plan.PlaylistChecksum = snapshot.ChecksumSHA256
 	}
@@ -240,16 +242,16 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 	}
 	recomputeSelectable := func(row *PlanRow, planRow engine.PlanRow) {
 		playlistAllowed := true
-		if snapshot != nil {
-			row.PlaylistMatch, row.PlaylistTrackIndex, playlistAllowed = capturePlaylistMatch(*snapshot, row.LocalPath, row.Title)
+		if playlistIndex != nil {
+			row.PlaylistMatch, row.PlaylistTrackIndex, playlistAllowed = capturePlaylistMatch(playlistIndex, row.LocalPath, row.Title)
 		}
 		selectable := planRow.Toggleable && row.FreeDLProbe.Status == engine.SoundCloudFreeDLAvailable && playlistAllowed
 		row.Selectable = selectable
 		row.Selected = selectable
 		switch {
-		case snapshot != nil && row.PlaylistMatch == playlists.MatchAmbiguous:
+		case playlistIndex != nil && row.PlaylistMatch == playlists.MatchAmbiguous:
 			row.SkipReason = "playlist-ambiguous"
-		case snapshot != nil && row.PlaylistMatch == playlists.MatchNone:
+		case playlistIndex != nil && row.PlaylistMatch == playlists.MatchNone:
 			row.SkipReason = "not-in-playlist"
 		case !planRow.Toggleable:
 			row.SkipReason = "already-present"
@@ -525,7 +527,7 @@ func (s Service) buildCapturePlanProgress(ctx context.Context, main config.Confi
 	_ = send(CapturePlanEvent{Kind: CapturePlanEventDone, Plan: plan})
 }
 
-func capturePlaylistMatch(snapshot playlists.Snapshot, localPath, remoteTitle string) (playlists.MatchStatus, int, bool) {
-	match := playlists.MatchTrack(snapshot, localPath, remoteTitle)
+func capturePlaylistMatch(index *playlists.MatchIndex, localPath, remoteTitle string) (playlists.MatchStatus, int, bool) {
+	match := index.MatchTrack(localPath, remoteTitle)
 	return match.Status, match.Index + 1, match.Status == playlists.MatchPath || match.Status == playlists.MatchMetadata
 }

@@ -120,7 +120,7 @@ func TestCapturePlaylistMatchRejectsTrackOutsideSnapshot(t *testing.T) {
 	snapshot := playlists.Snapshot{Tracks: []playlists.Track{{
 		Artist: "Wanted Artist", Title: "Wanted Track", Path: "/Music/Wanted.m4a",
 	}}}
-	status, index, allowed := capturePlaylistMatch(snapshot, "/Music/Other.m4a", "Other Artist - Other Track")
+	status, index, allowed := capturePlaylistMatch(playlists.NewMatchIndex(snapshot), "/Music/Other.m4a", "Other Artist - Other Track")
 	if allowed || status != playlists.MatchNone || index != 0 {
 		t.Fatalf("expected outside track to be rejected, got status=%s index=%d allowed=%t", status, index, allowed)
 	}
@@ -130,7 +130,7 @@ func TestCapturePlaylistMatchAllowsExactPath(t *testing.T) {
 	snapshot := playlists.Snapshot{Tracks: []playlists.Track{{
 		Artist: "Wanted Artist", Title: "Wanted Track", Path: "/Music/Wanted.m4a",
 	}}}
-	status, index, allowed := capturePlaylistMatch(snapshot, "/Music/Wanted.m4a", "renamed remote title")
+	status, index, allowed := capturePlaylistMatch(playlists.NewMatchIndex(snapshot), "/Music/Wanted.m4a", "renamed remote title")
 	if !allowed || status != playlists.MatchPath || index != 1 {
 		t.Fatalf("expected exact path match, got status=%s index=%d allowed=%t", status, index, allowed)
 	}

@@ -20,43 +20,55 @@ type Match struct {
 	Index  int
 }
 
-func MatchTrack(snapshot Snapshot, localPath, remoteTitle string) Match {
-	path := cleanPath(localPath)
-	if path != "" {
-		matches := []int{}
-		for idx, track := range snapshot.Tracks {
-			if cleanPath(track.Path) == path {
-				matches = append(matches, idx)
-			}
-		}
-		if len(matches) == 1 {
-			return Match{Status: MatchPath, Index: matches[0]}
-		}
-		if len(matches) > 1 {
-			return Match{Status: MatchAmbiguous, Index: -1}
-		}
-	}
+// MatchIndex is a read-only lookup for one snapshot. Indexes refer to the
+// original slice positions, including when a track has no provider index.
+type MatchIndex struct {
+	paths    map[string]Match
+	metadata map[string]Match
+}
 
-	remoteKey := normalizeText(remoteTitle)
-	if remoteKey == "" {
-		return Match{Status: MatchNone, Index: -1}
+func NewMatchIndex(snapshot Snapshot) *MatchIndex {
+	index := &MatchIndex{
+		paths:    make(map[string]Match, len(snapshot.Tracks)),
+		metadata: make(map[string]Match, 2*len(snapshot.Tracks)),
 	}
-	matches := []int{}
-	for idx, track := range snapshot.Tracks {
-		titleKey := normalizeText(track.Title)
-		artistTitleKey := normalizeText(track.Artist + " " + track.Title)
-		titleArtistKey := normalizeText(track.Title + " " + track.Artist)
-		if remoteKey == artistTitleKey || remoteKey == titleArtistKey || (track.Artist == "" && remoteKey == titleKey) {
-			matches = append(matches, idx)
+	for i, track := range snapshot.Tracks {
+		addMatch(index.paths, cleanPath(track.Path), Match{Status: MatchPath, Index: i})
+		match := Match{Status: MatchMetadata, Index: i}
+		if track.Artist == "" {
+			addMatch(index.metadata, normalizeText(track.Title), match)
+			continue
 		}
+		addMatch(index.metadata, normalizeText(track.Artist+" "+track.Title), match)
+		addMatch(index.metadata, normalizeText(track.Title+" "+track.Artist), match)
 	}
-	if len(matches) == 1 {
-		return Match{Status: MatchMetadata, Index: matches[0]}
+	return index
+}
+
+func addMatch(matches map[string]Match, key string, match Match) {
+	if key == "" {
+		return
 	}
-	if len(matches) > 1 {
-		return Match{Status: MatchAmbiguous, Index: -1}
+	// Both artist/title orders can produce the same key for a single row.
+	if previous, ok := matches[key]; ok && previous.Index != match.Index {
+		match = Match{Status: MatchAmbiguous, Index: -1}
+	}
+	matches[key] = match
+}
+
+func (index *MatchIndex) MatchTrack(localPath, remoteTitle string) Match {
+	if match, ok := index.paths[cleanPath(localPath)]; ok {
+		return match
+	}
+	if match, ok := index.metadata[normalizeText(remoteTitle)]; ok {
+		return match
 	}
 	return Match{Status: MatchNone, Index: -1}
+}
+
+// MatchTrack matches one track. For repeated lookups, reuse NewMatchIndex.
+func MatchTrack(snapshot Snapshot, localPath, remoteTitle string) Match {
+	return NewMatchIndex(snapshot).MatchTrack(localPath, remoteTitle)
 }
 
 func cleanPath(path string) string {

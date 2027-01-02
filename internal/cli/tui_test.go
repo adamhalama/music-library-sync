@@ -2,11 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -460,6 +462,110 @@ func TestTUIFreeDLPromotionLoadingDoesNotShowNoMatchMessage(t *testing.T) {
 	}
 	if !strings.Contains(lines, "Matching captured downloads") {
 		t.Fatalf("expected loading promotion view to explain matching state, got: %s", lines)
+	}
+}
+
+func TestTUIFreeDLStartsOnePlannerForItsScope(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := playlists.WriteSnapshot(stateDir, playlists.Snapshot{
+		PlaylistID: "favorites", Name: "Favorites", Provider: playlists.ProviderAppleMusic, RefreshedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := playlists.LoadSnapshot(stateDir, "favorites")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlistModel := newTUIFreeDLModelForPlaylist(&AppContext{}, playlists.Definition{ID: "favorites"}, snapshot)
+
+	for name, tc := range map[string]struct {
+		model tuiFreeDLModel
+		scope string
+	}{
+		"playlist": {playlistModel, "favorites"},
+		"ordinary": {newTUIFreeDLModel(&AppContext{}), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			// Every planner lists the source once. An empty list needs no network.
+			calls := filepath.Join(root, "calls")
+			if err := os.WriteFile(filepath.Join(root, "yt-dlp"), []byte("#!/bin/sh\necho call >> \"$PLANNER_CALLS\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", root)
+			t.Setenv("PLANNER_CALLS", calls)
+			job := freedl.Job{
+				ID: "free", SourceURL: "https://soundcloud.com/example/likes", StateFile: "free.sync.scdl",
+				LibraryDir: filepath.Join(root, "library"), BufferDir: filepath.Join(root, "buffer"),
+				BackupDir: filepath.Join(root, "backup"), LogDir: filepath.Join(root, "log"),
+			}
+			if err := os.MkdirAll(job.LibraryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			model := tc.model
+			model.mainConfig = config.DefaultConfig()
+			model.mainConfig.Defaults.StateDir = filepath.Join(root, "state")
+			model.jobs = []freedl.Job{job}
+
+			model, cmd := model.startPlan()
+			for cmd != nil {
+				model, cmd = model.Update(cmd())
+			}
+			if model.phase != tuiFreeDLPhasePlan {
+				t.Fatalf("phase=%v err=%v, want a finished plan", model.phase, model.err)
+			}
+			// A second planner would outlive the one the model follows.
+			stacks := make([]byte, 1<<20)
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+				if !strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "buildCapturePlanProgress") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("a capture planner is still running")
+				}
+			}
+			if got, err := os.ReadFile(calls); err != nil || string(got) != "call\n" {
+				t.Fatalf("source listings = %q, %v, want one", got, err)
+			}
+
+			payload, err := os.ReadFile(filepath.Join(model.plan.LogDir, "capture-plan.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved freedl.CapturePlan
+			if err := json.Unmarshal(payload, &saved); err != nil || saved.PlaylistID != tc.scope || model.plan.PlaylistID != tc.scope {
+				t.Fatalf("saved scope=%q, model scope=%q, %v, want %q", saved.PlaylistID, model.plan.PlaylistID, err, tc.scope)
+			}
+			if err := os.MkdirAll(filepath.Join(model.plan.BufferRoot, "downloads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if model, _ = model.Update(model.buildPromotionPlanCmd()()); model.phase != tuiFreeDLPhasePromote {
+				t.Fatalf("phase=%v err=%v, want promotion", model.phase, model.err)
+			}
+		})
+	}
+}
+
+func TestTUIFreeDLPromotionRequiresPlaylistCapturePlan(t *testing.T) {
+	root := t.TempDir()
+	job := freedl.Job{
+		LibraryDir: filepath.Join(root, "library"), BufferDir: filepath.Join(root, "buffer"),
+		BackupDir: filepath.Join(root, "backup"), LogDir: filepath.Join(root, "log"),
+	}
+	for _, dir := range []string{job.LibraryDir, filepath.Join(job.BufferDir, "run", "downloads")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for playlistID, want := range map[string]tuiFreeDLPhase{"favorites": tuiFreeDLPhaseFailed, "": tuiFreeDLPhasePromote} {
+		model := tuiFreeDLModel{
+			formats: []string{freedl.TargetAuto},
+			plan:    &freedl.CapturePlan{RunID: "run", PlaylistID: playlistID, Job: job},
+		}
+		next, _ := model.Update(model.buildPromotionPlanCmd()())
+		if next.phase != want || (next.err != nil) != (want == tuiFreeDLPhaseFailed) {
+			t.Fatalf("playlist %q: phase=%v err=%v, want phase %v", playlistID, next.phase, next.err, want)
+		}
 	}
 }
 
