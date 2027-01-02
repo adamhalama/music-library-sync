@@ -3108,7 +3108,7 @@ func TestSoundCloudPreflightErrorsRedactPrivateSecrets(t *testing.T) {
 		t.Skip("uses a shell script")
 	}
 	dir := t.TempDir()
-	script := "#!/bin/sh\necho \"$@\" >&2\necho 'ERROR: [soundcloud:set] user/sets/name/s-SECRET: 404' >&2\necho 'token %73-MYSECRET' >&2\necho 'form+s-MYSECRET `s-MYSECRET`' >&2\nexit 1\n"
+	script := "#!/bin/sh\necho \"$@\" >&2\necho 'ERROR: [soundcloud:set] user/sets/name/s-SECRET: 404' >&2\necho 'token %73-MYSECRET' >&2\necho 'form+s-MYSECRET `s-MYSECRET`' >&2\nprintf '%s\\n' 'esc \\x1b[31ms-MYSECRET' 'json \\u001b[31ms-MYSECRET' >&2\nprintf 'colon \\033[38:5:1ms-MYSECRET\\n' >&2\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

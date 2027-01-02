@@ -17,6 +17,7 @@ const (
 	maxURLEncodingDepth = 8
 
 	pathSeparator  = `(?:/|%(?:25)*2f)`
+	textESC        = `(?:\x1b|\\(?:x1[bB]|u001[bB]|0?33|e)|%(?:25){0,7}1[bB])`
 	textPathPart   = `[^\s/"'<>?#&:,;()\[\]{}|\\]+`
 	trailingInText = ":,;.)]}`"
 )
@@ -35,9 +36,11 @@ var (
 	soundCloudLogPath  = regexp.MustCompile(`(?i)(\[soundcloud[^\]\s]*\]\s+)(` + textPathPart + `(?:/+` + textPathPart + `)*)`)
 	secretTokenParam   = regexp.MustCompile(`(?i)(secret_?token\\*["']?\s*[=:]\s*\\*["']?)[^\s"'&,;}\]\\]+`)
 	// A token can follow any character that is not part of a name, or an escape
-	// that ends in a letter or digit, such as \n, \u0026 or a color code. Names
-	// such as "tracks-1" and ".udl-stage-s-1" do not match.
-	possibleToken = regexp.MustCompile(`(^|[^a-zA-Z0-9_-]|\\(?:[abfnrtv]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})|\x1b\[[0-9;]*m)(?:s|%(?:25){0,7}73)(?:-|%(?:25){0,7}2[dD])[a-zA-Z0-9_%-]+`)
+	// that ends in a letter or digit, such as \n, \u0026 or a terminal sequence,
+	// whose ESC can itself be written as text. Names such as "tracks-1" and
+	// ".udl-stage-s-1" do not match.
+	possibleToken = regexp.MustCompile(`(^|[^a-zA-Z0-9_-]|\\(?:[abfnrtv]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[0-7]{1,3})|` + textESC + `(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Z]))(?:s|%(?:25){0,7}73)(?:-|%(?:25){0,7}2[dD])[a-zA-Z0-9_%-]+`)
+	publicPath    = regexp.MustCompile(`(?i)(?:(?:^|[^a-z0-9_-])soundcloud\.com\.?(?::\d+)?/|\[soundcloud[^\]\s]*\]\s+)(` + textPathPart + `(?:/` + textPathPart + `)*)`)
 	textWord      = regexp.MustCompile(`[^\s/"'<>?#&=:,;()\[\]{}|\\]+`)
 )
 
@@ -239,6 +242,50 @@ func RedactPossibleTokens(text string) string {
 		}
 		return redactedSoundCloudSecret
 	})
+}
+
+// PossibleTokenRedactor is RedactPossibleTokens for output about some known URLs.
+// It keeps their public user, track and set names where a SoundCloud address or
+// extractor message shows them.
+func PossibleTokenRedactor(rawURLs ...string) func(string) string {
+	public := map[string]bool{}
+	for _, raw := range rawURLs {
+		parsed, err := url.Parse(DisplayURL(raw))
+		if err != nil || !isSoundCloudHost(parsed.Hostname()) {
+			continue
+		}
+		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+		// A private-link token can only follow these parts.
+		names := 2
+		if len(parts) > 1 && parts[1] == "sets" {
+			names = 3
+		}
+		for i := range min(names, len(parts)) {
+			if path := strings.Join(parts[:i+1], "/"); strings.HasPrefix(path, "s-") || strings.Contains(path, "/s-") {
+				public[path] = true
+			}
+		}
+	}
+	if len(public) == 0 {
+		return RedactPossibleTokens
+	}
+	return func(text string) string {
+		var out strings.Builder
+		done := 0
+		for _, match := range publicPath.FindAllStringSubmatchIndex(text, -1) {
+			path := strings.TrimRight(text[match[2]:match[3]], ".")
+			for path != "" && !public[path] {
+				path = path[:max(strings.LastIndex(path, "/"), 0)]
+			}
+			if path != "" {
+				out.WriteString(RedactPossibleTokens(text[done:match[2]]))
+				out.WriteString(path)
+				done = match[2] + len(path)
+			}
+		}
+		out.WriteString(RedactPossibleTokens(text[done:]))
+		return out.String()
+	}
 }
 
 // soundCloudTokens reads private-link tokens from a source URL. It reports false

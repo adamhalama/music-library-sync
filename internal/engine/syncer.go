@@ -594,11 +594,12 @@ func (s *Syncer) applyFlowObservers(spec ExecSpec, flow *sourceFlowContext, sour
 		redact := sourceOutputRedactor(urls)
 		// A list with private links can gain another one after it was read.
 		guess := source.Type == config.SourceTypeSoundCloud && (private || unknownTracks)
+		redactUnknown := output.PossibleTokenRedactor(urls...)
 		prior := spec.RedactOutput
 		spec.RedactOutput = func(line string) string {
 			line = redact(line)
 			if guess {
-				line = output.RedactPossibleTokens(line)
+				line = redactUnknown(line)
 			}
 			if prior != nil {
 				return prior(line)
@@ -857,9 +858,10 @@ func (s *Syncer) runGenericAdapter(
 	if sourceForExec.URL != source.URL {
 		commandURLs = append(commandURLs, sourceForExec.URL)
 	}
-	// Only a listing confirmed as complete, which removals also need, names all
-	// tracks. An append-only run hands scdl a single track instead of the list.
-	unknownTracks := !stateSwap.CanRemoveDeparted && !sourceForExec.AppendOnlyStaging
+	// A listing can omit tracks without a warning, and udl verifies membership
+	// only after a successful run, so scdl can always find a track that udl does
+	// not know. An append-only run hands it a single track instead of the list.
+	unknownTracks := !sourceForExec.AppendOnlyStaging
 	for _, tracks := range [][]soundCloudRemoteTrack{plannedTracks, stateSwap.RemoteTracks, stateSwap.listedTracks} {
 		for _, track := range tracks {
 			if !isSoundCloudPageURL(track.URL) {

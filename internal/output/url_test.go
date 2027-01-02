@@ -263,16 +263,44 @@ func TestRedactPossibleTokens(t *testing.T) {
 		"`s-Ab12` token+s-Cd34 (s-Ef56) [s-Gh78] <s-Ij90> \u201cs-Kl12\u201d *s-Mn34*": "`s-REDACTED` token+s-REDACTED (s-REDACTED) [s-REDACTED] <s-REDACTED> \u201cs-REDACTED\u201d *s-REDACTED*",
 		`b'x\ns-Ab12' "\u0026s-Cd34" \x60s-Ef56`:                                       `b'x\ns-REDACTED' "\u0026s-REDACTED" \x60s-REDACTED`,
 		"\x1b[0;31ms-Ab12\x1b[0m token+%73%2DCd34 `%2573-Ef56` %60s-Gh78%60":           "\x1b[0;31ms-REDACTED\x1b[0m token+s-REDACTED `s-REDACTED` s-REDACTED",
-		"[soundcloud] Logging in":                                                      "[soundcloud] Logging in",
-		"WARNING: Provided authorization token is invalid. Continuing as guest":        "WARNING: Provided authorization token is invalid. Continuing as guest",
-		"/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026":                       "/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026",
-		"tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn":                                  "tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn",
+		`\x1b[31ms-Ab12\x1b[0m`:                                                        `\x1b[31ms-REDACTED\x1b[0m`,
+		`\u001b[31ms-Ab12\u001b[0m`:                                                    `\u001b[31ms-REDACTED\u001b[0m`,
+		`\X1B \x1B[1;31ms-Ab12 \u001B[ms-Cd34 \033[0ms-Ef56 \e[31ms-Gh78`:              `\X1B \x1B[1;31ms-REDACTED \u001B[ms-REDACTED \033[0ms-REDACTED \e[31ms-REDACTED`,
+		"\x1b[38:5:1ms-Ab12\x1b[0m \x1b[Ks-Cd34 \x1b(Bs-Ef56":                          "\x1b[38:5:1ms-REDACTED\x1b[0m \x1b[Ks-REDACTED \x1b(Bs-REDACTED",
+		"%1B[31ms-Ab12":           "%1B[31ms-REDACTED",
+		"[soundcloud] Logging in": "[soundcloud] Logging in",
+		"WARNING: Provided authorization token is invalid. Continuing as guest": "WARNING: Provided authorization token is invalid. Continuing as guest",
+		"/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026":                "/music/tracks-1.mp3 mix_s-1.m4a artists-only hits-2026",
+		"tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn":                           "tracks-1 .udl-stage-s-x/a%20b 50% s- S-Bahn",
 	} {
 		got := RedactPossibleTokens(text)
 		if got != want {
 			t.Errorf("RedactPossibleTokens(%q) = %q, want %q", text, got, want)
 		}
 		if again := RedactPossibleTokens(got); again != got {
+			t.Errorf("redaction is not stable: %q became %q", got, again)
+		}
+	}
+}
+
+func TestPossibleTokenRedactorKeepsKnownNamesInContext(t *testing.T) {
+	redact := PossibleTokenRedactor("https://soundcloud.com/s-user/tracks", "https://soundcloud.com/artist/s-house", "https://soundcloud.com/artist/sets/s-mix/s-SECRET", "NA")
+	for text, want := range map[string]string{
+		"[soundcloud] artist/s-house: Downloading":              "[soundcloud] artist/s-house: Downloading",
+		"GET https://soundcloud.com/artist/s-house?x=1":         "GET https://soundcloud.com/artist/s-house?x=1",
+		"[soundcloud:set] artist/sets/s-mix/s-SECRET: 404":      "[soundcloud:set] artist/sets/s-mix/s-REDACTED: 404",
+		"[soundcloud:user] s-user: see soundcloud.com/s-user/x": "[soundcloud:user] s-user: see soundcloud.com/s-user/x",
+		// The same word elsewhere, and other names, can be a token.
+		"token s-house": "token s-REDACTED",
+		"[soundcloud] artist/s-housed: Downloading":    "[soundcloud] artist/s-REDACTED: Downloading",
+		"[soundcloud] artist/s-house/s-Ab12 s-Cd34":    "[soundcloud] artist/s-house/s-REDACTED s-REDACTED",
+		"GET https://notsoundcloud.com/artist/s-house": "GET https://notsoundcloud.com/artist/s-REDACTED",
+	} {
+		got := redact(text)
+		if got != want {
+			t.Errorf("redact(%q) = %q, want %q", text, got, want)
+		}
+		if again := redact(got); again != got {
 			t.Errorf("redaction is not stable: %q became %q", got, again)
 		}
 	}

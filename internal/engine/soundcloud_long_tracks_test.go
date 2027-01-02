@@ -232,6 +232,9 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 		{name: "public list with missing links", url: publicURL, tracks: []soundCloudRemoteTrack{short, {ID: "457", Title: "No link", URL: "NA"}, {ID: "458", Title: "Empty link"}}},
 		{name: "public list with an API link", url: publicURL, tracks: []soundCloudRemoteTrack{short, {ID: "457", Title: "API", URL: "https://api.soundcloud.com/tracks/457"}}},
 		{name: "incomplete public list", url: publicURL, tracks: []soundCloudRemoteTrack{short}, incomplete: true},
+		// yt-dlp can omit a track without a warning. The failed run ends before
+		// udl compares the list with the source's membership.
+		{name: "silently incomplete public list", url: publicURL, tracks: []soundCloudRemoteTrack{short}},
 		{name: "plan from an incomplete public list", url: publicURL, tracks: []soundCloudRemoteTrack{{ID: "455", Title: "Other", URL: "https://soundcloud.com/artist/other"}, short}, incomplete: true, opts: planOptions},
 		{name: "no preflight", url: playlistURL, opts: SyncOptions{NoPreflight: true}},
 		{name: "public list without preflight", url: publicURL, opts: SyncOptions{NoPreflight: true}},
@@ -264,7 +267,7 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 					t.Errorf("execution URL changed: %q", adapter.source.URL)
 				}
 				spec.Bin = "/bin/sh"
-				spec.Args = []string{"-c", "echo 'token s-TRACK'; echo 'token %73%2DTRACK'; echo 'token+s-TRACK (`s-TRACK`)'; echo 'token %2573%252DTRACK from s-PLAYLIST' >&2; exit 23"}
+				spec.Args = []string{"-c", "echo 'token s-TRACK'; echo 'token %73%2DTRACK'; echo 'token+s-TRACK (`s-TRACK`)'; echo 'token %2573%252DTRACK from s-PLAYLIST' >&2; printf '%s\\n' 'esc \\x1b[31ms-TRACK\\x1b[0m' 'json \\u001b[31ms-TRACK\\u001b[0m'; printf 'colon \\033[38:5:1ms-TRACK\\033[0m\\n'; exit 23"}
 				return NewSubprocessRunner(nil, &stdout, &stderr).Run(ctx, spec)
 			})
 			syncer := NewSyncer(map[string]Adapter{"scdl": adapter}, runner, output.NewJSONEmitter(&jsonOutput))
@@ -289,8 +292,7 @@ func TestSoundCloudReconciliationRedactsUnplannedTrackSecrets(t *testing.T) {
 	}
 }
 
-func TestCompletePublicListKeepsOrdinaryNames(t *testing.T) {
-	// Possible tokens are only hidden where an unknown private link could appear.
+func TestPublicListKeepsKnownNames(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	cfg := longTrackTestConfig(t, "scdl")
 	stubLongTrackListing(t, []soundCloudRemoteTrack{{ID: "456", Title: "Short", URL: "https://soundcloud.com/artist/s-house"}})
@@ -299,9 +301,13 @@ func TestCompletePublicListKeepsOrdinaryNames(t *testing.T) {
 	if _, err := NewSyncer(map[string]Adapter{"scdl": fakeAdapter{}}, runner, nil).Sync(context.Background(), cfg, SyncOptions{}); err != nil || len(runner.specs) != 1 {
 		t.Fatalf("expected one run, got %d, %v", len(runner.specs), err)
 	}
-	const line = "[soundcloud] artist/s-house: Downloading"
-	if got := runner.specs[0].RedactOutput(line); got != line {
-		t.Fatalf("redacted an ordinary name: %q", got)
+	for _, line := range []string{
+		"[soundcloud] artist/s-house: Downloading", "GET https://soundcloud.com/artist/s-house", "[download] Destination: tracks-1.mp3",
+		"[soundcloud] Logging in", "WARNING: " + soundCloudGuestFallback,
+	} {
+		if got := runner.specs[0].RedactOutput(line); got != line {
+			t.Errorf("redacted known public text %q: %q", line, got)
+		}
 	}
 }
 

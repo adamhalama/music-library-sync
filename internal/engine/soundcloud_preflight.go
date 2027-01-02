@@ -263,7 +263,7 @@ func enumerateSoundCloudTracksWithLimit(ctx context.Context, source config.Sourc
 // redactSoundCloudListError hides private links in a failed listing. The tracks
 // are not known yet, so any word that looks like a token has to go.
 func redactSoundCloudListError(listURL, detail string) string {
-	return output.RedactPossibleTokens(output.SourceURLRedactor(listURL)(detail))
+	return output.PossibleTokenRedactor(listURL)(output.SourceURLRedactor(listURL)(detail))
 }
 
 func StreamSoundCloudTracks(ctx context.Context, source config.Source, limit int, onTrack func(SoundCloudRemoteTrack) error) ([]SoundCloudRemoteTrack, error) {
